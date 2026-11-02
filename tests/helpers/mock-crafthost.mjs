@@ -6,7 +6,8 @@ import { createHash } from "node:crypto";
 export const TOKEN = "a".repeat(48);
 export const SERVERS = [
   { id: "1111aaaa-0000-4000-8000-000000000001", name: "survival", type: "paper", version: "1.21.1", status: "online",
-    plan_name: "free", ram_mb: 2048, port: 25565, max_players: 20, motd: "hi", is_public: true },
+    plan_name: "free", ram_mb: 2048, port: 25565, max_players: 20, motd: "hi", is_public: true,
+    tunnel_host: "bore.pub", tunnel_port: 41234, playit_host: "amber-creeper.joinmc.link", playit_port: 19132 },
   { id: "2222bbbb-0000-4000-8000-000000000002", name: "creative", type: "fabric", version: "1.21.1", status: "offline",
     plan_name: "free", ram_mb: 1024, port: 25566, max_players: 10, motd: "", is_public: false },
   { id: "2222cccc-0000-4000-8000-000000000003", name: "test", type: "vanilla", version: "1.20.4", status: "offline",
@@ -48,6 +49,12 @@ export async function startMock() {
       }
       if (req.headers.cookie !== "token=tok123") return json(401, { error: "Not logged in" });
       if (req.method === "GET" && url.pathname === "/api/servers") return json(200, { servers: SERVERS });
+      const st = url.pathname.match(/^\/api\/servers\/([^/]+)\/status$/);
+      if (st && req.method === "GET") {
+        const s = SERVERS.find((x) => x.id === st[1]);
+        if (!s) return json(404, { error: "No such server" });
+        return json(200, { ...s, stats: { online: true, players: 3, tps: 19.96, ram_used: 812, ram_max: 2048 } });
+      }
       const action = url.pathname.match(/^\/api\/servers\/([^/]+)\/(start|stop|restart)$/);
       if (action && req.method === "POST") {
         if (!SERVERS.some((s) => s.id === action[1])) return json(404, { error: "No such server" });

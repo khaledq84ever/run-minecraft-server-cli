@@ -155,7 +155,22 @@ async function serverStatus(id) {
   console.log(`Status:   ${s.status}`);
   console.log(`Plan:     ${s.plan_name} (${s.ram_mb}MB)`);
   console.log(`Port:     ${s.port}`);
-  console.log(`Players:  ${s.max_players}`);
+  // Live numbers (players online, tps, RAM) only exist while it runs; the
+  // list entry alone has just the limit, which used to print as "Players".
+  let live = null;
+  if (["online", "running", "starting"].includes(String(s.status).toLowerCase())) {
+    try {
+      live = (await api("GET", `/servers/${s.id}/status`))?.stats || null;
+    } catch {} // details below still print without live stats
+  }
+  console.log(`Players:  ${live?.players ?? "-"}/${s.max_players}`);
+  if (live?.tps != null) console.log(`TPS:      ${Number(live.tps).toFixed(1)}`);
+  if (live?.ram_used != null)
+    console.log(`RAM:      ${Math.round(live.ram_used)}MB${live.ram_max ? ` / ${Math.round(live.ram_max)}MB` : ""}`);
+  const java = s.tunnel_host && s.tunnel_port ? `${s.tunnel_host}:${s.tunnel_port}`
+    : s.proxy_host && s.proxy_port ? `${s.proxy_host}:${s.proxy_port}` : null;
+  if (java) console.log(`Join:     ${java}`);
+  if (s.playit_host && s.playit_port) console.log(`Bedrock:  ${s.playit_host}:${s.playit_port}`);
   console.log(`Motd:     ${s.motd || "(none)"}`);
   console.log(`Public:   ${s.is_public ? "yes" : "no"}`);
 }
@@ -171,6 +186,7 @@ async function tailLogs(id) {
     let msg;
     try { msg = JSON.parse(String(ev.data)); } catch { return; }
     if (msg.type === "log") console.log(msg.line);
+    else if (msg.type === "dropped") console.log(`[console] ${msg.n} lines skipped (slow connection)`);
     else if (msg.type === "stats")
       console.log(
         `[stats] ${msg.stats.players ?? "?"} players · ${msg.stats.tps?.toFixed(1) ?? "?"} tps · ${msg.stats.ram_used != null ? Math.round(msg.stats.ram_used / 1024) : "?"}GB RAM`

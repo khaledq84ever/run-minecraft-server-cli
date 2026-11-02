@@ -135,6 +135,28 @@ test("status shows the server's details", async () => {
   assert.match(r.out, /Plan:\s+free \(1024MB\)/);
 });
 
+test("status of an offline server shows the player limit, not a fake count", async () => {
+  home = mkdtempSync(join(tmpdir(), "chcli-"));
+  loggedIn();
+  const r = await run("status", "2222bbbb");
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Players:\s+-\/10/);
+  assert.ok(!mock.requests.some((q) => q.path.endsWith("/2222bbbb-0000-4000-8000-000000000002/status")), "no live query when offline");
+  assert.doesNotMatch(r.out, /Join:/);
+});
+
+test("status of an online server shows live players, tps, RAM and join addresses", async () => {
+  home = mkdtempSync(join(tmpdir(), "chcli-"));
+  loggedIn();
+  const r = await run("status", "1111aaaa");
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Players:\s+3\/20/);
+  assert.match(r.out, /TPS:\s+20\.0/);
+  assert.match(r.out, /RAM:\s+812MB \/ 2048MB/);
+  assert.match(r.out, /Join:\s+bore\.pub:41234/);
+  assert.match(r.out, /Bedrock:\s+amber-creeper\.joinmc\.link:19132/);
+});
+
 test("create sends name and options", async () => {
   home = mkdtempSync(join(tmpdir(), "chcli-"));
   loggedIn();
