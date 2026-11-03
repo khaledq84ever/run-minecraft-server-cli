@@ -37,7 +37,8 @@ function freePort() {
 /**
  * A stand-in for `java`: answers -version with FAKE_JAVA_VERSION (default 25), records argv,
  * prints Minecraft's ready line, echoes console input, says "Saved the game" on a flush, and
- * exits on "stop" or SIGTERM. FAKE_JAVA_CRASH=1 exits 0 before it is ready (like a bind failure).
+ * exits on "stop" or SIGTERM. FAKE_JAVA_CRASH=1 exits 0 before it is ready (like a bind failure);
+ * FAKE_JAVA_SPLIT=1 prints the ready line in two pieces.
  */
 function fakeJava(dir) {
   const js = join(dir, "fake-java.cjs");
@@ -48,7 +49,10 @@ if (process.argv.includes("-version")) {
 }
 require("fs").writeFileSync(${JSON.stringify(join(dir, "argv.json"))}, JSON.stringify(process.argv.slice(2)));
 if (process.env.FAKE_JAVA_CRASH) { console.log("**** FAILED TO BIND TO PORT!"); process.exit(0); }
-console.log("[Server] Done (0.1s)! For help, type \\"help\\"");
+if (process.env.FAKE_JAVA_SPLIT) { // the ready line arrives in two pieces, as it can through a pipe
+  process.stdout.write("[Server] Do");
+  setTimeout(() => console.log("ne (0.1s)! For help, type \\"help\\""), 300);
+} else console.log("[Server] Done (0.1s)! For help, type \\"help\\"");
 process.on("SIGTERM", () => { console.log("[Server] Saving worlds"); process.exit(143); });
 require("readline").createInterface({ input: process.stdin }).on("line", (l) => {
   console.log("got: " + l);
@@ -208,6 +212,14 @@ test("start refuses a port that is already taken", async () => {
   } finally {
     blocker.close();
   }
+});
+
+test("a ready line split over two output chunks still counts as started", async () => {
+  const { dir } = await fakeServer();
+  const s = startBg(["start", dir], { FAKE_JAVA_SPLIT: "1" });
+  await waitFor(() => s.out, /ne \(0\.1s\)/);
+  assert.equal((await run(["stop", dir])).code, 0);
+  assert.equal(await s.exited, 0, s.out); // not "stopped before it finished starting"
 });
 
 test("a server that quits before it is ready is reported as a failure", async () => {
@@ -524,6 +536,47 @@ test("restore of a damaged backup changes nothing", async () => {
   assert.equal(r.code, 1);
   assert.match(r.err, /damaged|invalid|Nothing was changed/);
   assert.equal(readFileSync(join(dir, "world", "level.dat"), "utf-8"), "current");
+});
+
+test("restore refuses a deflated entry that unpacks past its stated size (zip bomb)", async () => {
+  const { deflateRawSync, crc32 } = await import("node:zlib");
+  const dir = tmp();
+  mkdirSync(join(dir, "world"));
+  writeFileSync(join(dir, "world", "level.dat"), "mine");
+  const real = Buffer.alloc(8 * 1048576); // 8 MB of zeros…
+  const body = deflateRawSync(real);
+  const n = Buffer.from("world/level.dat");
+  const h = Buffer.alloc(30);
+  h.writeUInt32LE(0x04034b50, 0); h.writeUInt16LE(20, 4); h.writeUInt16LE(8, 8); h.writeUInt32LE(crc32(real), 14);
+  h.writeUInt32LE(body.length, 18); h.writeUInt32LE(10, 22); h.writeUInt16LE(n.length, 26); // …claiming to be 10 bytes
+  const c = Buffer.alloc(46);
+  c.writeUInt32LE(0x02014b50, 0); c.writeUInt16LE(20, 4); c.writeUInt16LE(20, 6); c.writeUInt16LE(8, 10); c.writeUInt32LE(crc32(real), 16);
+  c.writeUInt32LE(body.length, 20); c.writeUInt32LE(10, 24); c.writeUInt16LE(n.length, 28);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(1, 8); end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(46 + n.length, 12); end.writeUInt32LE(30 + n.length + body.length, 16);
+  writeFileSync(join(dir, "bomb.zip"), Buffer.concat([h, n, body, c, n, end]));
+  const r = await run(["restore", "bomb.zip", "--dir", dir]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /does not unpack to its stated size.*Nothing was changed/);
+  assert.equal(readFileSync(join(dir, "world", "level.dat"), "utf-8"), "mine");
+});
+
+test("restore undoes a half-done swap when a folder can't be moved", async () => {
+  const dir = tmp();
+  for (const w of ["world", "world_nether"]) { mkdirSync(join(dir, w)); writeFileSync(join(dir, w, "level.dat"), "mine-" + w); }
+  writeFileSync(join(dir, "b.zip"), makeZip({ "world/level.dat": "theirs-world", "world_nether/level.dat": "theirs-nether" }));
+  // Block the nether's set-aside name for the next few seconds (a non-empty folder can't be renamed onto),
+  // so the overworld swap succeeds and the nether's fails.
+  for (let i = 0; i < 6; i++) {
+    const ts = new Date(Date.now() + i * 1000).toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    mkdirSync(join(dir, `world_nether.before-restore-${ts}`, "busy"), { recursive: true });
+  }
+  const r = await run(["restore", "b.zip", "--dir", dir]);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /Nothing was changed/);
+  for (const w of ["world", "world_nether"]) assert.equal(readFileSync(join(dir, w, "level.dat"), "utf-8"), "mine-" + w);
+  assert.equal(readdirSync(dir).some((f) => f.startsWith("world.before-restore-") || f.startsWith(".restore-")), false);
 });
 
 test("restore refuses while the server runs, and without a backup", async () => {

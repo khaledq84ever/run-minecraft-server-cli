@@ -493,10 +493,14 @@ async function startServer(dir, flags) {
 
   const saved = saveWatcher();
   let ready = false; // saw Minecraft's "Done (…)! For help" line
+  let head = ""; // a line can arrive split over two chunks
   proc.stdout.on("data", (d) => {
     process.stdout.write(d);
     const text = d.toString();
-    if (!ready && /Done \(/.test(text)) ready = true;
+    if (!ready) {
+      head = (head + text).slice(-512);
+      if (/Done \(/.test(head)) { ready = true; head = ""; }
+    }
     saved.feed(text);
   });
   const control = openControl(dir, proc, saved);
@@ -1032,7 +1036,13 @@ async function restore(dir, file) {
       if (head.readUInt32LE(0) !== 0x04034b50) throw new Error(`${e.name}: broken entry`);
       const start = e.offset + 30 + head.readUInt16LE(26) + head.readUInt16LE(28);
       const raw = read(start, e.csize);
-      const data = e.method === 0 ? raw : e.method === 8 ? zlib.inflateRawSync(raw) : null;
+      let data = null;
+      if (e.method === 0) data = raw;
+      else if (e.method === 8) {
+        // Never inflate past the size the entry declares: a crafted zip could otherwise expand to gigabytes.
+        try { data = zlib.inflateRawSync(raw, { maxOutputLength: Math.max(1, e.size) }); }
+        catch { throw new Error(`${e.name} is damaged (does not unpack to its stated size)`); }
+      }
       if (!data) throw new Error(`${e.name}: unsupported compression method ${e.method}`);
       if (data.length !== e.size || crc32(data) !== e.crc) throw new Error(`${e.name} is damaged (checksum mismatch)`);
       mkdirSync(dirname(target), { recursive: true });
@@ -1045,15 +1055,26 @@ async function restore(dir, file) {
   } finally {
     closeSync(fd);
   }
-  // Everything unpacked and checked: now swap folders (renames, so this part can't half-fail on disk space).
+  // Everything unpacked and checked: now swap folders. Renames can't run out of disk space, but on Windows
+  // one can fail when another program has a world folder open: then undo the ones already done.
   const kept = [];
-  for (const w of restored) {
-    if (existsSync(join(dir, w))) {
-      const aside = `${w}.before-restore-${ts}`;
-      renameSync(join(dir, w), join(dir, aside));
-      kept.push(aside);
+  const done = []; // undo steps, newest last
+  try {
+    for (const w of restored) {
+      if (existsSync(join(dir, w))) {
+        const aside = `${w}.before-restore-${ts}`;
+        renameSync(join(dir, w), join(dir, aside));
+        done.push([join(dir, aside), join(dir, w)]);
+        kept.push(aside);
+      }
+      renameSync(join(staging, w), join(dir, w));
+      done.push([join(dir, w), join(staging, w)]);
     }
-    renameSync(join(staging, w), join(dir, w));
+  } catch (err) {
+    for (const [from, to] of done.reverse()) try { renameSync(from, to); } catch {}
+    rmSync(staging, { recursive: true, force: true });
+    throw new Error(`Can't restore ${basename(archive)}: ${err.code === "EPERM" || err.code === "EBUSY"
+      ? "a world folder is open in another program (close it and try again)" : err.message}. Nothing was changed.`);
   }
   rmSync(staging, { recursive: true, force: true });
   console.log(`Restored ${[...restored].join(", ")} from ${basename(archive)}.`);
