@@ -134,7 +134,7 @@ test("README form 'start --ram 2048' uses the current dir, not a dir named --ram
 
 test("invalid --ram and --port are rejected", async () => {
   const dir = tmp();
-  for (const args of [["--ram", "lots"], ["--port", "70000"], ["--port", "0"]]) {
+  for (const args of [["--ram", "lots"], ["--ram", "256"], ["--port", "70000"], ["--port", "0"]]) {
     const r = await run(["init", dir, ...args]);
     assert.equal(r.code, 1, args.join(" "));
     assert.match(r.err, /must be a whole number/);
@@ -224,6 +224,7 @@ test("start → console → command → stop → restart cycle (fake java)", asy
   const argv = JSON.parse(readFileSync(join(dir, "argv.json"), "utf-8"));
   assert.deepEqual(argv.slice(0, 2), ["-Xmx768M", "-Xms768M"]);
   assert.deepEqual(argv.slice(-3), ["-jar", "server.jar", "nogui"]);
+  assert.ok(argv.includes("-XX:+AlwaysPreTouch") && argv.includes("-XX:G1HeapRegionSize=8M"), "Aikar's flags are used");
 
   const status = await run(["status", dir]);
   assert.match(status.out, /Running:\s+yes/);
@@ -284,7 +285,7 @@ test("the JVM flags start uses are accepted by the installed Java", async (t) =>
   const src = readFileSync(CLI, "utf-8");
   const flags = JSON.parse(src.match(/const JVM_FLAGS = (\[[^\]]*\]);/)[1]);
   assert.ok(flags.length > 0);
-  execFileSync("java", ["-Xmx64M", "-Xms64M", ...flags, "-version"], { stdio: "pipe" }); // throws on an unknown flag
+  execFileSync("java", ["-Xmx512M", "-Xms512M", ...flags, "-version"], { stdio: "pipe" }); // throws on an unknown flag
 });
 
 test("backup writes a standard .zip of every dimension on every OS", async () => {
@@ -477,4 +478,11 @@ test("restore refuses while the server runs, and without a backup", async () => 
   assert.match((await run(["restore", "--dir", dir])).err, /Stop the server first/);
   const empty = tmp();
   assert.match((await run(["restore", "--dir", empty])).err, /No backup-\*\.zip/);
+});
+
+test("start refuses more RAM than the computer has", async () => {
+  const { dir } = await fakeServer();
+  const r = await run(["start", dir, "--ram", "1048000"]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /this computer has \d+ MB/);
 });
