@@ -56,8 +56,23 @@ const USER_AGENT = "run-minecraft-server-cli/1.2.0 (+https://github.com/khaledq8
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 
-/** JVM options passed before -jar; every one must be accepted by Java 17+. */
-const JVM_FLAGS = ["-XX:+UseG1GC", "-XX:+ParallelRefProcEnabled", "-XX:MaxGCPauseMillis=200"];
+/**
+ * JVM options passed before -jar: Aikar's G1 flags (https://docs.papermc.io/paper/aikars-flags), the tuning
+ * PaperMC recommends — shorter GC pauses, so less lag. Every one must be accepted by Java 17+ (tested).
+ */
+const JVM_FLAGS = ["-XX:+UseG1GC", "-XX:+ParallelRefProcEnabled", "-XX:MaxGCPauseMillis=200", "-XX:+UnlockExperimentalVMOptions", "-XX:+DisableExplicitGC", "-XX:+AlwaysPreTouch", "-XX:G1NewSizePercent=30", "-XX:G1MaxNewSizePercent=40", "-XX:G1HeapRegionSize=8M", "-XX:G1ReservePercent=20", "-XX:G1HeapWastePercent=5", "-XX:G1MixedGCCountTarget=4", "-XX:InitiatingHeapOccupancyPercent=15", "-XX:G1MixedGCLiveThresholdPercent=90", "-XX:G1RSetUpdatingPauseTimePercent=5", "-XX:SurvivorRatio=32", "-XX:+PerfDisableSharedMem", "-XX:MaxTenuringThreshold=1"];
+
+/** Aikar's values for heaps above 12 GB. */
+const BIG_HEAP_FLAGS = { G1NewSizePercent: "40", G1MaxNewSizePercent: "50", G1HeapRegionSize: "16M", G1ReservePercent: "15", InitiatingHeapOccupancyPercent: "20" };
+
+function jvmFlags(ramMb) {
+  if (ramMb < 512) return JVM_FLAGS.slice(0, 3); // Aikar's survivor sizing needs a 256 MB+ heap; a hand-edited tiny one still boots
+  if (ramMb <= 12 * 1024) return JVM_FLAGS;
+  return JVM_FLAGS.map((f) => {
+    const m = /^-XX:(\w+)=/.exec(f);
+    return m && BIG_HEAP_FLAGS[m[1]] ? `-XX:${m[1]}=${BIG_HEAP_FLAGS[m[1]]}` : f;
+  });
+}
 
 const DEFAULT_CONFIG = { java: "java", ram_mb: 1024, port: 25565, type: "paper", version: "1.21.1" };
 const SERVER_TYPES = ["paper", "vanilla", "fabric", "purpur"];
@@ -80,9 +95,9 @@ function saveConfig(dir, cfg) {
   writeFileSync(join(dir, "mc-local.json"), JSON.stringify(cfg, null, 2));
 }
 
-function positiveInt(name, value, max) {
+function positiveInt(name, value, max, min = 1) {
   const n = Number(value);
-  if (!Number.isInteger(n) || n <= 0 || n > max) throw new Error(`--${name} must be a whole number between 1 and ${max}`);
+  if (!Number.isInteger(n) || n < min || n > max) throw new Error(`--${name} must be a whole number between ${min} and ${max}`);
   return n;
 }
 
@@ -94,7 +109,7 @@ function applyFlags(dir, cfg, flags) {
     cfg.java = flags.java;
     changed = true;
   }
-  if (flags.ram !== undefined) { cfg.ram_mb = positiveInt("ram", flags.ram, 1_048_576); changed = true; }
+  if (flags.ram !== undefined) { cfg.ram_mb = positiveInt("ram", flags.ram, 1_048_576, 512); changed = true; } // MC needs 512+
   if (flags.port !== undefined) {
     cfg.port = positiveInt("port", flags.port, 65535);
     changed = true;
@@ -415,7 +430,14 @@ async function startServer(dir, flags) {
   }
 
   const java = javaPath(dir, cfg.java);
-  const javaArgs = [`-Xmx${cfg.ram_mb}M`, `-Xms${cfg.ram_mb}M`, ...JVM_FLAGS, "-jar", "server.jar", "nogui"];
+  const totalMb = Math.floor(totalmem() / 1048576);
+  if (cfg.ram_mb >= totalMb) {
+    throw new Error(`RAM is set to ${cfg.ram_mb} MB but this computer has ${totalMb} MB. Use less, e.g. --ram ${Math.max(1024, Math.floor(totalMb / 2 / 512) * 512)}.`);
+  }
+  if (cfg.ram_mb > totalMb * 0.75) {
+    console.warn(`Warning: ${cfg.ram_mb} MB is most of this computer's ${totalMb} MB; the server reserves it all at start, so other programs may slow down.`);
+  }
+  const javaArgs = [`-Xmx${cfg.ram_mb}M`, `-Xms${cfg.ram_mb}M`, ...jvmFlags(cfg.ram_mb), "-jar", "server.jar", "nogui"];
   console.log(`Starting Minecraft server (${cfg.type} ${cfg.version}, ${cfg.ram_mb} MB, port ${cfg.port})…`);
   console.log("Type server commands here (e.g. 'op <name>'). Type 'stop' to shut it down.");
   const proc = spawnJava(java, javaArgs, { cwd: dir, stdio: ["pipe", "pipe", "inherit"] });
@@ -1051,7 +1073,10 @@ async function menu(dir) {
     console.log(`  Status : ${running ? green(`● RUNNING (pid ${readPid(dir)})`) : dim("○ stopped")}`);
     console.log(`  Server : ${hasJar ? `${cfg.type} ${cfg.version}` : red("not installed — choose [5]")}   RAM ${cfg.ram_mb} MB   Port ${cfg.port}`);
     console.log(`  Java   : ${cfg.java}${problem ? red(`  ✗ needs Java ${problem.need || "?"} — choose [8]`) : hasJar ? green("  ✓") : ""}`);
-    if (running) console.log(`  Join   : ${amber(`localhost:${cfg.port}`)}${lan ? dim(`   same Wi-Fi/LAN: ${lan}:${cfg.port}`) : ""}`);
+    if (running) {
+      console.log(`  Join   : ${amber(`localhost:${cfg.port}`)}${lan ? dim(`   same Wi-Fi/LAN: ${lan}:${cfg.port}`) : ""}`);
+      console.log(dim(`           friends elsewhere: forward TCP port ${cfg.port} on your router${lan ? ` to ${lan}` : ""}, then share your public IP`));
+    }
     console.log(dim("  " + "─".repeat(50)));
     console.log(`  ${amber("[1]")} Start server          ${amber("[5]")} Install / change version`);
     console.log(`  ${amber("[2]")} Stop server           ${amber("[6]")} Back up / restore`);
