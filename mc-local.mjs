@@ -1,32 +1,44 @@
 #!/usr/bin/env node
-import { spawn, execFileSync } from "child_process";
-import { createHash } from "crypto";
-import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync, unlinkSync, renameSync, createWriteStream } from "fs";
+// mc-local — run a Minecraft server on your own computer (Windows, macOS, Linux).
+// One file, no npm dependencies: needs Node 22+ and (it can fetch this for you) Java.
+import { spawn, spawnSync } from "child_process";
+import { createHash, randomBytes, timingSafeEqual } from "crypto";
+import {
+  readFileSync, writeFileSync, existsSync, mkdirSync, statSync, unlinkSync, renameSync, rmSync,
+  createWriteStream, readdirSync, openSync, writeSync, closeSync,
+} from "fs";
+import { createConnection, createServer } from "net";
+import { networkInterfaces, totalmem } from "os";
 import { Readable, Transform } from "stream";
 import { pipeline } from "stream/promises";
-import { join, resolve } from "path";
+import { join, resolve, isAbsolute, relative } from "path";
+import { fileURLToPath } from "url";
 import { parseArgs } from "util";
+import * as zlib from "zlib";
 
 const HELP = `
 Usage: mc-local <command> [args] [options]
 
 Commands:
+  menu                    Interactive menu (what the double-click launchers open)
   init [dir]              Create server directory with default files
+  install <type> <ver>    Download server JAR (paper, vanilla, fabric, purpur); <ver> may be 'latest'
+  java [version]          Download a private Java into <dir>/java (default: what the server needs)
   start [dir]             Start the server; this terminal becomes its console
-  stop [dir]              Stop the running server (graceful, waits for exit)
+  stop [dir]              Stop the running server (saves the world, waits for exit)
   restart [dir]           Stop, wait for exit, start again
   status [dir]            Show server status & stats
   console [dir]           Same as start (the console is the start terminal)
-  command <cmd>           How to send one command to a running server
-  backup [dir]            Zip world/, world_nether/, world_the_end/
-  install <type> <ver>    Download server JAR (paper, vanilla, fabric, purpur); <ver> may be 'latest'
+  command <cmd>           Send one console command to the running server (e.g. command op Steve)
+  backup [dir]            Zip world/, world_nether/, world_the_end/ (safe while running)
 
 Options:
   --dir   <path>          Server directory (default: $MC_LOCAL_DIR or current dir)
   --java  <path>          Java executable (default: java)
   --ram   <MB>            Max heap MB (default: 1024)
   --port  <port>          Server port (default: 25565)
-  --print-url             install: print the resolved download URL, don't download
+  --print-url             install/java: print the resolved download URL, don't download
+  --force                 stop: kill the server if its console can't be reached (unsaved changes are lost)
 
   --java/--ram/--port are saved to mc-local.json and used from then on.
 
@@ -36,12 +48,19 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.1.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.2.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const SELF = fileURLToPath(import.meta.url);
+const IS_WIN = process.platform === "win32";
 
 /** JVM options passed before -jar; every one must be accepted by Java 17+. */
 const JVM_FLAGS = ["-XX:+UseG1GC", "-XX:+ParallelRefProcEnabled", "-XX:MaxGCPauseMillis=200"];
 
 const DEFAULT_CONFIG = { java: "java", ram_mb: 1024, port: 25565, type: "paper", version: "1.21.1" };
+const SERVER_TYPES = ["paper", "vanilla", "fabric", "purpur"];
+const WORLDS = ["world", "world_nether", "world_the_end"];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------------------------------------------------------------- config
 
 function loadConfig(dir) {
   const p = join(dir, "mc-local.json");
@@ -66,32 +85,29 @@ function positiveInt(name, value, max) {
 /** Applies --java/--ram/--port to the saved config (and server.properties for the port). */
 function applyFlags(dir, cfg, flags) {
   let changed = false;
-  if (flags.java !== undefined) { cfg.java = flags.java; changed = true; }
+  if (flags.java !== undefined) {
+    if (/["\r\n]/.test(flags.java)) throw new Error("--java must be a path to the java executable");
+    cfg.java = flags.java;
+    changed = true;
+  }
   if (flags.ram !== undefined) { cfg.ram_mb = positiveInt("ram", flags.ram, 1_048_576); changed = true; }
   if (flags.port !== undefined) {
     cfg.port = positiveInt("port", flags.port, 65535);
     changed = true;
-    const props = join(dir, "server.properties");
-    if (existsSync(props)) {
-      const text = readFileSync(props, "utf-8");
-      const next = /^server-port=.*$/m.test(text)
-        ? text.replace(/^server-port=.*$/m, `server-port=${cfg.port}`)
-        : text + `server-port=${cfg.port}\n`;
-      writeFileSync(props, next);
-    }
+    if (existsSync(join(dir, "server.properties"))) syncProperties(dir, cfg.port);
   }
   if (changed && existsSync(dir)) saveConfig(dir, cfg);
   return cfg;
 }
 
-function serverPidFile(dir) {
-  return join(dir, ".mc-local.pid");
-}
+// ---------------------------------------------------------------- process state
+
+const pidFile = (dir) => join(dir, ".mc-local.pid");
+const controlFile = (dir) => join(dir, ".mc-local.ctl");
 
 function readPid(dir) {
-  const pidFile = serverPidFile(dir);
-  if (!existsSync(pidFile)) return null;
-  const pid = parseInt(readFileSync(pidFile, "utf-8").trim(), 10);
+  if (!existsSync(pidFile(dir))) return null;
+  const pid = parseInt(readFileSync(pidFile(dir), "utf-8").trim(), 10);
   return Number.isInteger(pid) && pid > 0 ? pid : null;
 }
 
@@ -101,8 +117,9 @@ function isRunning(dir) {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    try { unlinkSync(serverPidFile(dir)); } catch {} // stale pid file
+  } catch (err) {
+    if (err.code === "EPERM") return true; // alive, owned by another user
+    for (const f of [pidFile(dir), controlFile(dir)]) try { unlinkSync(f); } catch {} // stale
     return false;
   }
 }
@@ -111,15 +128,231 @@ async function waitUntilStopped(dir, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   while (isRunning(dir)) {
     if (Date.now() > deadline) return false;
-    await new Promise((r) => setTimeout(r, 500));
+    await sleep(500);
   }
   return true;
 }
 
+// ---------------------------------------------------------------- control channel
+// `start` owns the server's console (its stdin). It listens on a random 127.0.0.1 port so
+// `stop`, `command` and `backup` from another terminal can type into that console. The port and
+// a random token are in .mc-local.ctl (only readable by this user). This replaces signals, which
+// Windows doesn't have: there, killing the JVM skips the world save.
+
+function openControl(dir, proc, saved) {
+  const token = randomBytes(24).toString("hex");
+  const server = createServer((sock) => {
+    sock.setEncoding("utf8");
+    sock.setTimeout(90_000, () => sock.destroy());
+    sock.on("error", () => {});
+    let buf = "";
+    sock.on("data", async (d) => {
+      buf += d;
+      if (buf.length > 16_384) return sock.destroy();
+      const nl = buf.indexOf("\n");
+      if (nl < 0) return;
+      sock.removeAllListeners("data");
+      let msg;
+      try { msg = JSON.parse(buf.slice(0, nl)); } catch { return sock.end("ERR bad request\n"); }
+      const given = Buffer.from(String(msg.token ?? ""));
+      if (given.length !== token.length || !timingSafeEqual(given, Buffer.from(token))) return sock.end("ERR bad token\n");
+      if (proc.exitCode !== null) return sock.end("ERR server is not running\n");
+      if (msg.op === "save") { // flush every chunk to disk and pause autosave, for a consistent backup
+        const done = saved.next();
+        proc.stdin.write("save-off\nsave-all flush\n");
+        return sock.end((await done) ? "OK\n" : "ERR the server did not confirm the save in time\n");
+      }
+      const line = String(msg.line ?? "").replace(/[\r\n]+/g, " ").trim();
+      if (!line) return sock.end("ERR empty command\n");
+      proc.stdin.write(line + "\n");
+      sock.end("OK\n");
+    });
+  });
+  server.on("error", (err) => console.error(`(console remote control unavailable: ${err.message})`));
+  server.listen(0, "127.0.0.1", () => {
+    writeFileSync(controlFile(dir), JSON.stringify({ port: server.address().port, token, pid: proc.pid }), { mode: 0o600 });
+  });
+  server.unref();
+  return server;
+}
+
+/** Sends one request to the running `start`. Returns its reply line, or null when it can't be reached. */
+async function sendControl(dir, msg, timeoutMs = 10_000) {
+  let ctl;
+  try { ctl = JSON.parse(readFileSync(controlFile(dir), "utf-8")); } catch { return null; }
+  if (ctl.pid !== readPid(dir)) return null; // left over from another run
+  return new Promise((done) => {
+    const sock = createConnection({ host: "127.0.0.1", port: ctl.port });
+    let reply = "";
+    const finish = (v) => { sock.destroy(); done(v); };
+    sock.setTimeout(timeoutMs, () => finish(null));
+    sock.on("error", () => finish(null));
+    sock.on("connect", () => sock.write(JSON.stringify({ token: ctl.token, ...msg }) + "\n"));
+    sock.on("data", (d) => { reply += d; if (reply.includes("\n")) finish(reply.trim()); });
+    sock.on("end", () => finish(reply.trim() || null));
+  });
+}
+
+// ---------------------------------------------------------------- Java
+
+/** cmd/bat wrappers can only be run through cmd.exe on Windows. */
+const javaShell = (java) => IS_WIN && /\.(cmd|bat)$/i.test(java);
+
+/** Relative --java paths (like the downloaded java/…) are relative to the server folder. */
+function javaPath(dir, java) {
+  return /[\\/]/.test(java) && !isAbsolute(java) ? resolve(dir, java) : java;
+}
+
+function spawnJava(java, args, opts) {
+  return javaShell(java) ? spawn(`"${java}"`, args, { ...opts, shell: true }) : spawn(java, args, opts);
+}
+
+/** Lowest Java that runs a Minecraft version, or null if the version isn't recognised. */
+function requiredJava(version) {
+  const m = /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(String(version || ""));
+  if (!m) return null;
+  const [major, minor, patch = 0] = m.slice(1).map((x) => Number(x || 0));
+  if (major >= 26) return 25; // year-numbered releases (26.1+)
+  if (major !== 1) return null;
+  if (minor > 20 || (minor === 20 && patch >= 5)) return 21;
+  if (minor >= 18) return 17;
+  if (minor === 17) return 16;
+  return 8;
+}
+
+const javaCache = new Map();
+/** Runs `java -version`. Returns { major } (null if unparseable) or { error }. */
+function probeJava(java) {
+  if (javaCache.has(java)) return javaCache.get(java);
+  const r = javaShell(java)
+    ? spawnSync(`"${java}"`, ["-version"], { encoding: "utf-8", timeout: 20_000, stdio: ["ignore", "pipe", "pipe"], shell: true })
+    : spawnSync(java, ["-version"], { encoding: "utf-8", timeout: 20_000, stdio: ["ignore", "pipe", "pipe"] });
+  let result;
+  if (r.error) result = { error: r.error };
+  else {
+    const m = /version "(\d+)(?:\.(\d+))?/.exec(`${r.stderr}${r.stdout}`);
+    const major = m ? Number(m[1]) : null;
+    result = { major: major === 1 ? Number(m[2]) : major };
+  }
+  javaCache.set(java, result);
+  return result;
+}
+
+/** Null if cfg.java can run cfg.version, else { need, message }. */
+function javaProblem(dir, cfg) {
+  const need = requiredJava(cfg.version);
+  const fix = `Run 'mc-local java' to download Java ${need || 21} into this server folder, or install it from https://adoptium.net/temurin/releases/?version=${need || 21} and pass --java <path>.`;
+  const probe = probeJava(javaPath(dir, cfg.java));
+  if (probe.error) {
+    const why = probe.error.code === "ENOENT" ? "not found" : probe.error.message;
+    return { need, message: `Could not run Java ('${cfg.java}'): ${why}. ${fix}` };
+  }
+  if (need && probe.major && probe.major < need) {
+    return { need, message: `Minecraft ${cfg.version} needs Java ${need} or newer, but '${cfg.java}' is Java ${probe.major}. ${fix}` };
+  }
+  return null;
+}
+
+const ADOPTIUM_ARCH = { x64: "x64", arm64: "aarch64", arm: "arm", ia32: "x86", ppc64: "ppc64le", s390x: "s390x" };
+function adoptiumOs() {
+  if (IS_WIN) return "windows";
+  if (process.platform === "darwin") return "mac";
+  if (process.platform === "linux") return existsSync("/etc/alpine-release") ? "alpine-linux" : "linux";
+  return null;
+}
+
+/** Finds bin/java(.exe) inside an extracted JDK/JRE (macOS nests it in Contents/Home). */
+function findJavaBinary(root, depth = 0) {
+  const exe = join(root, "bin", IS_WIN ? "java.exe" : "java");
+  if (existsSync(exe)) return exe;
+  if (depth >= 4) return null;
+  for (const ent of readdirSync(root, { withFileTypes: true })) {
+    if (!ent.isDirectory()) continue;
+    const found = findJavaBinary(join(root, ent.name), depth + 1);
+    if (found) return found;
+  }
+  return null;
+}
+
+async function installJava(dir, wanted, flags) {
+  mkdirSync(dir, { recursive: true });
+  const cfg = loadConfig(dir);
+  const feature = wanted ? positiveInt("java version", wanted, 99) : requiredJava(cfg.version) || 21;
+  const os = adoptiumOs();
+  const arch = ADOPTIUM_ARCH[process.arch];
+  if (!os || !arch) throw new Error(`No ready-made Java for ${process.platform}/${process.arch}. Install Java ${feature} yourself and pass --java <path>.`);
+  const api = `https://api.adoptium.net/v3/assets/feature_releases/${feature}/ga?os=${os}&architecture=${arch}` +
+    "&image_type=jre&jvm_impl=hotspot&vendor=eclipse&page_size=1&sort_order=DESC";
+  const releases = await getJson(api);
+  const pkg = releases?.[0]?.binaries?.[0]?.package;
+  if (!pkg?.link) throw new Error(`Adoptium has no Java ${feature} for ${os}/${arch}.`);
+  if (flags["print-url"]) return console.log(pkg.link);
+
+  const archive = join(dir, pkg.name.replace(/[^\w.+-]/g, "_"));
+  console.log(`Downloading Java ${feature} (${releases[0].release_name}, ${os} ${arch}, ${(pkg.size / 1048576).toFixed(0)} MB)…`);
+  await download(pkg.link, archive, { sha256: pkg.checksum });
+  const dest = join(dir, "java", `jre-${feature}`);
+  rmSync(dest, { recursive: true, force: true });
+  mkdirSync(dest, { recursive: true });
+  try {
+    // Windows' own bsdtar reads .zip; a GNU tar from Git earlier in PATH would not.
+    const tar = IS_WIN ? join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe") : "tar";
+    const r = spawnSync(tar, ["-xf", archive, "-C", dest], { stdio: "inherit" });
+    if (r.error || r.status !== 0) throw new Error(`Could not unpack ${archive}: ${r.error?.message || "tar exit " + r.status}`);
+  } finally {
+    try { unlinkSync(archive); } catch {}
+  }
+  const bin = findJavaBinary(dest);
+  if (!bin) throw new Error(`Unpacked Java but found no bin/java in ${dest}`);
+  javaCache.clear();
+  const probe = probeJava(bin);
+  if (probe.error) throw new Error(`Downloaded Java does not run: ${probe.error.message}`);
+  cfg.java = relative(dir, bin).split("\\").join("/"); // relative: the folder can be moved
+  saveConfig(dir, cfg);
+  console.log(`Java ${probe.major ?? feature} ready: ${bin}`);
+}
+
+// ---------------------------------------------------------------- server lifecycle
+
 function readEula(dir) {
   const p = join(dir, "eula.txt");
-  if (!existsSync(p)) return false;
-  return readFileSync(p, "utf-8").includes("eula=true");
+  return existsSync(p) && /^\s*eula\s*=\s*true\s*$/m.test(readFileSync(p, "utf-8"));
+}
+
+const DEFAULT_PROPERTIES = [
+  "online-mode=true",
+  "motd=A CraftHost local server",
+  "max-players=20",
+  "difficulty=normal",
+  "gamemode=survival",
+  "spawn-protection=0",
+  "enable-query=false",
+  "enable-rcon=false",
+  "broadcast-console-to-ops=true",
+];
+
+/** Makes server.properties exist and use the port mc-local shows (Minecraft would default to 25565). */
+function syncProperties(dir, port) {
+  const p = join(dir, "server.properties");
+  if (!existsSync(p)) {
+    writeFileSync(p, [`server-port=${port}`, ...DEFAULT_PROPERTIES].join("\n") + "\n");
+    return true;
+  }
+  const text = readFileSync(p, "utf-8");
+  if (new RegExp(`^server-port=${port}\\s*$`, "m").test(text)) return false;
+  writeFileSync(p, /^server-port=.*$/m.test(text)
+    ? text.replace(/^server-port=.*$/m, `server-port=${port}`)
+    : text + `${text.endsWith("\n") || !text ? "" : "\n"}server-port=${port}\n`);
+  return false;
+}
+
+/** Resolves true if nothing is listening on the port (Minecraft binds every interface). */
+function portFree(port) {
+  return new Promise((ok) => {
+    const probe = createServer();
+    probe.once("error", (err) => ok(err.code !== "EADDRINUSE"));
+    probe.listen({ port, exclusive: true }, () => probe.close(() => ok(true)));
+  });
 }
 
 async function init(dir, flags) {
@@ -129,29 +362,35 @@ async function init(dir, flags) {
   const eulaPath = join(dir, "eula.txt");
   if (!existsSync(eulaPath)) {
     writeFileSync(eulaPath, "eula=true\n");
-    console.log("Created eula.txt (accepted)");
-  }
-  if (!existsSync(join(dir, "server.properties"))) {
-    const props = [
-      `server-port=${cfg.port}`,
-      "online-mode=true",
-      "motd=A CraftHost local server",
-      "max-players=20",
-      "difficulty=normal",
-      "gamemode=survival",
-      "spawn-protection=0",
-      "enable-query=false",
-      "enable-rcon=false",
-      "broadcast-console-to-ops=true",
-    ].join("\n");
-    writeFileSync(join(dir, "server.properties"), props + "\n");
-    console.log("Created server.properties");
+    console.log("Created eula.txt (accepted: https://aka.ms/MinecraftEULA)");
   }
   applyFlags(dir, cfg, flags);
+  if (syncProperties(dir, cfg.port)) console.log("Created server.properties");
   if (!existsSync(join(dir, "server.jar"))) {
-    console.log("No server.jar found. Run: mc-local install " + cfg.type + " " + cfg.version);
+    console.log("No server.jar found. Run: mc-local install paper latest");
   }
   console.log("Initialized server at", dir);
+}
+
+/** Watches server output for "Saved the game" so a `save` request can wait for the flush. */
+function saveWatcher() {
+  let tail = "";
+  const waiters = [];
+  return {
+    feed(chunk) {
+      tail = (tail + chunk).slice(-4096);
+      if (/Saved the game/.test(tail)) {
+        tail = "";
+        for (const w of waiters.splice(0)) w(true);
+      }
+    },
+    next(timeoutMs = 60_000) {
+      return new Promise((ok) => {
+        waiters.push(ok);
+        setTimeout(() => { const i = waiters.indexOf(ok); if (i >= 0) { waiters.splice(i, 1); ok(false); } }, timeoutMs);
+      });
+    },
+  };
 }
 
 async function startServer(dir, flags) {
@@ -163,20 +402,37 @@ async function startServer(dir, flags) {
   if (!existsSync(join(dir, "server.jar"))) {
     throw new Error("No server.jar found. Run: mc-local install <type> <version>");
   }
-  if (!readEula(dir)) {
-    writeFileSync(join(dir, "eula.txt"), "eula=true\n");
+  const problem = javaProblem(dir, cfg);
+  if (problem) throw new Error(problem.message);
+  if (!readEula(dir)) writeFileSync(join(dir, "eula.txt"), "eula=true\n");
+  syncProperties(dir, cfg.port);
+  if (!(await portFree(cfg.port))) {
+    throw new Error(`Port ${cfg.port} is already in use (another Minecraft server?). Stop it, or pick another port: --port <number>.`);
   }
+
+  const java = javaPath(dir, cfg.java);
   const javaArgs = [`-Xmx${cfg.ram_mb}M`, `-Xms${cfg.ram_mb}M`, ...JVM_FLAGS, "-jar", "server.jar", "nogui"];
   console.log(`Starting Minecraft server (${cfg.type} ${cfg.version}, ${cfg.ram_mb} MB, port ${cfg.port})…`);
-  console.log("Type server commands here (e.g. 'op <name>', 'stop').");
-  const proc = spawn(cfg.java, javaArgs, { cwd: dir, stdio: ["pipe", "inherit", "inherit"] });
+  console.log("Type server commands here (e.g. 'op <name>'). Type 'stop' to shut it down.");
+  const proc = spawnJava(java, javaArgs, { cwd: dir, stdio: ["pipe", "pipe", "inherit"] });
   proc.stdin.on("error", () => {}); // server may exit before a pending write
   proc.on("error", (err) => {
     console.error(`Could not run Java ('${cfg.java}'): ${err.message}. Install Java or pass --java <path>.`);
-    try { unlinkSync(serverPidFile(dir)); } catch {}
+    for (const f of [pidFile(dir), controlFile(dir)]) try { unlinkSync(f); } catch {}
     process.exit(1);
   });
-  writeFileSync(serverPidFile(dir), String(proc.pid));
+  if (!proc.pid) return; // spawn failed; the error handler reports it
+  writeFileSync(pidFile(dir), String(proc.pid));
+
+  const saved = saveWatcher();
+  let ready = false; // saw Minecraft's "Done (…)! For help" line
+  proc.stdout.on("data", (d) => {
+    process.stdout.write(d);
+    const text = d.toString();
+    if (!ready && /Done \(/.test(text)) ready = true;
+    saved.feed(text);
+  });
+  const control = openControl(dir, proc, saved);
 
   // This terminal is the server console.
   process.stdin.on("data", (chunk) => { if (proc.exitCode === null) proc.stdin.write(chunk); });
@@ -188,29 +444,52 @@ async function startServer(dir, flags) {
   const gracefulStop = () => {
     if (proc.exitCode === null) proc.stdin.write("stop\n");
   };
-  process.on("SIGINT", gracefulStop);
-  process.on("SIGTERM", gracefulStop);
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, gracefulStop); // SIGHUP: terminal window closed
   proc.on("exit", (code, signal) => {
     clearInterval(saveTimer);
-    try { unlinkSync(serverPidFile(dir)); } catch {}
-    // 143 = 128 + SIGTERM: the normal result of `mc-local stop`, not a failure.
+    control.close();
+    for (const f of [pidFile(dir), controlFile(dir)]) try { unlinkSync(f); } catch {}
+    // 143 = 128 + SIGTERM: the result of `mc-local stop` on an older mc-local, not a failure.
     const clean = code === 0 || code === 143 || signal === "SIGTERM";
+    if (clean && !ready) { // e.g. Paper exits 0 after "FAILED TO BIND TO PORT"
+      console.log("Server stopped before it finished starting — see the messages above.");
+      process.exit(1);
+    }
     console.log(clean ? "Server stopped." : `Server exited unexpectedly (${signal || "exit code " + code}).`);
     process.exit(clean ? 0 : code || 1);
   });
 }
 
-async function stopServer(dir) {
+async function stopServer(dir, flags = {}) {
   const pid = readPid(dir);
   if (pid === null || !isRunning(dir)) {
     console.log("Server not running.");
     return;
   }
-  // SIGTERM runs Minecraft's shutdown hook: it saves the world and exits cleanly.
-  process.kill(pid, "SIGTERM");
-  console.log("Stopping server (pid " + pid + ")…");
+  // Typing 'stop' into the console saves every world, the same on every OS.
+  const reply = await sendControl(dir, { line: "stop" });
+  if (reply === "OK") {
+    console.log("Stopping server (pid " + pid + ")…");
+  } else if (!IS_WIN) {
+    // No console link (e.g. started by an older mc-local): SIGTERM runs Minecraft's save-and-exit hook.
+    process.kill(pid, "SIGTERM");
+    console.log("Stopping server (pid " + pid + ")…");
+  } else if (flags.force) {
+    process.kill(pid); // Windows has no SIGTERM: this is a hard kill
+    console.log("Killed server (pid " + pid + "); changes since its last save are lost.");
+  } else {
+    throw new Error(`Can't reach the console of the server (pid ${pid}) to stop it safely. ` +
+      "Type 'stop' in its window, or run 'mc-local stop --force' (changes since its last save are lost).");
+  }
   if (await waitUntilStopped(dir, 120_000)) console.log("Server stopped.");
   else throw new Error("Server did not stop within 120 s (pid " + pid + ").");
+}
+
+function lanAddress() {
+  for (const list of Object.values(networkInterfaces())) {
+    for (const a of list || []) if (a.family === "IPv4" && !a.internal) return a.address;
+  }
+  return null;
 }
 
 function serverStatus(dir) {
@@ -227,15 +506,22 @@ function serverStatus(dir) {
   console.log(`Java:      ${cfg.java}`);
   console.log(`JAR:       ${jarSize}`);
   console.log(`PID:       ${running ? readPid(dir) : "N/A"}`);
+  if (running) {
+    const lan = lanAddress();
+    console.log(`Join:      localhost:${cfg.port}${lan ? `  (same network: ${lan}:${cfg.port})` : ""}`);
+  }
 }
 
-function sendCommand(dir, cmd) {
+async function sendCommand(dir, cmd) {
+  if (!cmd.trim()) throw new Error("Usage: mc-local command <server command>   e.g. mc-local command op Steve");
   if (!isRunning(dir)) throw new Error("Server not running.");
-  // mc-local cannot inject into a JVM it does not own the stdin of; point at the options.
-  console.log("Type commands in the terminal where you ran 'mc-local start'.");
-  console.log("Or enable rcon in server.properties and use:");
-  console.log("  mcrcon -p <password> " + JSON.stringify(cmd || "<command>"));
+  const reply = await sendControl(dir, { line: cmd });
+  if (reply === "OK") return console.log(`Sent: ${cmd.trim()}  (the reply shows in the server console)`);
+  throw new Error(reply?.startsWith("ERR ") ? reply.slice(4)
+    : "Can't reach the server console (was it started by an older mc-local?). Type the command in its window instead.");
 }
+
+// ---------------------------------------------------------------- downloads
 
 /** fetch with retries for network errors, 429 and 5xx (download hosts blip now and then). */
 async function fetchRetry(url, { tries = 3, timeoutMs = 30_000 } = {}) {
@@ -247,7 +533,7 @@ async function fetchRetry(url, { tries = 3, timeoutMs = 30_000 } = {}) {
     } catch (err) {
       const reason = err.name === "TimeoutError" ? `no response in ${timeoutMs / 1000}s` : err.cause?.code || err.cause?.message || err.message;
       if (attempt >= tries) throw new Error(`${url} → ${reason}`);
-      await new Promise((r) => setTimeout(r, 1000 * attempt));
+      await sleep(1000 * attempt);
     }
   }
 }
@@ -256,6 +542,33 @@ async function getJson(url) {
   const res = await fetchRetry(url);
   if (!res.ok) throw new Error(`${url} → HTTP ${res.status}`);
   return res.json();
+}
+
+/** Streams url to dest (via dest.part) while hashing; verifies any given sha256/sha1. Returns bytes. */
+async function download(url, dest, expected = {}, what = "download") {
+  const res = await fetchRetry(url, { timeoutMs: 15 * 60_000 }); // the whole file must arrive in 15 min
+  if (!res.ok || !res.body) throw new Error(`Download failed: HTTP ${res.status} (${url})`);
+  const part = dest + ".part";
+  const hashes = Object.fromEntries(["sha256", "sha1"].filter((a) => expected[a]).map((a) => [a, createHash(a)]));
+  let bytes = 0;
+  const hasher = new Transform({
+    transform(chunk, _enc, done) {
+      bytes += chunk.length;
+      for (const h of Object.values(hashes)) h.update(chunk);
+      done(null, chunk);
+    },
+  });
+  try {
+    await pipeline(Readable.fromWeb(res.body), hasher, createWriteStream(part));
+    for (const [algo, h] of Object.entries(hashes)) {
+      if (h.digest("hex") !== expected[algo].toLowerCase()) throw new Error(`The ${what} failed its ${algo} check; nothing was installed. Try again.`);
+    }
+  } catch (err) {
+    try { unlinkSync(part); } catch {}
+    throw err;
+  }
+  renameSync(part, dest); // never leave a half-written file under the real name
+  return bytes;
 }
 
 /** Resolves "latest" to the newest stable Minecraft version the given server type supports. */
@@ -316,12 +629,12 @@ async function resolveExact(type, version) {
     case "purpur":
       return { url: `https://api.purpurmc.org/v2/purpur/${encodeURIComponent(version)}/latest/download` };
     default:
-      throw new Error(`Unknown type: ${type} (use paper, vanilla, fabric or purpur)`);
+      throw new Error(`Unknown type: ${type} (use ${SERVER_TYPES.join(", ")})`);
   }
 }
 
 async function install(dir, type, version, flags) {
-  if (!type || !version) throw new Error("Usage: mc-local install <paper|vanilla|fabric|purpur> <version|latest>");
+  if (!type || !version) throw new Error(`Usage: mc-local install <${SERVER_TYPES.join("|")}> <version|latest>`);
   if (!flags["print-url"] && isRunning(dir)) throw new Error("Stop the server first (mc-local stop) — server.jar is in use.");
   const target = await resolveDownload(type, version);
   if (flags["print-url"]) {
@@ -332,69 +645,365 @@ async function install(dir, type, version, flags) {
   const cfg = loadConfig(dir);
   console.log(`Downloading ${type} ${target.version} server JAR…`);
   console.log("From:", target.url);
-  const res = await fetchRetry(target.url, { timeoutMs: 15 * 60_000 }); // the whole jar must arrive in 15 min
-  if (!res.ok || !res.body) throw new Error(`Download failed: HTTP ${res.status} (is ${version} a valid ${type} version?)`);
-
-  // Stream to disk while hashing, so a 100 MB jar never sits in memory.
   const jarPath = join(dir, "server.jar");
-  const partPath = jarPath + ".part";
-  const hashes = Object.fromEntries(["sha256", "sha1"].filter((a) => target[a]).map((a) => [a, createHash(a)]));
-  let bytes = 0;
-  const hasher = new Transform({
-    transform(chunk, _enc, done) {
-      bytes += chunk.length;
-      for (const h of Object.values(hashes)) h.update(chunk);
-      done(null, chunk);
-    },
-  });
+  let bytes;
   try {
-    await pipeline(Readable.fromWeb(res.body), hasher, createWriteStream(partPath));
-    for (const [algo, h] of Object.entries(hashes)) {
-      if (h.digest("hex") !== target[algo]) throw new Error(`Downloaded jar failed its ${algo} check; nothing was installed. Try again.`);
-    }
+    bytes = await download(target.url, jarPath, target, "downloaded jar");
   } catch (err) {
-    try { unlinkSync(partPath); } catch {}
+    if (/HTTP 404/.test(err.message)) throw new Error(`${err.message} — is ${version} a valid ${type} version?`);
     throw err;
   }
-  renameSync(partPath, jarPath); // never leave a half-written server.jar
   cfg.type = type;
   cfg.version = target.version;
   saveConfig(dir, cfg);
   console.log(`Downloaded ${(bytes / 1024 / 1024).toFixed(1)} MB to ${jarPath}`);
+  const problem = javaProblem(dir, cfg);
+  if (problem) console.log(`Note: ${problem.message}`);
+}
+
+// ---------------------------------------------------------------- backup (built-in zip writer)
+// Pure Node, so the archive is the same .zip on every OS: no zip/tar binaries needed, and files
+// the running server keeps locked (session.lock on Windows) are skipped instead of failing.
+
+const crc32 = zlib.crc32 ?? (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return (buf) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) c = table[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+})();
+
+function dosDateTime(d) {
+  const year = Math.min(Math.max(d.getFullYear(), 1980), 2107);
+  return {
+    time: (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1),
+    date: ((year - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate(),
+  };
+}
+
+/** Zips the given top-level folders of root into zipPath. Returns { files, skipped }. ZIP64 when needed. */
+function writeZip(zipPath, root, folders) {
+  const part = zipPath + ".part";
+  const fd = openSync(part, "w");
+  const entries = [];
+  const skipped = [];
+  let offset = 0;
+  const put = (buf) => {
+    for (let o = 0; o < buf.length;) o += writeSync(fd, buf, o);
+    offset += buf.length;
+  };
+  const add = (name, data, mtime) => {
+    const nameBuf = Buffer.from(name, "utf8");
+    let method = 0;
+    let body = data;
+    if (data.length > 0) {
+      const z = zlib.deflateRawSync(data);
+      if (z.length < data.length) { method = 8; body = z; }
+    }
+    const e = { nameBuf, method, crc: data.length ? crc32(data) : 0, csize: body.length, size: data.length, offset, ...dosDateTime(mtime) };
+    const h = Buffer.alloc(30);
+    h.writeUInt32LE(0x04034b50, 0);
+    h.writeUInt16LE(20, 4);
+    h.writeUInt16LE(0x0800, 6); // names are UTF-8
+    h.writeUInt16LE(method, 8);
+    h.writeUInt16LE(e.time, 10);
+    h.writeUInt16LE(e.date, 12);
+    h.writeUInt32LE(e.crc, 14);
+    h.writeUInt32LE(e.csize, 18);
+    h.writeUInt32LE(e.size, 22);
+    h.writeUInt16LE(nameBuf.length, 26);
+    put(h);
+    put(nameBuf);
+    put(body);
+    entries.push(e);
+  };
+  const walk = (rel) => {
+    const abs = join(root, rel);
+    add(rel + "/", Buffer.alloc(0), statSync(abs).mtime);
+    for (const ent of readdirSync(abs, { withFileTypes: true })) {
+      const r = `${rel}/${ent.name}`;
+      if (ent.isDirectory()) walk(r);
+      else if (ent.isFile() && ent.name !== "session.lock") { // symlinks are skipped on purpose
+        let data;
+        try { data = readFileSync(join(root, r)); } catch (err) {
+          if (!["EBUSY", "EPERM", "EACCES", "ENOENT"].includes(err.code)) throw err;
+          skipped.push(r); // locked or deleted mid-backup
+          continue;
+        }
+        add(r, data, statSync(join(root, r), { throwIfNoEntry: false })?.mtime ?? new Date());
+      }
+    }
+  };
+  try {
+    for (const f of folders) walk(f);
+    const cdStart = offset;
+    for (const e of entries) {
+      const z64 = e.offset >= 0xffffffff; // entries are < 2 GB each, so only offsets can overflow
+      const h = Buffer.alloc(46);
+      h.writeUInt32LE(0x02014b50, 0);
+      // "Made by" Unix: Info-ZIP's unzip ignores the UTF-8 flag (and reads names as CP437) for MS-DOS archives.
+      h.writeUInt16LE((3 << 8) | (z64 ? 45 : 20), 4);
+      h.writeUInt16LE(z64 ? 45 : 20, 6);
+      h.writeUInt16LE(0x0800, 8);
+      h.writeUInt16LE(e.method, 10);
+      h.writeUInt16LE(e.time, 12);
+      h.writeUInt16LE(e.date, 14);
+      h.writeUInt32LE(e.crc, 16);
+      h.writeUInt32LE(e.csize, 20);
+      h.writeUInt32LE(e.size, 24);
+      h.writeUInt16LE(e.nameBuf.length, 28);
+      h.writeUInt16LE(z64 ? 12 : 0, 30);
+      const isDir = e.nameBuf.at(-1) === 0x2f;
+      h.writeUInt32LE((((isDir ? 0o40755 : 0o100644) << 16) | (isDir ? 0x10 : 0)) >>> 0, 38); // Unix mode + DOS dir bit
+      h.writeUInt32LE(z64 ? 0xffffffff : e.offset, 42);
+      put(h);
+      put(e.nameBuf);
+      if (z64) {
+        const x = Buffer.alloc(12);
+        x.writeUInt16LE(1, 0);
+        x.writeUInt16LE(8, 2);
+        x.writeBigUInt64LE(BigInt(e.offset), 4);
+        put(x);
+      }
+    }
+    const cdSize = offset - cdStart;
+    const n = entries.length;
+    if (n >= 0xffff || cdStart >= 0xffffffff || cdSize >= 0xffffffff) {
+      const z64End = offset;
+      const r = Buffer.alloc(56);
+      r.writeUInt32LE(0x06064b50, 0);
+      r.writeBigUInt64LE(44n, 4);
+      r.writeUInt16LE(45, 12);
+      r.writeUInt16LE(45, 14);
+      r.writeBigUInt64LE(BigInt(n), 24);
+      r.writeBigUInt64LE(BigInt(n), 32);
+      r.writeBigUInt64LE(BigInt(cdSize), 40);
+      r.writeBigUInt64LE(BigInt(cdStart), 48);
+      put(r);
+      const loc = Buffer.alloc(20);
+      loc.writeUInt32LE(0x07064b50, 0);
+      loc.writeBigUInt64LE(BigInt(z64End), 8);
+      loc.writeUInt32LE(1, 16);
+      put(loc);
+    }
+    const end = Buffer.alloc(22);
+    end.writeUInt32LE(0x06054b50, 0);
+    end.writeUInt16LE(Math.min(n, 0xffff), 8);
+    end.writeUInt16LE(Math.min(n, 0xffff), 10);
+    end.writeUInt32LE(Math.min(cdSize, 0xffffffff), 12);
+    end.writeUInt32LE(Math.min(cdStart, 0xffffffff), 16);
+    put(end);
+    closeSync(fd);
+  } catch (err) {
+    try { closeSync(fd); } catch {}
+    try { unlinkSync(part); } catch {}
+    throw new Error("Backup failed: " + err.message);
+  }
+  renameSync(part, zipPath);
+  return { files: entries.length, skipped };
 }
 
 async function backup(dir) {
-  const worlds = ["world", "world_nether", "world_the_end"].filter((w) => existsSync(join(dir, w)));
+  const worlds = WORLDS.filter((w) => existsSync(join(dir, w)));
   if (!worlds.length) throw new Error("No world/ directory found.");
+  let paused = false;
   if (isRunning(dir)) {
-    console.warn("Warning: the server is running — chunks it hasn't saved yet won't be in this backup.");
-    console.warn("For a consistent copy, type 'save-all' in the server console first, or stop the server.");
+    const reply = await sendControl(dir, { op: "save" }, 90_000);
+    if (reply === "OK") {
+      paused = true;
+      console.log("Saved the world and paused autosave for the backup…");
+    } else {
+      console.warn("Warning: the server is running — chunks it hasn't saved yet won't be in this backup.");
+      console.warn("For a consistent copy, type 'save-all' in the server console first, or stop the server.");
+    }
   }
   const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  let backupPath = join(dir, `backup-${ts}.zip`);
+  const backupPath = join(dir, `backup-${ts}.zip`);
+  let result;
   try {
-    if (process.platform === "win32") {
-      execFileSync("tar", ["-a", "-c", "-f", backupPath, ...worlds], { cwd: dir, stdio: "inherit" });
-    } else {
-      execFileSync("zip", ["-q", "-r", backupPath, ...worlds], { cwd: dir, stdio: "inherit" });
-    }
-  } catch (err) {
-    if (err.code !== "ENOENT") throw new Error("Backup failed: " + err.message);
-    backupPath = backupPath.replace(/\.zip$/, ".tar.gz"); // no zip tool installed
-    execFileSync("tar", ["-czf", backupPath, ...worlds], { cwd: dir, stdio: "inherit" });
+    result = writeZip(backupPath, dir, worlds);
+  } finally {
+    if (paused) await sendControl(dir, { line: "save-on" });
   }
+  if (result.skipped.length) console.warn(`Skipped ${result.skipped.length} file(s) in use: ${result.skipped.slice(0, 5).join(", ")}`);
   const size = statSync(backupPath).size;
   console.log(`Backup saved: ${backupPath} (${(size / 1024 / 1024).toFixed(1)} MB)`);
 }
 
-// --- main ---
+// ---------------------------------------------------------------- interactive menu
+
+const COLOR = process.stdout.isTTY && !process.env.NO_COLOR;
+const paint = (code) => (s) => (COLOR ? `\x1b[${code}m${s}\x1b[0m` : String(s));
+const amber = paint("1;38;5;214");
+const green = paint("32");
+const red = paint("31");
+const dim = paint("2");
+
+/** Line input that can be paused so a child process (the server console) gets the keyboard. */
+function lineInput() {
+  const lines = [];
+  let buf = "";
+  let ended = false;
+  let waiting = null;
+  const flush = () => {
+    if (!waiting || (!lines.length && !ended)) return;
+    const w = waiting;
+    waiting = null;
+    w(lines.length ? lines.shift() : null);
+  };
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (d) => {
+    buf += d;
+    for (let i; (i = buf.indexOf("\n")) >= 0; buf = buf.slice(i + 1)) lines.push(buf.slice(0, i).replace(/\r$/, ""));
+    flush();
+  });
+  process.stdin.on("end", () => { ended = true; flush(); });
+  return {
+    ask(q) {
+      process.stdout.write(q);
+      process.stdin.resume();
+      return new Promise((r) => { waiting = r; flush(); });
+    },
+    pause: () => process.stdin.pause(),
+  };
+}
+
+async function menu(dir) {
+  mkdirSync(dir, { recursive: true });
+  if (!existsSync(join(dir, "mc-local.json"))) await init(dir, {});
+  const input = lineInput();
+  let childRunning = false;
+  process.on("SIGINT", () => { if (!childRunning) { console.log(); process.exit(0); } }); // Ctrl+C in the server goes to the server
+
+  const run = (command, ...args) => new Promise((done) => {
+    input.pause();
+    childRunning = true;
+    const child = spawn(process.execPath, [SELF, command, "--dir", dir, ...args], { stdio: "inherit" });
+    child.on("error", (err) => { childRunning = false; console.error(red(err.message)); done(1); });
+    child.on("exit", (code) => { childRunning = false; javaCache.clear(); done(code ?? 1); });
+  });
+  const pauseForKey = async () => { if ((await input.ask(dim("\n  Press Enter to return to the menu… "))) === null) process.exit(0); };
+  const askLine = async (q) => { const a = await input.ask(q); if (a === null) process.exit(0); return a.trim(); };
+
+  const offerJava = async (cfg) => {
+    const problem = javaProblem(dir, cfg);
+    if (!problem) return true;
+    console.log("\n  " + red(problem.message));
+    const yes = await askLine(`\n  Download Java ${problem.need || 21} into this folder now (~60 MB)? [Y/n] `);
+    if (/^n/i.test(yes)) return false;
+    return (await run("java", String(problem.need || 21))) === 0 && !javaProblem(dir, loadConfig(dir));
+  };
+
+  const startHere = async (args = ["start"]) => {
+    const cfg = loadConfig(dir);
+    if (!existsSync(join(dir, "server.jar"))) return console.log(red("\n  No server installed yet — choose [5] first."));
+    if (!(await offerJava(cfg))) return;
+    console.log(amber("\n  Server console — type 'stop' to save and return to the menu.\n"));
+    await run(...args);
+  };
+
+  for (;;) {
+    const cfg = loadConfig(dir);
+    const running = isRunning(dir);
+    const hasJar = existsSync(join(dir, "server.jar"));
+    const problem = hasJar ? javaProblem(dir, cfg) : null;
+    const lan = lanAddress();
+    if (COLOR) process.stdout.write("\x1b[2J\x1b[H");
+    const line = amber("  " + "═".repeat(50));
+    console.log(`\n${line}\n  ${amber("MINECRAFT SERVER")}  ${dim("· mc-local")}\n${line}`);
+    console.log(`  Folder : ${dir}`);
+    console.log(`  Status : ${running ? green(`● RUNNING (pid ${readPid(dir)})`) : dim("○ stopped")}`);
+    console.log(`  Server : ${hasJar ? `${cfg.type} ${cfg.version}` : red("not installed — choose [5]")}   RAM ${cfg.ram_mb} MB   Port ${cfg.port}`);
+    console.log(`  Java   : ${cfg.java}${problem ? red(`  ✗ needs Java ${problem.need || "?"} — choose [8]`) : hasJar ? green("  ✓") : ""}`);
+    if (running) console.log(`  Join   : ${amber(`localhost:${cfg.port}`)}${lan ? dim(`   same Wi-Fi/LAN: ${lan}:${cfg.port}`) : ""}`);
+    console.log(dim("  " + "─".repeat(50)));
+    console.log(`  ${amber("[1]")} Start server          ${amber("[5]")} Install / change version`);
+    console.log(`  ${amber("[2]")} Stop server           ${amber("[6]")} Back up worlds`);
+    console.log(`  ${amber("[3]")} Restart server        ${amber("[7]")} Settings (RAM, port)`);
+    console.log(`  ${amber("[4]")} Send a command        ${amber("[8]")} Get Java automatically`);
+    console.log(`  ${amber("[9]")} Open server folder    ${amber("[0]")} Exit`);
+    console.log(dim("  Running a server means you accept the Minecraft EULA: https://aka.ms/MinecraftEULA"));
+    const choice = await askLine(`\n  Choose ${amber("0-9")}: `);
+    console.log();
+
+    switch (choice) {
+      case "1":
+        if (running) console.log("  Already running — use [4] to send commands or [2] to stop.");
+        else await startHere();
+        break;
+      case "2":
+        await run("stop");
+        break;
+      case "3":
+        if (running) await run("stop");
+        await startHere();
+        break;
+      case "4": {
+        if (!running) { console.log("  Server is not running."); break; }
+        const cmd = await askLine("  Command (e.g. op Steve, whitelist add Alex, say hi): ");
+        if (cmd) await run("command", "--", cmd); // "--": a command may start with a dash
+        break;
+      }
+      case "5": {
+        if (running) { console.log("  Stop the server first ([2])."); break; }
+        SERVER_TYPES.forEach((t, i) => console.log(`  ${amber(`[${i + 1}]`)} ${t}${t === "paper" ? dim("  (recommended: fast, supports plugins)") : t === "fabric" ? dim("  (mods)") : ""}`));
+        const t = await askLine(`\n  Server type [1]: `);
+        const type = SERVER_TYPES[(Number(t) || 1) - 1];
+        if (!type) { console.log(red("  Not a valid choice.")); break; }
+        const ver = (await askLine("  Minecraft version (Enter = latest, e.g. 1.21.1): ")) || "latest";
+        if ((await run("install", type, ver)) === 0) await offerJava(loadConfig(dir));
+        break;
+      }
+      case "6":
+        await run("backup");
+        break;
+      case "7": {
+        const ramHint = Math.floor(totalmem() / 1048576);
+        const ram = await askLine(`  RAM in MB [${cfg.ram_mb}] (this computer has ${ramHint} MB; 2048–4096 is typical): `);
+        const port = await askLine(`  Port [${cfg.port}]: `);
+        const args = ["init"];
+        if (ram) args.push("--ram", ram);
+        if (port) args.push("--port", port);
+        if (args.length > 1) await run(...args);
+        if (running && args.length > 1) console.log(amber("  Restart the server ([3]) to apply."));
+        break;
+      }
+      case "8": {
+        const need = requiredJava(cfg.version) || 21;
+        const v = await askLine(`  Java version [${need}]: `);
+        await run("java", v || String(need));
+        break;
+      }
+      case "9": {
+        const [cmd, ...args] = IS_WIN ? ["explorer", dir] : process.platform === "darwin" ? ["open", dir] : ["xdg-open", dir];
+        spawn(cmd, args, { detached: true, stdio: "ignore" }).on("error", () => console.log(`  Folder: ${dir}`)).unref();
+        continue;
+      }
+      case "0":
+      case "q":
+        process.exit(0);
+      default:
+        console.log(red("  Not a valid choice."));
+    }
+    await pauseForKey();
+  }
+}
+
+// ---------------------------------------------------------------- main
+
 let parsed;
 try {
   parsed = parseArgs({
     allowPositionals: true,
     options: {
       dir: { type: "string" }, java: { type: "string" }, ram: { type: "string" }, port: { type: "string" },
-      "print-url": { type: "boolean" }, help: { type: "boolean", short: "h" },
+      "print-url": { type: "boolean" }, force: { type: "boolean" }, help: { type: "boolean", short: "h" },
     },
   });
 } catch (err) {
@@ -404,11 +1013,14 @@ try {
 }
 const { values: flags, positionals } = parsed;
 const cmd = flags.help ? "help" : positionals[0] || "help";
-const DIR_COMMANDS = ["init", "start", "stop", "restart", "status", "console", "backup"];
+const DIR_COMMANDS = ["init", "start", "stop", "restart", "status", "console", "backup", "menu"];
 const dir = resolve(flags.dir || (DIR_COMMANDS.includes(cmd) && positionals[1]) || process.env.MC_LOCAL_DIR || process.cwd());
 
 try {
   switch (cmd) {
+    case "menu":
+      await menu(dir);
+      break;
     case "init":
       await init(dir, flags);
       break;
@@ -417,20 +1029,23 @@ try {
       await startServer(dir, flags);
       break;
     case "stop":
-      await stopServer(dir);
+      await stopServer(dir, flags);
       break;
     case "restart":
-      await stopServer(dir);
+      await stopServer(dir, flags);
       await startServer(dir, flags);
       break;
     case "status":
       serverStatus(dir);
       break;
     case "command":
-      sendCommand(dir, positionals.slice(1).join(" "));
+      await sendCommand(dir, positionals.slice(1).join(" "));
       break;
     case "install":
       await install(dir, positionals[1], positionals[2], flags);
+      break;
+    case "java":
+      await installJava(dir, positionals[1], flags);
       break;
     case "backup":
       await backup(dir);

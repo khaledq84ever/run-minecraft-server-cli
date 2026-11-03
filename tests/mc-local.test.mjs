@@ -1,14 +1,17 @@
-// mc-local without network: argument handling, config, a full start/console/stop
-// cycle against a fake Java, and a check that the real JVM accepts our flags.
+// mc-local without network: argument handling, config, Java checks, the built-in zip writer, the
+// menu, and full start/console/command/backup/stop cycles against a fake Java — on Linux, macOS
+// and Windows (the fake is a .cmd wrapper there).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, chmodSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const CLI = fileURLToPath(new URL("../mc-local.mjs", import.meta.url));
+const WIN = process.platform === "win32";
 const tmp = () => mkdtempSync(join(tmpdir(), "mclocal-"));
 
 function run(args, opts = {}) {
@@ -24,26 +27,80 @@ function waitFor(getText, re, ms = 15000) {
   });
 }
 
-/** A stand-in for `java`: records argv, prints Minecraft's ready line, echoes stdin, honours stop/SIGTERM. */
+/** A port nothing listens on right now. */
+function freePort() {
+  return new Promise((ok) => {
+    const s = createServer().listen(0, () => { const { port } = s.address(); s.close(() => ok(port)); });
+  });
+}
+
+/**
+ * A stand-in for `java`: answers -version with FAKE_JAVA_VERSION (default 25), records argv,
+ * prints Minecraft's ready line, echoes console input, says "Saved the game" on a flush, and
+ * exits on "stop" or SIGTERM. FAKE_JAVA_CRASH=1 exits 0 before it is ready (like a bind failure).
+ */
 function fakeJava(dir) {
-  const path = join(dir, "fake-java");
-  writeFileSync(path, `#!${process.execPath}
+  const js = join(dir, "fake-java.cjs");
+  writeFileSync(js, `
+if (process.argv.includes("-version")) {
+  console.error('openjdk version "' + (process.env.FAKE_JAVA_VERSION || "25.0.1") + '" 2026-10-20');
+  process.exit(0);
+}
 require("fs").writeFileSync(${JSON.stringify(join(dir, "argv.json"))}, JSON.stringify(process.argv.slice(2)));
+if (process.env.FAKE_JAVA_CRASH) { console.log("**** FAILED TO BIND TO PORT!"); process.exit(0); }
 console.log("[Server] Done (0.1s)! For help, type \\"help\\"");
 process.on("SIGTERM", () => { console.log("[Server] Saving worlds"); process.exit(143); });
 require("readline").createInterface({ input: process.stdin }).on("line", (l) => {
   console.log("got: " + l);
+  if (l === "save-all flush") console.log("[Server] Saved the game");
   if (l === "stop") process.exit(0);
 });
 `);
-  chmodSync(path, 0o755);
-  return path;
+  if (WIN) {
+    const cmd = join(dir, "fake-java.cmd");
+    writeFileSync(cmd, `@"${process.execPath}" "${js}" %*\r\n`);
+    return cmd;
+  }
+  const sh = join(dir, "fake-java");
+  writeFileSync(sh, `#!/bin/sh\nexec "${process.execPath}" "${js}" "$@"\n`);
+  chmodSync(sh, 0o755);
+  return sh;
+}
+
+/** A server dir with a fake java on a free port. */
+async function fakeServer(version = "26.3") {
+  const dir = tmp();
+  const java = fakeJava(dir);
+  const port = await freePort();
+  await run(["init", dir, "--ram", "768", "--java", java, "--port", String(port)]);
+  const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ ...cfg, version }));
+  writeFileSync(join(dir, "server.jar"), "x");
+  return { dir, port };
+}
+
+function startBg(args, env = {}) {
+  const proc = spawn(process.execPath, [CLI, ...args], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...env } });
+  const s = { proc, out: "" };
+  proc.stdout.on("data", (d) => (s.out += d));
+  proc.stderr.on("data", (d) => (s.out += d));
+  s.exited = new Promise((ok) => proc.on("exit", (code) => ok(code)));
+  return s;
+}
+
+/** Lists a zip by unpacking it with the OS's own tools — proof other programs can read it. */
+function unzipTo(archive) {
+  const out = tmp();
+  if (WIN || process.platform === "darwin") execFileSync("tar", ["-xf", archive, "-C", out]);
+  else execFileSync("unzip", ["-q", archive, "-d", out]);
+  return out;
 }
 
 test("help exits 0 and lists the commands", async () => {
   const r = await run(["--help"]);
   assert.equal(r.code, 0);
   assert.match(r.out, /install <type> <ver>/);
+  assert.match(r.out, /menu/);
 });
 
 test("unknown option is an error, not silently ignored", async () => {
@@ -60,7 +117,9 @@ test("init writes config, eula and server.properties with --port/--ram", async (
   assert.equal(cfg.port, 25601);
   assert.equal(cfg.ram_mb, 2048);
   assert.match(readFileSync(join(dir, "eula.txt"), "utf-8"), /eula=true/);
-  assert.match(readFileSync(join(dir, "server.properties"), "utf-8"), /^server-port=25601$/m);
+  const props = readFileSync(join(dir, "server.properties"), "utf-8");
+  assert.match(props, /^server-port=25601$/m);
+  assert.equal(props.match(/server-port=/g).length, 1);
 });
 
 test("README form 'start --ram 2048' uses the current dir, not a dir named --ram", async () => {
@@ -110,21 +169,57 @@ test("start without Java installed explains the problem", async () => {
   const r = await run(["start", dir, "--java", join(dir, "no-such-java")]);
   assert.equal(r.code, 1);
   assert.match(r.err, /Could not run Java/);
+  assert.match(r.err, /mc-local java/);
   assert.equal(existsSync(join(dir, ".mc-local.pid")), false);
 });
 
-test("start → console input → stop → restart cycle (fake java)", { skip: process.platform === "win32" && "fake java is a POSIX script" }, async () => {
-  const dir = tmp();
-  const java = fakeJava(dir);
-  await run(["init", dir, "--ram", "768", "--java", java]);
-  writeFileSync(join(dir, "server.jar"), "x");
+test("start refuses a Java that is too old for the Minecraft version", async () => {
+  const { dir } = await fakeServer("26.3");
+  const r = await run(["start", dir], { env: { ...process.env, FAKE_JAVA_VERSION: "21.0.4" } });
+  assert.equal(r.code, 1);
+  assert.match(r.err, /Minecraft 26\.3 needs Java 25 or newer, but .* is Java 21/);
+  const old = await fakeServer("1.20.4"); // 1.20.4 runs on 17
+  const s = startBg(["start", old.dir], { FAKE_JAVA_VERSION: "17.0.2" });
+  await waitFor(() => s.out, /Done \(/);
+  assert.equal((await run(["stop", old.dir])).code, 0);
+  assert.equal(await s.exited, 0);
+});
 
-  let out = "";
-  const server = spawn(process.execPath, [CLI, "start", dir], { stdio: ["pipe", "pipe", "pipe"] });
-  server.stdout.on("data", (d) => (out += d));
-  server.stderr.on("data", (d) => (out += d));
-  const exited = new Promise((ok) => server.on("exit", (code) => ok(code)));
-  await waitFor(() => out, /Done \(/);
+test("start refuses a port that is already taken", async () => {
+  const { dir, port } = await fakeServer();
+  const blocker = createServer().listen(port);
+  await new Promise((r) => blocker.once("listening", r));
+  try {
+    const r = await run(["start", dir]);
+    assert.equal(r.code, 1);
+    assert.match(r.err, new RegExp(`Port ${port} is already in use`));
+  } finally {
+    blocker.close();
+  }
+});
+
+test("a server that quits before it is ready is reported as a failure", async () => {
+  const { dir } = await fakeServer();
+  const r = await run(["start", dir], { env: { ...process.env, FAKE_JAVA_CRASH: "1" } });
+  assert.equal(r.code, 1);
+  assert.match(r.out, /stopped before it finished starting/);
+});
+
+test("start writes a missing server.properties with the configured port", async () => {
+  const { dir, port } = await fakeServer();
+  const { rmSync } = await import("node:fs");
+  rmSync(join(dir, "server.properties"));
+  const s = startBg(["start", dir]);
+  await waitFor(() => s.out, /Done \(/);
+  assert.match(readFileSync(join(dir, "server.properties"), "utf-8"), new RegExp(`^server-port=${port}$`, "m"));
+  assert.equal((await run(["stop", dir])).code, 0);
+  assert.equal(await s.exited, 0);
+});
+
+test("start → console → command → stop → restart cycle (fake java)", async () => {
+  const { dir } = await fakeServer();
+  const s = startBg(["start", dir]);
+  await waitFor(() => s.out, /Done \(/);
 
   const argv = JSON.parse(readFileSync(join(dir, "argv.json"), "utf-8"));
   assert.deepEqual(argv.slice(0, 2), ["-Xmx768M", "-Xms768M"]);
@@ -132,25 +227,56 @@ test("start → console input → stop → restart cycle (fake java)", { skip: p
 
   const status = await run(["status", dir]);
   assert.match(status.out, /Running:\s+yes/);
+  assert.match(status.out, /Join:\s+localhost:/);
   assert.equal((await run(["start", dir])).out.includes("already running"), true);
 
-  server.stdin.write("say hello\n"); // the start terminal is the console
-  await waitFor(() => out, /got: say hello/);
+  s.proc.stdin.write("say hello\n"); // the start terminal is the console
+  await waitFor(() => s.out, /got: say hello/);
+
+  const cmd = await run(["command", "op", "Steve", "--dir", dir]); // from another terminal
+  assert.equal(cmd.code, 0, cmd.err);
+  await waitFor(() => s.out, /got: op Steve/);
 
   const stop = await run(["stop", dir]);
   assert.equal(stop.code, 0, stop.err);
   assert.match(stop.out, /Server stopped\./);
-  assert.equal(await exited, 0, "start exits 0 after a normal stop");
+  assert.match(s.out, /got: stop/, "stop typed 'stop' into the console (works on Windows too)");
+  assert.equal(await s.exited, 0, "start exits 0 after a normal stop");
   assert.equal(existsSync(join(dir, ".mc-local.pid")), false);
+  assert.equal(existsSync(join(dir, ".mc-local.ctl")), false);
 
   // restart from a stopped state simply starts it again
-  let out2 = "";
-  const again = spawn(process.execPath, [CLI, "restart", dir], { stdio: ["pipe", "pipe", "pipe"] });
-  again.stdout.on("data", (d) => (out2 += d));
-  const againExited = new Promise((ok) => again.on("exit", ok)); // attach before it can exit
-  await waitFor(() => out2, /Done \(/);
+  const again = startBg(["restart", dir]);
+  await waitFor(() => again.out, /Done \(/);
   assert.equal((await run(["stop", dir])).code, 0);
-  assert.equal(await againExited, 0);
+  assert.equal(await again.exited, 0);
+});
+
+test("the console link rejects a wrong token", async () => {
+  const { dir } = await fakeServer();
+  const s = startBg(["start", dir]);
+  await waitFor(() => s.out, /Done \(/);
+  await waitFor(() => (existsSync(join(dir, ".mc-local.ctl")) ? "y" : ""), /y/);
+  const { port } = JSON.parse(readFileSync(join(dir, ".mc-local.ctl"), "utf-8"));
+  const { createConnection } = await import("node:net");
+  const reply = await new Promise((ok) => {
+    let got = "";
+    const sock = createConnection({ host: "127.0.0.1", port }, () => sock.write(JSON.stringify({ token: "nope", line: "op Mallory" }) + "\n"));
+    sock.on("data", (d) => (got += d));
+    sock.on("close", () => ok(got));
+  });
+  assert.match(reply, /ERR bad token/);
+  assert.doesNotMatch(s.out, /got: op Mallory/);
+  assert.equal((await run(["stop", dir])).code, 0);
+  await s.exited;
+});
+
+test("command without a running server is an error", async () => {
+  const dir = tmp();
+  await run(["init", dir]);
+  const r = await run(["command", "say", "hi", "--dir", dir]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /Server not running/);
 });
 
 test("the JVM flags start uses are accepted by the installed Java", async (t) => {
@@ -161,26 +287,56 @@ test("the JVM flags start uses are accepted by the installed Java", async (t) =>
   execFileSync("java", ["-Xmx64M", "-Xms64M", ...flags, "-version"], { stdio: "pipe" }); // throws on an unknown flag
 });
 
-test("backup archives every world dimension", async () => {
+test("backup writes a standard .zip of every dimension on every OS", async () => {
   const dir = tmp();
   for (const w of ["world", "world_nether", "world_the_end"]) {
-    mkdirSync(join(dir, w), { recursive: true });
-    writeFileSync(join(dir, w, "level.dat"), "data");
+    mkdirSync(join(dir, w, "region"), { recursive: true });
+    writeFileSync(join(dir, w, "level.dat"), "data-" + w);
   }
+  mkdirSync(join(dir, "world", "empty"));
+  writeFileSync(join(dir, "world", "region", "r.0.0.mca"), Buffer.alloc(200_000, 7)); // compressible
+  writeFileSync(join(dir, "world", "région-é.txt"), "utf8 name");
+  writeFileSync(join(dir, "world", "session.lock"), "lock");
   const r = await run(["backup", dir]);
   assert.equal(r.code, 0, r.err);
   const archive = readdirSync(dir).find((f) => f.startsWith("backup-"));
-  assert.ok(archive, "backup file created");
-  const listing = archive.endsWith(".zip")
-    ? execFileSync(process.platform === "win32" ? "tar" : "unzip", process.platform === "win32" ? ["-tf", archive] : ["-l", archive], { cwd: dir }).toString()
-    : execFileSync("tar", ["-tzf", archive], { cwd: dir }).toString();
-  for (const w of ["world", "world_nether", "world_the_end"]) assert.match(listing, new RegExp(`${w}/level\\.dat`));
+  assert.match(archive, /\.zip$/);
+  const out = unzipTo(join(dir, archive));
+  for (const w of ["world", "world_nether", "world_the_end"]) assert.equal(readFileSync(join(out, w, "level.dat"), "utf-8"), "data-" + w);
+  assert.deepEqual(readFileSync(join(out, "world", "region", "r.0.0.mca")), Buffer.alloc(200_000, 7));
+  assert.equal(readFileSync(join(out, "world", "région-é.txt"), "utf-8"), "utf8 name");
+  assert.ok(existsSync(join(out, "world", "empty")), "empty folders are kept");
+  assert.equal(existsSync(join(out, "world", "session.lock")), false, "session.lock is left out");
 });
 
 test("backup without a world fails clearly", async () => {
   const r = await run(["backup", tmp()]);
   assert.equal(r.code, 1);
   assert.match(r.err, /No world\/ directory found/);
+});
+
+test("backup of a running server flushes the world first and resumes autosave", async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "world"));
+  writeFileSync(join(dir, "world", "level.dat"), "data");
+  const s = startBg(["start", dir]);
+  await waitFor(() => s.out, /Done \(/);
+  const r = await run(["backup", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Saved the world/);
+  assert.match(s.out, /got: save-off[\s\S]*got: save-all flush[\s\S]*got: save-on/);
+  assert.equal((await run(["stop", dir])).code, 0);
+  await s.exited;
+});
+
+test("backup of a server it can't reach still works, with a warning", async () => {
+  const dir = tmp();
+  mkdirSync(join(dir, "world"));
+  writeFileSync(join(dir, "world", "level.dat"), "data");
+  writeFileSync(join(dir, ".mc-local.pid"), String(process.pid)); // alive, but no console link
+  const r = await run(["backup", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /server is running/);
 });
 
 test("a corrupt mc-local.json gives a clear message, not a stack trace", async () => {
@@ -200,12 +356,45 @@ test("install refuses to replace server.jar while the server runs", async () => 
   assert.match(r.err, /Stop the server first/);
 });
 
-test("backup of a running server warns that unsaved chunks are missing", async () => {
-  const dir = tmp();
-  mkdirSync(join(dir, "world"));
-  writeFileSync(join(dir, "world", "level.dat"), "data");
-  writeFileSync(join(dir, ".mc-local.pid"), String(process.pid));
-  const r = await run(["backup", dir]);
-  assert.equal(r.code, 0, r.err);
-  assert.match(r.err, /server is running/);
+test("menu: shows status, changes settings, exits on 0", async () => {
+  const dir = join(tmp(), "server");
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  menu.stdin.write("7\n3072\n25599\n\n0\n");
+  assert.equal(await exited, 0, out);
+  assert.match(out, /MINECRAFT SERVER/);
+  assert.match(out, /not installed — choose \[5\]/);
+  const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  assert.equal(cfg.ram_mb, 3072);
+  assert.equal(cfg.port, 25599);
+  assert.match(readFileSync(join(dir, "server.properties"), "utf-8"), /^server-port=25599$/m);
+});
+
+test("menu: start runs the server in this window and returns to the menu after 'stop'", async () => {
+  const { dir } = await fakeServer();
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  await waitFor(() => out, /Choose/);
+  menu.stdin.write("1\n");
+  await waitFor(() => out, /Done \(/);
+  // The server child shares this stdin pipe; give it the console line, then the menu gets the rest.
+  menu.stdin.write("stop\n");
+  await waitFor(() => out, /Server stopped\./);
+  await waitFor(() => out, /Press Enter/);
+  menu.stdin.write("\n0\n");
+  assert.equal(await exited, 0, out);
+  assert.match(out, /got: stop/);
+});
+
+test("menu exits cleanly when its input closes", async () => {
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", join(tmp(), "s")], { stdio: ["pipe", "pipe", "pipe"] });
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  menu.stdin.end();
+  assert.equal(await exited, 0);
 });

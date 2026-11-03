@@ -63,3 +63,30 @@ test("start on an online server says it's already online", { skip: !WIN && "Wind
   const r = await runBat(["1", "0"]);
   assert.match(r.out, /already online/, r.all);
 });
+
+// Minecraft-Server.bat: the double-click menu for a server on this PC.
+const LOCAL_BAT = fileURLToPath(new URL("../Minecraft-Server.bat", import.meta.url));
+const MC_LOCAL = fileURLToPath(new URL("../mc-local.mjs", import.meta.url));
+
+test("Minecraft-Server.bat opens the mc-local menu and makes a server folder", { skip: !WIN && "Windows only" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mcbat-"));
+  writeFileSync(join(dir, "Minecraft-Server.bat"), readFileSync(LOCAL_BAT));
+  writeFileSync(join(dir, "mc-local.mjs"), readFileSync(MC_LOCAL));
+  const inputFile = join(dir, "input.txt");
+  writeFileSync(inputFile, "7\r\n2048\r\n\r\n\r\n0\r\n");
+  const stdin = openSync(inputFile, "r");
+  const child = spawn("cmd.exe", ["/d", "/c", join(dir, "Minecraft-Server.bat")], { stdio: [stdin, "pipe", "pipe"], cwd: dir });
+  let out = "";
+  child.stdout.on("data", (d) => (out += d));
+  child.stderr.on("data", (d) => (out += d));
+  const code = await new Promise((ok) => child.on("close", ok));
+  closeSync(stdin);
+  assert.equal(code, 0, out);
+  assert.match(out, /MINECRAFT SERVER/, out);
+  assert.equal(JSON.parse(readFileSync(join(dir, "server", "mc-local.json"), "utf-8")).ram_mb, 2048, out);
+});
+
+test("Minecraft-Server.bat has CRLF line endings (cmd.exe misreads LF-only labels)", () => {
+  const text = readFileSync(LOCAL_BAT, "latin1");
+  assert.equal(text.split("\n").length, text.split("\r\n").length, "every line ends in CRLF");
+});

@@ -20,7 +20,8 @@ Made by the [CraftHost](https://crafthost-production.up.railway.app) team — fr
 | Tool | What it does | Needs |
 |---|---|---|
 | **`launcher-template.bat`** | Windows one-click launcher for your **CraftHost cloud server**: menu with Start / Stop / Restart / live status, copies the join address to your clipboard | Windows 10+ (nothing else) |
-| **`mc-local.mjs`** | Full CLI to run a Minecraft server **on your own machine**: downloads the jar, starts/stops it, console, backups | Node 22+ & Java |
+| **`Minecraft-Server.bat`** · **`.command`** · **`.sh`** | Double-click menu to run a server **on your own PC** — Windows, macOS and Linux | Node 22+ (Java is fetched for you) |
+| **`mc-local.mjs`** | Full CLI to run a Minecraft server **on your own machine**: downloads the jar (and Java), starts/stops it, console, commands, backups | Node 22+ |
 | **`ch-cli.mjs`** | Terminal client for the CraftHost API — manage your cloud servers without opening the browser | Node 22+ (uses native `WebSocket`) |
 
 <p align="center">
@@ -64,14 +65,50 @@ Plain-text replies on purpose — `cmd.exe` + `curl` can parse them with zero de
 
 ---
 
-## 💻 mc-local — run a server on YOUR machine
+## 🖥️ Run a server on YOUR computer — double-click menu
+
+Works the same on **Windows, macOS and Linux**. Download this repo (Code → Download ZIP), unzip it, then:
+
+| OS | Double-click | or in a terminal |
+|---|---|---|
+| Windows 10/11 | `Minecraft-Server.bat` | `Minecraft-Server.bat` |
+| macOS | `Minecraft-Server.command` (first time: right-click → Open) | `./minecraft-server.sh` |
+| Linux | `minecraft-server.sh` (run in terminal) | `./minecraft-server.sh` |
+
+```
+  ══════════════════════════════════════════════════
+  MINECRAFT SERVER  · mc-local
+  ══════════════════════════════════════════════════
+  Folder : C:\Users\you\run-minecraft-server-cli\server
+  Status : ● RUNNING (pid 4120)
+  Server : paper 26.3   RAM 2048 MB   Port 25565
+  Java   : java/jre-25/jdk-25.0.5+8-jre/bin/java.exe  ✓
+  Join   : localhost:25565   same Wi-Fi/LAN: 192.168.1.20:25565
+  ──────────────────────────────────────────────────
+  [1] Start server          [5] Install / change version
+  [2] Stop server           [6] Back up worlds
+  [3] Restart server        [7] Settings (RAM, port)
+  [4] Send a command        [8] Get Java automatically
+  [9] Open server folder    [0] Exit
+```
+
+First run: **[5]** installs a server (Paper recommended, Enter = latest version) and offers to download the right
+Java for you (Temurin from adoptium.net, checksum-verified, kept inside the `server` folder — nothing installed
+system-wide). Then **[1]** starts it; that window is the server console — type `stop` to save and return to the menu.
+Everything lives in the `server/` folder next to the launcher. The only thing you need first is
+[Node.js 22+](https://nodejs.org) — on Windows the `.bat` offers to install it with `winget`.
+
+## 💻 mc-local — the CLI behind the menu
 
 ```bash
-node mc-local.mjs install paper 1.21.1   # download the server jar
-node mc-local.mjs init                   # create config + accept EULA
-node mc-local.mjs start --ram 2048       # boot it (2 GB heap); this terminal is the server console
-node mc-local.mjs backup                # zip the world
-node mc-local.mjs stop                  # graceful stop
+node mc-local.mjs install paper latest  # download the server jar (or a version: 1.21.1)
+node mc-local.mjs java                  # download the Java this Minecraft version needs into ./java
+node mc-local.mjs init                  # create config + accept EULA
+node mc-local.mjs start --ram 2048      # boot it (2 GB heap); this terminal is the server console
+node mc-local.mjs command op Steve      # from ANY other terminal: type into the server console
+node mc-local.mjs backup                # .zip of every world — safe while running (flushes first)
+node mc-local.mjs stop                  # saves the world, waits for exit
+node mc-local.mjs menu                  # the interactive menu
 ```
 
 Supported engines: **paper · vanilla · fabric · purpur**. Config lives in `mc-local.json`, created on `init`.
@@ -80,7 +117,14 @@ to manage a server in another folder, and `install <type> <ver> --print-url` to 
 Use `latest` as the version for the newest stable release (`install fabric latest`). Paper and vanilla jars are
 checksum-verified while streaming to disk, and `install` refuses to replace the jar of a running server.
 
-> Java 21 is required for Minecraft 1.21+, Java 17 for 1.18–1.20.
+**Same behaviour on every OS:**
+- `stop`, `command` and `backup` talk to the running `start` over a private local link (127.0.0.1 + a random token in
+  `.mc-local.ctl`), which types into the server console. So `stop` always saves the world — on Windows too, where
+  killing the process would not. (`stop --force` kills a server whose console can't be reached.)
+- `backup` writes a standard `.zip` with a built-in zip writer (ZIP64 for big worlds) — no `zip`/`tar` needed, and
+  files a running server keeps locked are skipped instead of failing the backup.
+- `start` checks Java before booting: Minecraft 26.1+ needs **Java 25**, 1.20.5–1.21.x **Java 21**, 1.18–1.20.4
+  **Java 17** — and tells you how to get it (`mc-local java`). It also refuses a port that's already taken.
 
 ## ☁️ ch-cli — CraftHost from the terminal
 
@@ -116,8 +160,8 @@ curl -LO $BASE/paper/LATEST/download   # just download the jar
 ## Tests
 
 ```bash
-npm test            # offline: mc-local, ch-cli (mock API), .bat launcher (Windows only)
-npm run test:live   # RUN_NETWORK_TESTS=1 / RUN_BOOT_TEST=1: real downloads + a real Paper boot (Java 21)
+npm test            # offline: mc-local (fake Java, every OS), ch-cli (mock API), .bat launchers (Windows only)
+npm run test:live   # RUN_NETWORK_TESTS=1 / RUN_BOOT_TEST=1 / RUN_JAVA_DOWNLOAD_TEST=1: real downloads, Java, a real Paper boot
 ```
 
 GitHub Actions runs the offline suite on Linux, Windows and macOS on every push and pull request. Every night it also
@@ -129,7 +173,7 @@ runs the live suite, so a change on Paper's, Mojang's, Fabric's or Purpur's side
 
 **Is it safe to share my .bat?** No — the token inside lets anyone start/stop (not delete) your server. Treat it like a key. Re-download from the dashboard if leaked (the token stays the same today — delete+recreate the server to rotate it).
 
-**Does the .bat work on Mac/Linux?** The .bat is Windows-only, but the endpoints are plain curl — see the four URLs above.
+**Does the .bat work on Mac/Linux?** The cloud launcher `.bat` is Windows-only, but its endpoints are plain curl — see the four URLs above. To run a server **on your own** Mac or Linux PC, use `Minecraft-Server.command` / `minecraft-server.sh`.
 
 **Does CraftHost cost money?** No. Free by design — cosmetic plan tiers only.
 
