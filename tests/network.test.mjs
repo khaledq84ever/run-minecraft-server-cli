@@ -69,6 +69,47 @@ test("purpur install pins a build and verifies its md5", { skip: !NET && "set RU
   assert.ok(existsSync(join(dir, "server.jar")));
 });
 
+test("start fetches the Java the server needs by itself when none is set up", { skip: !BOOT && "set RUN_BOOT_TEST=1", timeout: 900000 }, async () => {
+  const dir = join(mkdtempSync(join(tmpdir(), "mcautojava-")), "srv");
+  assert.equal((await run(["init", dir, "--port", "25612", "--ram", "1024"])).code, 0); // java: plain "java" (PATH)
+  const inst = await run(["install", "paper", "latest", "--dir", dir]); // the newest needs Java 25
+  assert.equal(inst.code, 0, inst.err);
+  let out = "";
+  const server = spawn(process.execPath, [CLI, "start", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  server.stdout.on("data", (d) => (out += d));
+  server.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => server.on("exit", ok));
+  const end = Date.now() + 800000;
+  while (!/Done \(/.test(out)) {
+    if (Date.now() > end || server.exitCode !== null) assert.fail("did not boot:\n" + out.slice(-3000));
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  if (/getting it automatically/.test(out)) assert.match(cfg.java, /^java\/jre-25\//, "saved for next time");
+  assert.equal((await run(["stop", dir])).code, 0);
+  assert.equal(await exited, 0);
+});
+
+test("menu first run: Enter installs the newest Paper and the Java it needs", { skip: !NET && "set RUN_NETWORK_TESTS=1", timeout: 900000 }, async () => {
+  const dir = join(mkdtempSync(join(tmpdir(), "mcfirst-")), "server");
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, NO_COLOR: "1" } });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  const until = async (re, ms) => { const end = Date.now() + ms; while (!re.test(out)) { if (Date.now() > end) assert.fail(`no ${re}:\n${out.slice(-2000)}`); await new Promise((r) => setTimeout(r, 300)); } };
+  await until(/Set up the newest/, 30000);
+  menu.stdin.write("\n"); // Enter = yes
+  await until(/Press Enter/, 840000);
+  menu.stdin.write("\n0\n");
+  assert.equal(await exited, 0, out.slice(-2000));
+  const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  assert.equal(cfg.type, "paper");
+  assert.match(cfg.version, /^\d+\.\d+/, "resolved to a concrete version");
+  assert.ok(existsSync(join(dir, "server.jar")));
+  assert.match(cfg.java, /^java\//, "a private Java was installed for it (the runner's Java 21 is too old for 26.x)");
+});
+
 test("real server: install paper, boot, console command, stop, backup", { skip: !BOOT && "set RUN_BOOT_TEST=1", timeout: 900000 }, async () => {
   const version = process.env.MC_BOOT_VERSION || VERSION;
   const dir = join(mkdtempSync(join(tmpdir(), "mcboot-")), "srv");

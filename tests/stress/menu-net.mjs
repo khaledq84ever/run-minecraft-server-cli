@@ -15,6 +15,7 @@ async function once(typeIdx, typeName) {
   let out = ""; m.stdout.on("data", (d) => (out += d)); m.stderr.on("data", (d) => (out += d));
   const exited = new Promise((ok) => m.on("exit", ok));
   const send = (s) => m.stdin.write(s + "\n");
+  await waitFor(() => out, /Set up the newest/, 20000); send("n"); // [5]/[8] are driven below
   await waitFor(() => out, /Choose 0-9: $/, 20000);
   let i = out.length; send("5");
   await waitFor(() => out.slice(i), /Server type \[1\]/, 10000); send(String(typeIdx));
