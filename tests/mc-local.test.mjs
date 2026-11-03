@@ -476,7 +476,7 @@ test("menu: shows status, changes settings, exits on 0", async () => {
   menu.stdout.on("data", (d) => (out += d));
   menu.stderr.on("data", (d) => (out += d));
   const exited = new Promise((ok) => menu.on("exit", ok));
-  menu.stdin.write("n\n7\n3072\n25599\n60\n5\n\n0\n"); // no first-run setup, then RAM, port, backup every, keep, Enter, exit
+  menu.stdin.write("n\n7\n3072\n25599\n60\n5\n\n\n0\n"); // no first-run setup, then RAM, port, backup every, keep, share (Enter = keep), Enter, exit
   assert.equal(await exited, 0, out);
   assert.match(out, /MINECRAFT SERVER/);
   assert.match(out, /not installed — choose \[5\]/);
