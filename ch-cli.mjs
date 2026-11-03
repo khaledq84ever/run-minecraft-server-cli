@@ -3,6 +3,9 @@ import { readFileSync, writeFileSync, existsSync, chmodSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 
+// `ch-cli logs | head` closes our stdout early: exit quietly, not with an EPIPE stack trace.
+process.stdout.on("error", (err) => { if (err.code === "EPIPE") process.exit(0); throw err; });
+
 const CFG = join(homedir(), ".crafthost-cli.json");
 const BASE = process.env.CRAFTHOST_API || "http://localhost:4000";
 const TIMEOUT_MS = Number(process.env.CRAFTHOST_TIMEOUT_MS) || 20000;
@@ -42,25 +45,51 @@ function readPassword(prompt) {
     stdin.setRawMode(true);
     stdin.setEncoding("utf8");
     let pw = "";
-    const onData = (ch) => {
-      if (ch === "\r" || ch === "\n" || ch === "\u0004") {
-        stdin.setRawMode(false);
-        stdin.pause();
-        stdin.off("data", onData);
-        stdout.write("\n");
-        resolve(pw);
-      } else if (ch === "\u0003") {
-        stdin.setRawMode(false);
-        reject(new Error("Cancelled"));
-      } else if (ch === "\u007f" || ch === "\b") {
-        pw = pw.slice(0, -1);
-      } else {
-        pw += ch;
+    const done = () => {
+      stdin.setRawMode(false);
+      stdin.pause();
+      stdin.off("data", onData);
+    };
+    // A paste arrives as one chunk ("secret\r"), so look at every character.
+    const onData = (chunk) => {
+      for (const ch of chunk) {
+        if (ch === "\r" || ch === "\n" || ch === "\u0004") {
+          done();
+          stdout.write("\n");
+          return resolve(pw);
+        } else if (ch === "\u0003") {
+          done();
+          stdout.write("\n");
+          return reject(new Error("Cancelled"));
+        } else if (ch === "\u007f" || ch === "\b") {
+          pw = pw.slice(0, -1);
+        } else if (ch >= " ") {
+          pw += ch;
+        }
       }
     };
     stdin.on("data", onData);
   });
 }
+/** Reads one line (the keyboard, or piped stdin). */
+function readLine(prompt) {
+  return new Promise((resolve) => {
+    const { stdin, stdout } = process;
+    stdout.write(prompt);
+    stdin.setEncoding("utf8");
+    let data = "";
+    const finish = () => { stdin.off("data", onData); stdin.pause(); resolve(data.split(/\r?\n/)[0]); };
+    const onData = (c) => { data += c; if (/\r?\n/.test(data)) finish(); };
+    stdin.on("data", onData);
+    stdin.once("end", finish);
+  });
+}
+
+/** True for URLs that never leave this machine. */
+function isLocal(base) {
+  try { return ["localhost", "127.0.0.1", "[::1]"].includes(new URL(base).hostname); } catch { return false; }
+}
+
 function save(data) {
   // The session token grants full account access: keep it private to this user.
   writeFileSync(CFG, JSON.stringify(data, null, 2), { mode: 0o600 });
@@ -84,6 +113,9 @@ async function api(method, path, body) {
   } catch {
     data = { raw: text };
   }
+  if (res.status === 401) {
+    throw new Error(cfg.token ? "Session expired or revoked — run: ch-cli login <email>" : "Not logged in (run: ch-cli login <email>)");
+  }
   if (!res.ok && !data.ok)
     throw new Error(data.error || data.raw || res.statusText);
   return data;
@@ -91,6 +123,9 @@ async function api(method, path, body) {
 
 async function login(email, password) {
   if (!email) throw new Error("Usage: ch-cli login <email>   (you'll be asked for the password)");
+  if (BASE.startsWith("http://") && !isLocal(BASE)) {
+    console.error(`Warning: ${BASE} is plain http — your password and session travel unencrypted. Use https:// if the server supports it.`);
+  }
   // A password on the command line lands in shell history and `ps`; prefer the prompt or env var.
   password ||= process.env.CRAFTHOST_PASSWORD || (await readPassword("Password: "));
   if (!password) throw new Error("No password given");
@@ -179,9 +214,9 @@ async function tailLogs(id) {
   const s = await findServer(id);
   const wsUrl = BASE.replace(/^http/, "ws") + `/ws/servers/${s.id}/logs`;
   const cfg = load();
-  const ws = new WebSocket(
-    wsUrl + "?token=" + encodeURIComponent(cfg.token || "")
-  );
+  if (!cfg.token) throw new Error("Not logged in (run: ch-cli login <email>)");
+  // Token as a cookie, not ?token= — URLs end up in proxy and access logs.
+  const ws = new WebSocket(wsUrl, { headers: { Cookie: `token=${cfg.token}` } });
   ws.addEventListener("message", (ev) => {
     let msg;
     try { msg = JSON.parse(String(ev.data)); } catch { return; }
@@ -215,8 +250,13 @@ async function createServer(args) {
   }
 }
 
-async function deleteServer(id) {
+async function deleteServer(id, yes) {
   const s = await findServer(id);
+  if (!yes) {
+    console.log(`This permanently deletes '${s.name}' (${s.id}) and its worlds.`);
+    const typed = await readLine(`Type the server name to confirm: `);
+    if (typed.trim() !== s.name) throw new Error("Name didn't match; nothing was deleted. (Scripts: add --yes)");
+  }
   const data = await api("DELETE", `/servers/${s.id}`);
   console.log("Deleted:", data.message || "OK");
 }
@@ -237,7 +277,7 @@ Commands:
     --version <version>             MC version (default: latest)
     --plan <plan>                   Plan (free, basic, premium)
     --region <region>               Region (eu, us)
-  delete <id>                     Delete a server
+  delete <id> [--yes]             Delete a server (asks you to type its name unless --yes)
   help                            Show this help
 
 Environment:
@@ -246,6 +286,7 @@ Environment:
   CRAFTHOST_TIMEOUT_MS  Give up on an unresponsive API after this many ms (default: 20000)
 `;
 
+const BOOLEAN_FLAGS = new Set(["yes"]);
 const args = {};
 const positional = [];
 for (let i = 2; i < process.argv.length; i++) {
@@ -254,7 +295,7 @@ for (let i = 2; i < process.argv.length; i++) {
     const eq = a.indexOf("=");
     if (eq !== -1) {
       args[a.slice(2, eq)] = a.slice(eq + 1);
-    } else if (i + 1 < process.argv.length && !process.argv[i + 1].startsWith("--")) {
+    } else if (!BOOLEAN_FLAGS.has(a.slice(2)) && i + 1 < process.argv.length && !process.argv[i + 1].startsWith("--")) {
       args[a.slice(2)] = process.argv[++i];
     } else {
       args[a.slice(2)] = true;
@@ -298,10 +339,17 @@ try {
       await createServer(args);
       break;
     case "delete":
-      await deleteServer(positional[1]);
+      await deleteServer(positional[1], args.yes === true);
+      break;
+    case "help":
+    case "--help":
+    case "-h":
+      console.log(HELP);
       break;
     default:
+      console.error(`Unknown command: ${cmd}`);
       console.log(HELP);
+      process.exit(2);
   }
 } catch (err) {
   console.error("Error:", err.message);

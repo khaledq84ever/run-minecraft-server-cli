@@ -5,16 +5,19 @@ import { spawn, spawnSync } from "child_process";
 import { createHash, randomBytes, timingSafeEqual } from "crypto";
 import {
   readFileSync, writeFileSync, existsSync, mkdirSync, statSync, unlinkSync, renameSync, rmSync,
-  createWriteStream, readdirSync, openSync, writeSync, closeSync,
+  createWriteStream, readdirSync, openSync, readSync, writeSync, closeSync, fstatSync,
 } from "fs";
 import { createConnection, createServer } from "net";
 import { networkInterfaces, totalmem } from "os";
 import { Readable, Transform } from "stream";
 import { pipeline } from "stream/promises";
-import { join, resolve, isAbsolute, relative } from "path";
+import { join, resolve, isAbsolute, relative, basename, dirname } from "path";
 import { fileURLToPath } from "url";
 import { parseArgs } from "util";
 import * as zlib from "zlib";
+
+// `mc-local status | head` closes our stdout early: exit quietly, not with an EPIPE stack trace.
+process.stdout.on("error", (err) => { if (err.code === "EPIPE") process.exit(0); throw err; });
 
 const HELP = `
 Usage: mc-local <command> [args] [options]
@@ -31,6 +34,7 @@ Commands:
   console [dir]           Same as start (the console is the start terminal)
   command <cmd>           Send one console command to the running server (e.g. command op Steve)
   backup [dir]            Zip world/, world_nether/, world_the_end/ (safe while running)
+  restore [backup.zip]    Put a backup's worlds back (default: the newest); the current ones are kept aside
 
 Options:
   --dir   <path>          Server directory (default: $MC_LOCAL_DIR or current dir)
@@ -836,6 +840,132 @@ async function backup(dir) {
   console.log(`Backup saved: ${backupPath} (${(size / 1024 / 1024).toFixed(1)} MB)`);
 }
 
+// ---------------------------------------------------------------- restore (built-in zip reader)
+
+/** Lists a zip's entries from its central directory (ZIP64 aware), reading only what it needs. */
+function readZipIndex(fd) {
+  const size = fstatSync(fd).size;
+  const read = (pos, len) => {
+    const b = Buffer.alloc(len);
+    let got = 0;
+    while (got < len) {
+      const n = readSync(fd, b, got, len - got, pos + got);
+      if (n === 0) break;
+      got += n;
+    }
+    return b.subarray(0, got);
+  };
+  const tailLen = Math.min(size, 65_557); // EOCD (22) + max comment (65535)
+  const tail = read(size - tailLen, tailLen);
+  const eocd = tail.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  if (eocd < 0) throw new Error("not a zip file (no end-of-archive record)");
+  let count = tail.readUInt16LE(eocd + 10);
+  let cdSize = tail.readUInt32LE(eocd + 12);
+  let cdStart = tail.readUInt32LE(eocd + 16);
+  if (count === 0xffff || cdSize === 0xffffffff || cdStart === 0xffffffff) {
+    const locPos = size - tailLen + eocd - 20;
+    const loc = read(locPos, 20);
+    if (loc.readUInt32LE(0) !== 0x07064b50) throw new Error("broken ZIP64 archive");
+    const rec = read(Number(loc.readBigUInt64LE(8)), 56);
+    if (rec.readUInt32LE(0) !== 0x06064b50) throw new Error("broken ZIP64 archive");
+    count = Number(rec.readBigUInt64LE(32));
+    cdSize = Number(rec.readBigUInt64LE(40));
+    cdStart = Number(rec.readBigUInt64LE(48));
+  }
+  const cd = read(cdStart, cdSize);
+  const entries = [];
+  for (let p = 0; entries.length < count; ) {
+    if (cd.readUInt32LE(p) !== 0x02014b50) throw new Error("broken central directory");
+    const flags = cd.readUInt16LE(p + 8);
+    const e = {
+      method: cd.readUInt16LE(p + 10), crc: cd.readUInt32LE(p + 16),
+      csize: cd.readUInt32LE(p + 20), size: cd.readUInt32LE(p + 24), offset: cd.readUInt32LE(p + 42),
+    };
+    const nameLen = cd.readUInt16LE(p + 28);
+    const extraLen = cd.readUInt16LE(p + 30);
+    const commentLen = cd.readUInt16LE(p + 32);
+    e.name = cd.subarray(p + 46, p + 46 + nameLen).toString(flags & 0x0800 ? "utf8" : "latin1");
+    // ZIP64 extra field: the 0xffffffff fields follow, in order size, csize, offset.
+    for (let x = p + 46 + nameLen; x < p + 46 + nameLen + extraLen; ) {
+      const id = cd.readUInt16LE(x);
+      const len = cd.readUInt16LE(x + 2);
+      if (id === 1) {
+        let q = x + 4;
+        for (const k of ["size", "csize", "offset"]) if (e[k] === 0xffffffff) { e[k] = Number(cd.readBigUInt64LE(q)); q += 8; }
+      }
+      x += 4 + len;
+    }
+    if (flags & 1) throw new Error(`${e.name} is encrypted`);
+    entries.push(e);
+    p += 46 + nameLen + extraLen + commentLen;
+  }
+  return { entries, read };
+}
+
+/** Rejects names that could escape the target folder or touch anything but the worlds. */
+function safeWorldPath(name) {
+  if (name.includes("\\") || name.includes("\0") || /^[a-z]:/i.test(name) || name.startsWith("/")) return null;
+  const parts = name.split("/").filter((x) => x !== "");
+  if (!parts.length || parts.some((x) => x === "." || x === "..")) return null;
+  return WORLDS.includes(parts[0]) ? parts : null;
+}
+
+function listBackups(dir) {
+  return readdirSync(dir)
+    .filter((f) => /^backup-.*\.zip$/.test(f))
+    .map((f) => ({ name: f, path: join(dir, f), ...statSync(join(dir, f)) }))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+}
+
+async function restore(dir, file) {
+  if (isRunning(dir)) throw new Error("Stop the server first (mc-local stop) — it has the world open.");
+  const archive = file ? resolve(dir, file) : listBackups(dir)[0]?.path;
+  if (!archive) throw new Error("No backup-*.zip in this folder. Make one with 'mc-local backup', or pass the zip's path.");
+  if (!existsSync(archive)) throw new Error(`${archive} not found`);
+  const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  const staging = join(dir, `.restore-${ts}`);
+  const fd = openSync(archive, "r");
+  const restored = new Set();
+  try {
+    const { entries, read } = readZipIndex(fd);
+    for (const e of entries) {
+      const parts = safeWorldPath(e.name);
+      if (!parts) throw new Error(`refusing '${e.name}': backups may only contain ${WORLDS.join("/, ")}/`);
+      restored.add(parts[0]);
+      const target = join(staging, ...parts);
+      if (e.name.endsWith("/")) { mkdirSync(target, { recursive: true }); continue; }
+      const head = read(e.offset, 30);
+      if (head.readUInt32LE(0) !== 0x04034b50) throw new Error(`${e.name}: broken entry`);
+      const start = e.offset + 30 + head.readUInt16LE(26) + head.readUInt16LE(28);
+      const raw = read(start, e.csize);
+      const data = e.method === 0 ? raw : e.method === 8 ? zlib.inflateRawSync(raw) : null;
+      if (!data) throw new Error(`${e.name}: unsupported compression method ${e.method}`);
+      if (data.length !== e.size || crc32(data) !== e.crc) throw new Error(`${e.name} is damaged (checksum mismatch)`);
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, data);
+    }
+    if (!restored.size) throw new Error("the backup has no world folders");
+  } catch (err) {
+    rmSync(staging, { recursive: true, force: true });
+    throw new Error(`Can't restore ${basename(archive)}: ${err.message}. Nothing was changed.`);
+  } finally {
+    closeSync(fd);
+  }
+  // Everything unpacked and checked: now swap folders (renames, so this part can't half-fail on disk space).
+  const kept = [];
+  for (const w of restored) {
+    if (existsSync(join(dir, w))) {
+      const aside = `${w}.before-restore-${ts}`;
+      renameSync(join(dir, w), join(dir, aside));
+      kept.push(aside);
+    }
+    renameSync(join(staging, w), join(dir, w));
+  }
+  rmSync(staging, { recursive: true, force: true });
+  console.log(`Restored ${[...restored].join(", ")} from ${basename(archive)}.`);
+  if (kept.length) console.log(`The previous worlds were kept as ${kept.join(", ")} — delete them once you're happy.`);
+}
+
 // ---------------------------------------------------------------- interactive menu
 
 const COLOR = process.stdout.isTTY && !process.env.NO_COLOR;
@@ -924,7 +1054,7 @@ async function menu(dir) {
     if (running) console.log(`  Join   : ${amber(`localhost:${cfg.port}`)}${lan ? dim(`   same Wi-Fi/LAN: ${lan}:${cfg.port}`) : ""}`);
     console.log(dim("  " + "─".repeat(50)));
     console.log(`  ${amber("[1]")} Start server          ${amber("[5]")} Install / change version`);
-    console.log(`  ${amber("[2]")} Stop server           ${amber("[6]")} Back up worlds`);
+    console.log(`  ${amber("[2]")} Stop server           ${amber("[6]")} Back up / restore`);
     console.log(`  ${amber("[3]")} Restart server        ${amber("[7]")} Settings (RAM, port)`);
     console.log(`  ${amber("[4]")} Send a command        ${amber("[8]")} Get Java automatically`);
     console.log(`  ${amber("[9]")} Open server folder    ${amber("[0]")} Exit`);
@@ -960,9 +1090,20 @@ async function menu(dir) {
         if ((await run("install", type, ver)) === 0) await offerJava(loadConfig(dir));
         break;
       }
-      case "6":
-        await run("backup");
+      case "6": {
+        const backups = listBackups(dir);
+        console.log(`  ${amber("[1]")} Make a backup now${running ? dim("  (safe while running)") : ""}`);
+        backups.slice(0, 8).forEach((b, i) =>
+          console.log(`  ${amber(`[${i + 2}]`)} Restore ${b.name}  ${dim(`${(b.size / 1048576).toFixed(1)} MB`)}`));
+        const pick = Number((await askLine(`\n  Choose [1]: `)) || 1);
+        if (pick === 1) await run("backup");
+        else if (backups[pick - 2] && pick >= 2 && pick <= 9) {
+          if (running) { console.log("  Stop the server first ([2])."); break; }
+          const ok = await askLine(`  Replace the current worlds with ${backups[pick - 2].name}? (they are kept aside) [y/N] `);
+          if (/^y/i.test(ok)) await run("restore", "--", backups[pick - 2].path);
+        } else console.log(red("  Not a valid choice."));
         break;
+      }
       case "7": {
         const ramHint = Math.floor(totalmem() / 1048576);
         const ram = await askLine(`  RAM in MB [${cfg.ram_mb}] (this computer has ${ramHint} MB; 2048–4096 is typical): `);
@@ -1013,7 +1154,7 @@ try {
 }
 const { values: flags, positionals } = parsed;
 const cmd = flags.help ? "help" : positionals[0] || "help";
-const DIR_COMMANDS = ["init", "start", "stop", "restart", "status", "console", "backup", "menu"];
+const DIR_COMMANDS = ["init", "start", "stop", "restart", "status", "console", "backup", "menu"]; // restore's argument is a file
 const dir = resolve(flags.dir || (DIR_COMMANDS.includes(cmd) && positionals[1]) || process.env.MC_LOCAL_DIR || process.cwd());
 
 try {
@@ -1049,6 +1190,9 @@ try {
       break;
     case "backup":
       await backup(dir);
+      break;
+    case "restore":
+      await restore(dir, positionals[1]);
       break;
     case "help":
       console.log(HELP);
