@@ -43,8 +43,10 @@ Options:
   --port  <port>          Server port (default: 25565)
   --print-url             install/java: print the resolved download URL, don't download
   --force                 stop: kill the server if its console can't be reached (unsaved changes are lost)
+  --backup-every <min>    While running, back up every <min> minutes (0 = off) as backup-auto-*.zip
+  --keep <n>              Keep the newest <n> automatic backups (default 10); manual ones are never deleted
 
-  --java/--ram/--port are saved to mc-local.json and used from then on.
+  --java/--ram/--port/--backup-every/--keep are saved to mc-local.json and used from then on.
 
 Files:
   mc-local.json           Server config (auto-created on init)
@@ -52,7 +54,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.2.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.3.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 
@@ -74,7 +76,7 @@ function jvmFlags(ramMb) {
   });
 }
 
-const DEFAULT_CONFIG = { java: "java", ram_mb: 1024, port: 25565, type: "paper", version: "1.21.1" };
+const DEFAULT_CONFIG = { java: "java", ram_mb: 1024, port: 25565, type: "paper", version: "1.21.1", backup_every_min: 0, backup_keep: 10 };
 const SERVER_TYPES = ["paper", "vanilla", "fabric", "purpur"];
 const WORLDS = ["world", "world_nether", "world_the_end"];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -110,6 +112,8 @@ function applyFlags(dir, cfg, flags) {
     changed = true;
   }
   if (flags.ram !== undefined) { cfg.ram_mb = positiveInt("ram", flags.ram, 1_048_576, 512); changed = true; } // MC needs 512+
+  if (flags["backup-every"] !== undefined) { cfg.backup_every_min = positiveInt("backup-every", flags["backup-every"], 10_080, 0); changed = true; }
+  if (flags.keep !== undefined) { cfg.backup_keep = positiveInt("keep", flags.keep, 1000); changed = true; }
   if (flags.port !== undefined) {
     cfg.port = positiveInt("port", flags.port, 65535);
     changed = true;
@@ -467,12 +471,27 @@ async function startServer(dir, flags) {
   const saveTimer = setInterval(() => {
     if (proc.exitCode === null) proc.stdin.write("save-all\n");
   }, 300_000);
+  // Scheduled backups run in a child process: zipping a big world here would stall reading the server's
+  // output, and a server whose output pipe is full freezes. The child uses the console link like `backup`.
+  let backingUp = false;
+  const backupTimer = cfg.backup_every_min > 0 && setInterval(() => {
+    if (!ready || backingUp || proc.exitCode !== null) return;
+    backingUp = true;
+    const child = spawn(process.execPath, [SELF, "backup", "--auto", "--dir", dir], { stdio: ["ignore", "pipe", "pipe"] });
+    const relay = (d) => { for (const l of d.toString().split(/\r?\n/)) if (l.trim()) console.log(`[mc-local] ${l}`); };
+    child.stdout.on("data", relay);
+    child.stderr.on("data", relay);
+    child.on("error", (err) => { backingUp = false; console.log(`[mc-local] automatic backup failed: ${err.message}`); });
+    child.on("exit", () => { backingUp = false; });
+  }, cfg.backup_every_min * 60_000);
+  if (backupTimer) console.log(`Automatic backups every ${cfg.backup_every_min} min (keeping the newest ${cfg.backup_keep}).`);
   const gracefulStop = () => {
     if (proc.exitCode === null) proc.stdin.write("stop\n");
   };
   for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, gracefulStop); // SIGHUP: terminal window closed
   proc.on("exit", (code, signal) => {
     clearInterval(saveTimer);
+    if (backupTimer) clearInterval(backupTimer);
     control.close();
     for (const f of [pidFile(dir), controlFile(dir)]) try { unlinkSync(f); } catch {}
     // 143 = 128 + SIGTERM: the result of `mc-local stop` on an older mc-local, not a failure.
@@ -532,6 +551,7 @@ function serverStatus(dir) {
   console.log(`Java:      ${cfg.java}`);
   console.log(`JAR:       ${jarSize}`);
   console.log(`PID:       ${running ? readPid(dir) : "N/A"}`);
+  console.log(`Backups:   ${cfg.backup_every_min > 0 ? `every ${cfg.backup_every_min} min, keep ${cfg.backup_keep}` : "manual only"}`);
   if (running) {
     const lan = lanAddress();
     console.log(`Join:      localhost:${cfg.port}${lan ? `  (same network: ${lan}:${cfg.port})` : ""}`);
@@ -835,7 +855,15 @@ function writeZip(zipPath, root, folders) {
   return { files: entries.length, skipped };
 }
 
-async function backup(dir) {
+/** Deletes the oldest automatic backups beyond `keep`. Manual backups are never touched. */
+function pruneAutoBackups(dir, keep) {
+  const autos = listBackups(dir).filter((b) => b.name.startsWith("backup-auto-"));
+  for (const old of autos.slice(keep)) {
+    try { unlinkSync(old.path); console.log(`Removed old automatic backup ${old.name}`); } catch {}
+  }
+}
+
+async function backup(dir, { auto = false } = {}) {
   const worlds = WORLDS.filter((w) => existsSync(join(dir, w)));
   if (!worlds.length) throw new Error("No world/ directory found.");
   let paused = false;
@@ -850,7 +878,7 @@ async function backup(dir) {
     }
   }
   const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  const backupPath = join(dir, `backup-${ts}.zip`);
+  const backupPath = join(dir, `backup-${auto ? "auto-" : ""}${ts}.zip`);
   let result;
   try {
     result = writeZip(backupPath, dir, worlds);
@@ -860,6 +888,7 @@ async function backup(dir) {
   if (result.skipped.length) console.warn(`Skipped ${result.skipped.length} file(s) in use: ${result.skipped.slice(0, 5).join(", ")}`);
   const size = statSync(backupPath).size;
   console.log(`Backup saved: ${backupPath} (${(size / 1024 / 1024).toFixed(1)} MB)`);
+  if (auto) pruneAutoBackups(dir, loadConfig(dir).backup_keep);
 }
 
 // ---------------------------------------------------------------- restore (built-in zip reader)
@@ -1080,7 +1109,7 @@ async function menu(dir) {
     console.log(dim("  " + "─".repeat(50)));
     console.log(`  ${amber("[1]")} Start server          ${amber("[5]")} Install / change version`);
     console.log(`  ${amber("[2]")} Stop server           ${amber("[6]")} Back up / restore`);
-    console.log(`  ${amber("[3]")} Restart server        ${amber("[7]")} Settings (RAM, port)`);
+    console.log(`  ${amber("[3]")} Restart server        ${amber("[7]")} Settings (RAM, port, auto-backup)`);
     console.log(`  ${amber("[4]")} Send a command        ${amber("[8]")} Get Java automatically`);
     console.log(`  ${amber("[9]")} Open server folder    ${amber("[0]")} Exit`);
     console.log(dim("  Running a server means you accept the Minecraft EULA: https://aka.ms/MinecraftEULA"));
@@ -1133,9 +1162,13 @@ async function menu(dir) {
         const ramHint = Math.floor(totalmem() / 1048576);
         const ram = await askLine(`  RAM in MB [${cfg.ram_mb}] (this computer has ${ramHint} MB; 2048–4096 is typical): `);
         const port = await askLine(`  Port [${cfg.port}]: `);
+        const every = await askLine(`  Automatic backup every N minutes, 0 = off [${cfg.backup_every_min}]: `);
+        const keep = Number(every) > 0 ? await askLine(`  Keep how many automatic backups [${cfg.backup_keep}]: `) : "";
         const args = ["init"];
         if (ram) args.push("--ram", ram);
         if (port) args.push("--port", port);
+        if (every) args.push("--backup-every", every);
+        if (keep) args.push("--keep", keep);
         if (args.length > 1) await run(...args);
         if (running && args.length > 1) console.log(amber("  Restart the server ([3]) to apply."));
         break;
@@ -1170,6 +1203,7 @@ try {
     options: {
       dir: { type: "string" }, java: { type: "string" }, ram: { type: "string" }, port: { type: "string" },
       "print-url": { type: "boolean" }, force: { type: "boolean" }, help: { type: "boolean", short: "h" },
+      "backup-every": { type: "string" }, keep: { type: "string" }, auto: { type: "boolean" },
     },
   });
 } catch (err) {
@@ -1214,7 +1248,7 @@ try {
       await installJava(dir, positionals[1], flags);
       break;
     case "backup":
-      await backup(dir);
+      await backup(dir, { auto: !!flags.auto });
       break;
     case "restore":
       await restore(dir, positionals[1]);

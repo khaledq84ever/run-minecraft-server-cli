@@ -364,13 +364,15 @@ test("menu: shows status, changes settings, exits on 0", async () => {
   menu.stdout.on("data", (d) => (out += d));
   menu.stderr.on("data", (d) => (out += d));
   const exited = new Promise((ok) => menu.on("exit", ok));
-  menu.stdin.write("7\n3072\n25599\n\n0\n");
+  menu.stdin.write("7\n3072\n25599\n60\n5\n\n0\n"); // RAM, port, backup every, keep, Enter, exit
   assert.equal(await exited, 0, out);
   assert.match(out, /MINECRAFT SERVER/);
   assert.match(out, /not installed — choose \[5\]/);
   const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
   assert.equal(cfg.ram_mb, 3072);
   assert.equal(cfg.port, 25599);
+  assert.equal(cfg.backup_every_min, 60);
+  assert.equal(cfg.backup_keep, 5);
   assert.match(readFileSync(join(dir, "server.properties"), "utf-8"), /^server-port=25599$/m);
 });
 
@@ -485,4 +487,42 @@ test("start refuses more RAM than the computer has", async () => {
   const r = await run(["start", dir, "--ram", "1048000"]);
   assert.equal(r.code, 1);
   assert.match(r.err, /this computer has \d+ MB/);
+});
+
+test("automatic backups: settings are saved, old auto backups pruned, manual ones kept", async () => {
+  const dir = tmp();
+  assert.equal((await run(["init", dir, "--backup-every", "30", "--keep", "2"])).code, 0);
+  const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  assert.equal(cfg.backup_every_min, 30);
+  assert.equal(cfg.backup_keep, 2);
+  assert.match((await run(["status", dir])).out, /Backups:\s+every 30 min, keep 2/);
+  mkdirSync(join(dir, "world"));
+  writeFileSync(join(dir, "world", "level.dat"), "data");
+  writeFileSync(join(dir, "backup-2020-01-01T00-00-00.zip"), "manual"); // a manual backup must survive
+  const { utimesSync } = await import("node:fs");
+  for (let i = 0; i < 3; i++) {
+    const r = await run(["backup", "--auto", "--dir", dir]);
+    assert.equal(r.code, 0, r.err);
+    // distinct names and ages without waiting a second between runs
+    const latest = readdirSync(dir).filter((f) => f.startsWith("backup-auto-")).sort().at(-1);
+    const renamed = join(dir, `backup-auto-2026-01-0${i + 1}T00-00-00.zip`);
+    (await import("node:fs")).renameSync(join(dir, latest), renamed);
+    utimesSync(renamed, new Date(2026, 0, i + 1), new Date(2026, 0, i + 1));
+  }
+  const r = await run(["backup", "--auto", "--dir", dir]);
+  assert.match(r.out, /Removed old automatic backup backup-auto-2026-01-0[12]/);
+  const autos = readdirSync(dir).filter((f) => f.startsWith("backup-auto-"));
+  assert.equal(autos.length, 2, autos.join(", "));
+  assert.ok(existsSync(join(dir, "backup-2020-01-01T00-00-00.zip")), "manual backups are never pruned");
+});
+
+test("start announces the backup schedule; --backup-every rejects nonsense", async () => {
+  const { dir } = await fakeServer();
+  assert.equal((await run(["init", dir, "--backup-every", "abc"])).code, 1);
+  await run(["init", dir, "--backup-every", "15"]);
+  const s = startBg(["start", dir]);
+  await waitFor(() => s.out, /Done \(/);
+  assert.match(s.out, /Automatic backups every 15 min \(keeping the newest 10\)/);
+  assert.equal((await run(["stop", dir])).code, 0);
+  await s.exited;
 });
