@@ -54,7 +54,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.3.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.3.2 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 
@@ -571,6 +571,12 @@ async function stopServer(dir, flags = {}) {
   else throw new Error("Server did not stop within 120 s (pid " + pid + ").");
 }
 
+/** "5 min ago", "3 h ago", "2 days ago". */
+function ago(ms) {
+  const min = Math.max(0, Math.round((Date.now() - ms) / 60_000));
+  return min < 60 ? `${min} min ago` : min < 2880 ? `${Math.round(min / 60)} h ago` : `${Math.round(min / 1440)} days ago`;
+}
+
 function lanAddress() {
   for (const list of Object.values(networkInterfaces())) {
     for (const a of list || []) if (a.family === "IPv4" && !a.internal) return a.address;
@@ -593,6 +599,8 @@ function serverStatus(dir) {
   console.log(`JAR:       ${jarSize}`);
   console.log(`PID:       ${running ? readPid(dir) : "N/A"}`);
   console.log(`Backups:   ${cfg.backup_every_min > 0 ? `every ${cfg.backup_every_min} min, keep ${cfg.backup_keep}` : "manual only"}`);
+  const last = listBackups(dir)[0];
+  console.log(`Last:      ${last ? `${last.name} (${ago(last.mtimeMs)})` : "no backup yet — mc-local backup"}`);
   if (running) {
     const lan = lanAddress();
     console.log(`Join:      localhost:${cfg.port}${lan ? `  (same network: ${lan}:${cfg.port})` : ""}`);
@@ -1009,6 +1017,7 @@ function safeWorldPath(name) {
 }
 
 function listBackups(dir) {
+  if (!existsSync(dir)) return [];
   return readdirSync(dir)
     .filter((f) => /^backup-.*\.zip$/.test(f))
     .map((f) => ({ name: f, path: join(dir, f), ...statSync(join(dir, f)) }))
@@ -1189,7 +1198,7 @@ async function menu(dir) {
         await run("stop");
         break;
       case "3":
-        if (running) await run("stop");
+        if (running && (await run("stop")) !== 0) break; // still running: don't start a second copy
         await startHere();
         break;
       case "4": {

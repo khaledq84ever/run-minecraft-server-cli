@@ -391,6 +391,7 @@ test("two backups in the same second get separate files", async () => {
   const r = await run(["backup", dir]);
   assert.equal(r.code, 0, r.err);
   assert.equal(readFileSync(join(dir, `backup-${ts}.zip`), "utf-8"), "taken", "the existing backup is not overwritten");
+  assert.match((await run(["status", dir])).out, /Last:\s+backup-\S+\.zip \(0 min ago\)/);
   assert.equal(readdirSync(dir).filter((f) => /^backup-.*\.zip$/.test(f)).length, 2);
 });
 
@@ -601,6 +602,7 @@ test("automatic backups: settings are saved, old auto backups pruned, manual one
   assert.equal(cfg.backup_every_min, 30);
   assert.equal(cfg.backup_keep, 2);
   assert.match((await run(["status", dir])).out, /Backups:\s+every 30 min, keep 2/);
+  assert.match((await run(["status", dir])).out, /Last:\s+no backup yet/);
   mkdirSync(join(dir, "world"));
   writeFileSync(join(dir, "world", "level.dat"), "data");
   writeFileSync(join(dir, "backup-2020-01-01T00-00-00.zip"), "manual"); // a manual backup must survive
