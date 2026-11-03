@@ -7,7 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { execFile, spawn } from "node:child_process";
-import { mkdtempSync, existsSync, readdirSync } from "node:fs";
+import { mkdtempSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -70,10 +70,17 @@ test("real server: install paper, boot, console command, stop, backup", { skip: 
     await new Promise((r) => setTimeout(r, 1000));
   }
 
+  const cmd = await run(["command", "say", "ci-remote-command", "--dir", dir]); // from another terminal
+  assert.equal(cmd.code, 0, cmd.err);
+  const hot = await run(["backup", dir]); // while running: flushes first
+  assert.equal(hot.code, 0, hot.err);
+  assert.match(hot.out, /Saved the world/);
+
   server.stdin.write("say ci-console-check\n");
   const sayDeadline = Date.now() + 30000;
   while (!/ci-console-check/.test(out) && Date.now() < sayDeadline) await new Promise((r) => setTimeout(r, 500));
   assert.match(out, /ci-console-check/, "console input reached the server");
+  assert.match(out, /ci-remote-command/, "mc-local command reached the server");
 
   const stop = await run(["stop", dir]);
   assert.equal(stop.code, 0, stop.err);
@@ -82,4 +89,14 @@ test("real server: install paper, boot, console command, stop, backup", { skip: 
   const backup = await run(["backup", dir]);
   assert.equal(backup.code, 0, backup.err);
   assert.ok(readdirSync(dir).some((f) => f.startsWith("backup-")));
+});
+
+test("java: downloads a private Java for this OS/CPU and it runs", { skip: process.env.RUN_JAVA_DOWNLOAD_TEST !== "1" && "set RUN_JAVA_DOWNLOAD_TEST=1", timeout: 600000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mcjava-"));
+  const r = await run(["java", "21", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  const { java } = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  assert.match(java, /^java\//, "saved relative to the server folder");
+  const v = await new Promise((ok) => execFile(join(dir, java), ["-version"], (e, out, err) => ok(err + out)));
+  assert.match(v, /version "21/);
 });

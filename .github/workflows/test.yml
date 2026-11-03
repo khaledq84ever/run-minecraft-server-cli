@@ -26,6 +26,22 @@ jobs:
           java-version: 21
       - run: npm test
 
+  java-download:
+    name: java download (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test tests/network.test.mjs
+        env:
+          RUN_JAVA_DOWNLOAD_TEST: "1"
+
   live:
     name: live downloads + real server boot
     runs-on: ubuntu-latest
