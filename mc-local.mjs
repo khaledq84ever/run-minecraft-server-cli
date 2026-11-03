@@ -541,9 +541,10 @@ async function init(dir, flags, { quiet = false } = {}) {
   applyFlags(dir, cfg, flags);
   if (syncProperties(dir, cfg.port)) console.log("Created server.properties");
   if (quiet) return;
-  if (existed && ["ram", "port", "java", "backup-every", "keep"].some((f) => flags[f] !== undefined)) {
+  if (existed && ["ram", "port", "java", "backup-every", "keep", "share"].some((f) => flags[f] !== undefined)) {
     return console.log(`Settings saved: RAM ${cfg.ram_mb} MB, port ${cfg.port}, ` +
-      (cfg.backup_every_min > 0 ? `backup every ${cfg.backup_every_min} min (keep ${cfg.backup_keep})` : "automatic backups off") + ".");
+      (cfg.backup_every_min > 0 ? `backup every ${cfg.backup_every_min} min (keep ${cfg.backup_keep})` : "automatic backups off") +
+      `, sharing with friends anywhere ${cfg.share ? "on" : "off"}.`);
   }
   if (!existsSync(join(dir, "server.jar"))) console.log(hint("No server installed yet.", "No server.jar found. Run: mc-local install paper latest"));
   console.log("Initialized server at", dir);

@@ -269,6 +269,23 @@ test("a ready line in the middle of a big output chunk counts as started", async
   assert.equal(await s.exited, 0, s.out.slice(-500));
 });
 
+test("--share on: when the server is ready a tunnel opens, its address is shown, and it closes with the server", { skip: WIN && "the stand-in tunnel program is a shell script" }, async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "tools"));
+  const bore = join(dir, "tools", "bore"); // already there, so nothing is downloaded
+  writeFileSync(bore, `#!/bin/sh\necho "$@" > "${join(dir, "bore-args.txt")}"\necho "INFO bore_cli::client: listening at bore.pub:41234"\nexec sleep 300\n`);
+  chmodSync(bore, 0o755);
+  assert.match((await run(["init", dir, "--share", "on"])).out, /sharing with friends anywhere on/);
+  const s = startBg(["start", dir]);
+  await waitFor(() => s.out, /Friends anywhere can join:\s+bore\.pub:41234/);
+  assert.match(readFileSync(join(dir, "bore-args.txt"), "utf-8"), /^local \d+ --to bore\.pub/);
+  assert.match((await run(["status", dir])).out, /Internet:\s+bore\.pub:41234/);
+  assert.equal((await run(["stop", dir])).code, 0);
+  assert.equal(await s.exited, 0);
+  assert.equal(existsSync(join(dir, ".mc-local.share")), false, "address forgotten when the server stops");
+  assert.match((await run(["init", dir, "--share", "maybe"])).err, /--share must be on or off/);
+});
+
 test("a server that quits before it is ready is reported as a failure", async () => {
   const { dir } = await fakeServer();
   const r = await run(["start", dir], { env: { ...process.env, FAKE_JAVA_CRASH: "1" } });
