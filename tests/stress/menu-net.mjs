@@ -20,11 +20,11 @@ async function once(typeIdx, typeName) {
   let i = out.length; send("5");
   await waitFor(() => out.slice(i), /Server type \[1\]/, 10000); send(String(typeIdx));
   await waitFor(() => out.slice(i), /Minecraft version/, 10000); send(""); // latest
-  await waitFor(() => out.slice(i), /Downloaded [\d.]+ MB|Error/, 300000);
+  await waitFor(() => out.slice(i), /Downloaded [\d.]+ MB|already installed and up to date|Error/, 300000);
   if (/Error/.test(out.slice(i))) throw new Error(out.slice(i));
   // offerJava: when PATH's java is too old for the latest version, the menu offers a download
   await waitFor(() => out.slice(i), /Download Java \d+ into this folder now|Press Enter/, 30000);
-  if (/Download Java/.test(out.slice(i))) { send("y"); await waitFor(() => out.slice(i), /Java \d+ ready|Error/, 600000); }
+  if (/Download Java/.test(out.slice(i))) { send("y"); await waitFor(() => out.slice(i), /Java \d+ (ready|.*already installed)|Error/, 600000); }
   await waitFor(() => out.slice(i), /Press Enter/, 30000);
   i = out.length; send(""); await waitFor(() => out.slice(i), /Choose 0-9: $/, 20000);
   const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
@@ -33,7 +33,7 @@ async function once(typeIdx, typeName) {
   // [8] java again through the menu: explicit version prompt, Enter = recommended
   i = out.length; send("8");
   await waitFor(() => out.slice(i), /Java version \[(\d+)\]/, 10000); send("");
-  await waitFor(() => out.slice(i), /Java \d+ ready|Error/, 600000);
+  await waitFor(() => out.slice(i), /Java \d+ (ready|.*already installed)|Error/, 600000);
   if (/Error/.test(out.slice(i))) throw new Error(out.slice(i));
   await waitFor(() => out.slice(i), /Press Enter/, 10000);
   send(""); send("0");
