@@ -72,6 +72,7 @@ export async function startMock() {
 
   // Minimal WebSocket endpoint: sends a log line and a stats message, then closes.
   server.on("upgrade", (req, socket) => {
+    socket.on("error", () => {}); // a client that quits mid-stream resets the socket (ECONNRESET on Windows)
     const url = new URL(req.url, "http://x");
     requests.push({ method: "WS", path: url.pathname, token: url.searchParams.get("token"), cookie: req.headers.cookie ?? null });
     const accept = createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
