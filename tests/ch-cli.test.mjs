@@ -18,6 +18,14 @@ function run(...args) {
   return new Promise((ok) => execFile(process.execPath, [CLI, ...args], { env, timeout: 15000 },
     (e, out, err) => ok({ code: e ? e.code : 0, out, err })));
 }
+/** Like run, with `input` piped to stdin. */
+function runWithInput(input, ...args) {
+  const env = { ...process.env, CRAFTHOST_API: mock.url, HOME: home, USERPROFILE: home };
+  return new Promise((ok) => {
+    const child = execFile(process.execPath, [CLI, ...args], { env, timeout: 15000 }, (e, out, err) => ok({ code: e ? e.code : 0, out, err }));
+    child.stdin.end(input);
+  });
+}
 const loggedIn = () => writeFileSync(join(home, ".crafthost-cli.json"), JSON.stringify({ token: "tok123", email: "a@b.c" }));
 const lastRequest = () => mock.requests[mock.requests.length - 1];
 
@@ -169,9 +177,36 @@ test("create sends name and options", async () => {
 test("delete resolves the prefix and deletes the full id", async () => {
   home = mkdtempSync(join(tmpdir(), "chcli-"));
   loggedIn();
-  const r = await run("delete", "2222cccc");
+  const r = await run("delete", "2222cccc", "--yes");
   assert.equal(r.code, 0, r.err);
+  assert.equal(lastRequest().method, "DELETE");
   assert.equal(lastRequest().path, `/api/servers/${SERVERS[2].id}`);
+});
+
+test("delete asks for the server name and deletes only on a match", async () => {
+  home = mkdtempSync(join(tmpdir(), "chcli-"));
+  loggedIn();
+  const wrong = await runWithInput("creative\n", "delete", "2222cccc");
+  assert.equal(wrong.code, 1);
+  assert.match(wrong.err, /nothing was deleted/);
+  assert.notEqual(lastRequest().method, "DELETE");
+  const right = await runWithInput("test\n", "delete", "2222cccc");
+  assert.equal(right.code, 0, right.err);
+  assert.match(right.out, /permanently deletes 'test'/);
+  assert.equal(lastRequest().method, "DELETE");
+});
+
+test("unknown command is an error", async () => {
+  const r = await run("detele", "x");
+  assert.equal(r.code, 2);
+  assert.match(r.err, /Unknown command: detele/);
+});
+
+test("login over plain http to a remote host warns about it", async () => {
+  home = mkdtempSync(join(tmpdir(), "chcli-"));
+  const env = { ...process.env, CRAFTHOST_API: "http://203.0.113.9:1", CRAFTHOST_TIMEOUT_MS: "300", CRAFTHOST_PASSWORD: "x", HOME: home, USERPROFILE: home };
+  const r = await new Promise((ok) => execFile(process.execPath, [CLI, "login", "a@b.c"], { env, timeout: 15000 }, (e, out, err) => ok({ code: e ? e.code : 0, out, err })));
+  assert.match(r.err, /plain http/);
 });
 
 test("logs streams log lines and stats over the WebSocket", async () => {
@@ -183,7 +218,8 @@ test("logs streams log lines and stats over the WebSocket", async () => {
   assert.match(r.out, /\[stats\] 2 players · 20\.0 tps · 2GB RAM/);
   const ws = mock.requests.find((q) => q.method === "WS");
   assert.equal(ws.path, `/ws/servers/${SERVERS[0].id}/logs`);
-  assert.equal(ws.token, "tok123");
+  assert.equal(ws.token, null, "the token is not in the URL (URLs land in logs)");
+  assert.equal(ws.cookie, "token=tok123");
 });
 
 test("an API that never answers fails after the timeout instead of hanging", async () => {
@@ -215,4 +251,27 @@ test("an unreachable API gives a connection error", async () => {
   }, (e, out, err) => ok({ code: e ? e.code : 0, out, err })));
   assert.equal(r.code, 1);
   assert.match(r.err, new RegExp(`Cannot reach http://127\\.0\\.0\\.1:${port}: ECONNREFUSED`));
+});
+
+test("a revoked session says to log in again", async () => {
+  home = mkdtempSync(join(tmpdir(), "chcli-"));
+  writeFileSync(join(home, ".crafthost-cli.json"), JSON.stringify({ token: "revoked", email: "a@b.c" }));
+  const r = await run("list");
+  assert.equal(r.code, 1);
+  assert.match(r.err, /Session expired or revoked — run: ch-cli login/);
+});
+
+test("logs piped into a reader that quits early exits quietly (no EPIPE trace)", async () => {
+  home = mkdtempSync(join(tmpdir(), "chcli-"));
+  loggedIn();
+  const { spawn } = await import("node:child_process");
+  const child = spawn(process.execPath, [CLI, "logs", "1111aaaa"], {
+    env: { ...process.env, CRAFTHOST_API: mock.url, HOME: home, USERPROFILE: home }, stdio: ["ignore", "pipe", "pipe"],
+  });
+  let err = "";
+  child.stderr.on("data", (d) => (err += d));
+  child.stdout.once("data", () => child.stdout.destroy()); // like `| head -1`
+  const code = await new Promise((ok) => child.on("exit", ok));
+  assert.doesNotMatch(err, /EPIPE|Unhandled/);
+  assert.equal(code, 0);
 });

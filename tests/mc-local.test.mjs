@@ -398,3 +398,83 @@ test("menu exits cleanly when its input closes", async () => {
   menu.stdin.end();
   assert.equal(await exited, 0);
 });
+
+/** A minimal stored (uncompressed) zip — for hostile archives our own writer would never make. */
+function makeZip(files) {
+  const { crc32 } = { crc32: (b) => { let c = ~0; for (const x of b) { c ^= x; for (let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0xedb88320 : c >>> 1; } return ~c >>> 0; } };
+  const locals = [], centrals = [];
+  let off = 0;
+  for (const [name, text] of Object.entries(files)) {
+    const n = Buffer.from(name), d = Buffer.from(text), crc = crc32(d);
+    const h = Buffer.alloc(30);
+    h.writeUInt32LE(0x04034b50, 0); h.writeUInt16LE(20, 4); h.writeUInt32LE(crc, 14);
+    h.writeUInt32LE(d.length, 18); h.writeUInt32LE(d.length, 22); h.writeUInt16LE(n.length, 26);
+    const c = Buffer.alloc(46);
+    c.writeUInt32LE(0x02014b50, 0); c.writeUInt16LE(20, 4); c.writeUInt16LE(20, 6); c.writeUInt32LE(crc, 16);
+    c.writeUInt32LE(d.length, 20); c.writeUInt32LE(d.length, 24); c.writeUInt16LE(n.length, 28); c.writeUInt32LE(off, 42);
+    locals.push(h, n, d); centrals.push(c, n);
+    off += 30 + n.length + d.length;
+  }
+  const cd = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(Object.keys(files).length, 8); end.writeUInt16LE(Object.keys(files).length, 10);
+  end.writeUInt32LE(cd.length, 12); end.writeUInt32LE(off, 16);
+  return Buffer.concat([...locals, cd, end]);
+}
+
+test("restore puts the newest backup back and keeps the current world aside", async () => {
+  const dir = tmp();
+  mkdirSync(join(dir, "world", "region"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), "v1");
+  writeFileSync(join(dir, "world", "region", "r.0.0.mca"), Buffer.alloc(100_000, 3));
+  assert.equal((await run(["backup", dir])).code, 0);
+  writeFileSync(join(dir, "world", "level.dat"), "v2-griefed");
+  const r = await run(["restore", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Restored world from backup-/);
+  assert.equal(readFileSync(join(dir, "world", "level.dat"), "utf-8"), "v1");
+  assert.deepEqual(readFileSync(join(dir, "world", "region", "r.0.0.mca")), Buffer.alloc(100_000, 3));
+  const aside = readdirSync(dir).find((f) => f.startsWith("world.before-restore-"));
+  assert.ok(aside, "the replaced world is kept");
+  assert.equal(readFileSync(join(dir, aside, "level.dat"), "utf-8"), "v2-griefed");
+  assert.equal(readdirSync(dir).some((f) => f.startsWith(".restore-")), false, "no staging folder left behind");
+});
+
+test("restore refuses archives that try to escape or touch non-world files", async () => {
+  for (const name of ["world/../server.jar", "../evil.txt", "/etc/evil", "C:/evil", "world\\..\\x", "server.jar", "plugins/x.jar"]) {
+    const dir = tmp();
+    mkdirSync(join(dir, "world"));
+    writeFileSync(join(dir, "world", "level.dat"), "mine");
+    writeFileSync(join(dir, "bad.zip"), makeZip({ "world/level.dat": "theirs", [name]: "pwned" }));
+    const r = await run(["restore", "bad.zip", "--dir", dir]);
+    assert.equal(r.code, 1, name);
+    assert.match(r.err, /refusing .*Nothing was changed/, name);
+    assert.equal(readFileSync(join(dir, "world", "level.dat"), "utf-8"), "mine", name);
+    assert.equal(existsSync(join(dir, "server.jar")), false, name);
+  }
+});
+
+test("restore of a damaged backup changes nothing", async () => {
+  const dir = tmp();
+  mkdirSync(join(dir, "world"));
+  writeFileSync(join(dir, "world", "level.dat"), "x".repeat(5000));
+  await run(["backup", dir]);
+  const zip = readdirSync(dir).find((f) => f.endsWith(".zip"));
+  const bytes = readFileSync(join(dir, zip));
+  const dataAt = bytes.indexOf("world/level.dat") + "world/level.dat".length; // the local header's name, then the data
+  bytes[dataAt + 2] ^= 0xff;
+  writeFileSync(join(dir, zip), bytes);
+  writeFileSync(join(dir, "world", "level.dat"), "current");
+  const r = await run(["restore", zip, "--dir", dir]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /damaged|invalid|Nothing was changed/);
+  assert.equal(readFileSync(join(dir, "world", "level.dat"), "utf-8"), "current");
+});
+
+test("restore refuses while the server runs, and without a backup", async () => {
+  const dir = tmp();
+  writeFileSync(join(dir, ".mc-local.pid"), String(process.pid));
+  assert.match((await run(["restore", "--dir", dir])).err, /Stop the server first/);
+  const empty = tmp();
+  assert.match((await run(["restore", "--dir", empty])).err, /No backup-\*\.zip/);
+});

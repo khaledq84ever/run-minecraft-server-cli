@@ -86,7 +86,7 @@ Works the same on **Windows, macOS and Linux**. Download this repo (Code → Dow
   Join   : localhost:25565   same Wi-Fi/LAN: 192.168.1.20:25565
   ──────────────────────────────────────────────────
   [1] Start server          [5] Install / change version
-  [2] Stop server           [6] Back up worlds
+  [2] Stop server           [6] Back up / restore
   [3] Restart server        [7] Settings (RAM, port)
   [4] Send a command        [8] Get Java automatically
   [9] Open server folder    [0] Exit
@@ -107,6 +107,7 @@ node mc-local.mjs init                  # create config + accept EULA
 node mc-local.mjs start --ram 2048      # boot it (2 GB heap); this terminal is the server console
 node mc-local.mjs command op Steve      # from ANY other terminal: type into the server console
 node mc-local.mjs backup                # .zip of every world — safe while running (flushes first)
+node mc-local.mjs restore               # put the newest backup back (or: restore backup-….zip)
 node mc-local.mjs stop                  # saves the world, waits for exit
 node mc-local.mjs menu                  # the interactive menu
 ```
@@ -122,7 +123,8 @@ checksum-verified while streaming to disk, and `install` refuses to replace the 
   `.mc-local.ctl`), which types into the server console. So `stop` always saves the world — on Windows too, where
   killing the process would not. (`stop --force` kills a server whose console can't be reached.)
 - `backup` writes a standard `.zip` with a built-in zip writer (ZIP64 for big worlds) — no `zip`/`tar` needed, and
-  files a running server keeps locked are skipped instead of failing the backup.
+  files a running server keeps locked are skipped instead of failing the backup. `restore` checks every file's CRC
+  and only accepts `world*/` paths before touching anything, and keeps the replaced world as `world.before-restore-…`.
 - `start` checks Java before booting: Minecraft 26.1+ needs **Java 25**, 1.20.5–1.21.x **Java 21**, 1.18–1.20.4
   **Java 17** — and tells you how to get it (`mc-local java`). It also refuses a port that's already taken.
 
@@ -134,6 +136,7 @@ node ch-cli.mjs login <email>            # prompts for the password (or set CRAF
 node ch-cli.mjs list                    # your servers + status
 node ch-cli.mjs start <server-id>        # the 8-char id prefix from `list` works
 node ch-cli.mjs stop <server-id>
+node ch-cli.mjs delete <server-id>      # asks you to type the server's name (scripts: --yes)
 ```
 
 ---
