@@ -53,14 +53,17 @@ echo  [4] Refresh status
 echo  [5] Open dashboard
 echo  [0] Exit
 echo.
+REM Compared with !CHOICE! (delayed expansion): typed quotes or ampersands must not break or run anything. Plain Enter refreshes.
+set "CHOICE="
 set /p CHOICE=Select an option (0-5):
 echo.
-if "%CHOICE%"=="1" goto :start
-if "%CHOICE%"=="2" goto :stop
-if "%CHOICE%"=="3" goto :restart
-if "%CHOICE%"=="4" goto :menu
-if "%CHOICE%"=="5" start "" "%BASE%" & goto :menu
-if "%CHOICE%"=="0" exit /b
+if not defined CHOICE goto :menu
+if "!CHOICE!"=="1" goto :start
+if "!CHOICE!"=="2" goto :stop
+if "!CHOICE!"=="3" goto :restart
+if "!CHOICE!"=="4" goto :menu
+if "!CHOICE!"=="5" start "" "%BASE%" & goto :menu
+if "!CHOICE!"=="0" exit /b
 echo  Invalid option. & timeout /t 2 /nobreak >nul & goto :menu
 
 :start

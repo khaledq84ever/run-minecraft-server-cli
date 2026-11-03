@@ -17,13 +17,12 @@ before(async () => { if (WIN) mock = await startMock(); });
 after(() => mock?.close());
 
 /** Copies the template with BASE/TOKEN pointed at the mock, runs it with `input` on stdin. */
-function runBat(input, token = TOKEN, debug = false) {
+function runBat(input, token = TOKEN) {
   const dir = mkdtempSync(join(tmpdir(), "bat-"));
   const bat = join(dir, "start-test.bat");
   const src = readFileSync(TEMPLATE, "utf-8")
     .replace(/set "BASE=[^"]*"/, `set "BASE=${mock.url}"`)
-    .replace(/set "TOKEN=[^"]*"/, `set "TOKEN=${token}"`)
-    .replace(/^@echo off/, debug ? "@echo on" : "@echo off");
+    .replace(/set "TOKEN=[^"]*"/, `set "TOKEN=${token}"`);
   writeFileSync(bat, src);
   const inputFile = join(dir, "input.txt");
   writeFileSync(inputFile, input.join("\r\n") + "\r\n");
@@ -55,7 +54,8 @@ test("refresh then exit consumes exactly two menu inputs", { skip: !WIN && "Wind
 });
 
 test("stop sends POST /stop and shows the reply", { skip: !WIN && "Windows only" }, async () => {
-  const r = await runBat(["2", "", "0"]);
+  const r = await runBat(["2", "k0"]); // "k" is the key for pause, then 0 exits
+  assert.equal(r.code, 0, r.all);
   assert.match(r.out, /OK stopping/, r.all);
   assert.ok(mock.requests.some((q) => q.method === "POST" && q.path === `/api/launcher/${TOKEN}/stop`));
 });
@@ -66,16 +66,23 @@ test("start on an online server says it's already online", { skip: !WIN && "Wind
 });
 
 test("server replies are shown as text, never run as commands", { skip: !WIN && "Windows only" }, async () => {
-  const r = await runBat(["2", "", "0"], EVIL_TOKEN, true); // status (menu) + stop reply, both hostile
+  const r = await runBat(["2", "k0"], EVIL_TOKEN); // status (menu) + stop reply, both hostile
   assert.equal(r.code, 0, r.all);
   assert.equal(existsSync(join(r.dir, "pwned.txt")) || existsSync(join(r.dir, "pwned2.txt")), false, r.all);
   assert.match(r.out, /Address: x & echo PWNED>pwned\.txt \| echo PWNED2>pwned2\.txt %PATH%/, r.all);
   assert.match(r.out, /OK x & echo PWNED/, r.all);
 });
 
+test("typing quotes or & at the menu prompt neither crashes nor runs anything", { skip: !WIN && "Windows only" }, async () => {
+  const r = await runBat(['" & echo PWNED>typed.txt & "', "0"]);
+  assert.equal(r.code, 0, r.all);
+  assert.match(r.out, /Invalid option/, r.all);
+  assert.equal(existsSync(join(r.dir, "typed.txt")), false, r.all);
+});
+
 test("launcher-template.bat never expands a server reply with %var%", () => {
   const text = readFileSync(TEMPLATE, "utf-8");
-  for (const v of ["_S1", "_S2", "_S3", "_S4", "STATUS", "REPLY", "ST", "_A"]) assert.doesNotMatch(text, new RegExp(`%${v}%`), v);
+  for (const v of ["_S1", "_S2", "_S3", "_S4", "STATUS", "REPLY", "ST", "_A", "CHOICE"]) assert.doesNotMatch(text, new RegExp(`%${v}%`), v);
   assert.equal(text.split("\n").length, text.split("\r\n").length, "every line ends in CRLF");
 });
 
