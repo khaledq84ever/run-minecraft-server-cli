@@ -92,9 +92,12 @@ Works the same on **Windows, macOS and Linux**. Download this repo (Code → Dow
   [9] Open server folder    [0] Exit
 ```
 
-First run: **[5]** installs a server (Paper recommended, Enter = latest version) and offers to download the right
-Java for you (Temurin from adoptium.net, checksum-verified, kept inside the `server` folder — nothing installed
-system-wide). Then **[1]** starts it; that window is the server console — type `stop` to save and return to the menu.
+First run: press **Enter** and it sets up the newest Paper server and the Java it needs (Temurin from adoptium.net,
+checksum-verified, kept inside the `server` folder — nothing installed system-wide), then asks whether friends
+anywhere may join. Then **[1]** starts it; that window is the server console — type `stop` to save and return to
+the menu. With sharing on, the console shows **`Friends anywhere can join: bore.pub:NNNNN`** — your friends add
+that address in Minecraft (Multiplayer → Add Server). No account, no router settings; the address changes each
+start. Friends on the same Wi-Fi can always use your PC's local address (shown in the menu).
 Everything lives in the `server/` folder next to the launcher. The only thing you need first is
 [Node.js 22+](https://nodejs.org) — on Windows the `.bat` offers to install it with `winget`.
 
