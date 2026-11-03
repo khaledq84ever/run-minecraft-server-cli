@@ -56,7 +56,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.5.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.5.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 
@@ -1211,13 +1211,20 @@ async function menu(dir) {
   const pauseForKey = async () => { if ((await input.ask(dim("\n  Press Enter to return to the menu… "))) === null) process.exit(0); };
   const askLine = async (q) => { const a = await input.ask(q); if (a === null) process.exit(0); return a.trim(); };
 
+  /** Makes sure the server has a Java that runs it. No Java chosen → installs the right one (Java 25 for the newest
+   *  Minecraft) without asking; a Java the user picked (--java / [8]) is only replaced if they say yes. */
   const offerJava = async (cfg) => {
     const problem = javaProblem(dir, cfg);
     if (!problem) return true;
-    console.log("\n  " + red(problem.message));
-    const yes = await askLine(`\n  Download Java ${problem.need || 21} into this folder now (~60 MB)? [Y/n] `);
-    if (/^n/i.test(yes)) return false;
-    return (await run("java", String(problem.need || 21))) === 0 && !javaProblem(dir, loadConfig(dir));
+    const need = String(problem.need || LATEST_JAVA);
+    if (cfg.java === "java") {
+      console.log(amber(`\n  Installing Java ${need} for this server automatically (one time, ~60 MB)…`));
+    } else {
+      console.log("\n  " + red(problem.message));
+      const yes = await askLine(`\n  Download Java ${need} into this folder now (~60 MB)? [Y/n] `);
+      if (/^n/i.test(yes)) return false;
+    }
+    return (await run("java", need)) === 0 && !javaProblem(dir, loadConfig(dir));
   };
 
   const startHere = async (args = ["start"]) => {
@@ -1233,7 +1240,7 @@ async function menu(dir) {
     console.log(amber("\n  Welcome! There's no Minecraft server in this folder yet."));
     const yes = await askLine(`  Set up the newest Minecraft server (Paper) and its Java now? [Y/n] `);
     if (!/^n/i.test(yes) && (await run("install", "paper", "latest")) === 0) {
-      if (javaProblem(dir, loadConfig(dir))) await run("java");
+      await offerJava(loadConfig(dir));
       await pauseForKey();
     }
   }

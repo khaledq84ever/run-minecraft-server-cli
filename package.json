@@ -1,6 +1,6 @@
 {
   "name": "run-minecraft-server-cli",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Run & control Minecraft servers: one-click Windows .bat launcher for CraftHost + local server CLI (paper/vanilla/fabric/purpur)",
   "type": "module",
   "bin": {

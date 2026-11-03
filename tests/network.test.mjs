@@ -108,6 +108,8 @@ test("menu first run: Enter installs the newest Paper and the Java it needs", { 
   assert.match(cfg.version, /^\d+\.\d+/, "resolved to a concrete version");
   assert.ok(existsSync(join(dir, "server.jar")));
   assert.match(cfg.java, /^java\//, "a private Java was installed for it (the runner's Java 21 is too old for 26.x)");
+  assert.doesNotMatch(out, /Download Java \d+ into this folder now/, "Java is installed without asking");
+  assert.match(out, /Installing Java 25 for this server automatically/);
 });
 
 test("real server: install paper, boot, console command, stop, backup", { skip: !BOOT && "set RUN_BOOT_TEST=1", timeout: 900000 }, async () => {
