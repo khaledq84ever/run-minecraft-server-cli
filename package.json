@@ -15,6 +15,8 @@
   "repository": "github:khaledq84ever/run-minecraft-server-cli",
   "scripts": {
     "test": "node --test tests/mc-local.test.mjs tests/ch-cli.test.mjs tests/launcher-bat.test.mjs",
-    "test:live": "node --test tests/network.test.mjs"
+    "test:live": "node --test tests/network.test.mjs",
+    "stress": "node tests/stress/menu-stress.mjs real 100",
+    "stress:net": "node tests/stress/menu-net.mjs 3"
   }
 }
