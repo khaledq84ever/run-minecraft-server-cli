@@ -284,7 +284,8 @@ PATHS.install_java = async () => {
   const type = types[installRound++ % types.length];
   const version = process.env.MC_STRESS_VERSION || "1.21.1";
   const m = openMenu(installDir);
-  await m.prompt(0);
+  await waitFor(m.since(0), /Choose 0-9: $|Set up the newest/, 20_000);
+  if (/Set up the newest/.test(m.out)) { const k = m.mark(); m.send("n"); await m.prompt(k); }
   let i = m.mark(); m.send("5");
   await waitFor(m.since(i), /Server type \[1\]/, 10_000); m.send(String(MENU_TYPES.indexOf(type) + 1));
   await waitFor(m.since(i), /Minecraft version/, 10_000); m.send(version);

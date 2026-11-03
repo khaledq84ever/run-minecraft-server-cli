@@ -26,7 +26,8 @@ Commands:
   menu                    Interactive menu (what the double-click launchers open)
   init [dir]              Create server directory with default files
   install <type> <ver>    Download server JAR (paper, vanilla, fabric, purpur); <ver> may be 'latest'
-  java [version]          Download a private Java into <dir>/java (default: what the server needs)
+  java [version]          Download a private Java into <dir>/java (default: what the server needs;
+                          start does this by itself when no suitable Java is found)
   start [dir]             Start the server; this terminal becomes its console
   stop [dir]              Stop the running server (saves the world, waits for exit)
   restart [dir]           Stop, wait for exit, start again
@@ -55,7 +56,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.4.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.5.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 
@@ -77,7 +78,9 @@ function jvmFlags(ramMb) {
   });
 }
 
-const DEFAULT_CONFIG = { java: "java", ram_mb: 1024, port: 25565, type: "paper", version: "1.21.1", backup_every_min: 0, backup_keep: 10 };
+/** The Java the newest Minecraft needs (26.x: 25, the current LTS). Used while the version is still "latest". */
+const LATEST_JAVA = 25;
+const DEFAULT_CONFIG = { java: "java", ram_mb: 1024, port: 25565, type: "paper", version: "latest", backup_every_min: 0, backup_keep: 10 };
 const SERVER_TYPES = ["paper", "vanilla", "fabric", "purpur"];
 const WORLDS = ["world", "world_nether", "world_the_end"];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -270,6 +273,7 @@ function spawnJava(java, args, opts) {
 
 /** Lowest Java that runs a Minecraft version, or null if the version isn't recognised. */
 function requiredJava(version) {
+  if (String(version).toLowerCase() === "latest") return LATEST_JAVA;
   const m = /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(String(version || ""));
   if (!m) return null;
   const [major, minor, patch = 0] = m.slice(1).map((x) => Number(x || 0));
@@ -478,7 +482,16 @@ async function startServer(dir, flags) {
   if (!existsSync(join(dir, "server.jar"))) {
     throw new Error("No server.jar found. Run: mc-local install <type> <version>");
   }
-  const problem = javaProblem(dir, cfg);
+  let problem = javaProblem(dir, cfg);
+  if (problem && cfg.java === "java") {
+    // No Java chosen and the one on PATH is missing or too old: fetch the right one into this folder, once.
+    // (A Java picked with --java is respected: then it's an error below, not a silent swap.)
+    const need = problem.need || LATEST_JAVA;
+    console.log(`This server needs Java ${need} — getting it automatically into ${join(dir, "java")} (one time)…`);
+    await installJava(dir, String(need), {});
+    cfg.java = loadConfig(dir).java;
+    problem = javaProblem(dir, cfg);
+  }
   if (problem) throw new Error(problem.message);
   if (!readEula(dir)) writeFileSync(join(dir, "eula.txt"), "eula=true\n");
   syncProperties(dir, cfg.port);
@@ -1215,6 +1228,16 @@ async function menu(dir) {
     await run(...args);
   };
 
+  // First run: one Enter sets up the newest Paper server and the Java it needs.
+  if (!existsSync(join(dir, "server.jar")) && !isRunning(dir)) {
+    console.log(amber("\n  Welcome! There's no Minecraft server in this folder yet."));
+    const yes = await askLine(`  Set up the newest Minecraft server (Paper) and its Java now? [Y/n] `);
+    if (!/^n/i.test(yes) && (await run("install", "paper", "latest")) === 0) {
+      if (javaProblem(dir, loadConfig(dir))) await run("java");
+      await pauseForKey();
+    }
+  }
+
   for (;;) {
     const cfg = loadConfig(dir);
     const running = isRunning(dir);
@@ -1266,7 +1289,7 @@ async function menu(dir) {
         const t = await askLine(`\n  Server type [1]: `);
         const type = SERVER_TYPES[(Number(t) || 1) - 1];
         if (!type) { console.log(red("  Not a valid choice.")); break; }
-        const ver = (await askLine("  Minecraft version (Enter = latest, e.g. 1.21.1): ")) || "latest";
+        const ver = (await askLine("  Minecraft version (Enter = the newest, or e.g. 1.21.11): ")) || "latest";
         if ((await run("install", type, ver)) === 0) await offerJava(loadConfig(dir));
         break;
       }

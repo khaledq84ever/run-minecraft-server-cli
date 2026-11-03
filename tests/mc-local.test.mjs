@@ -476,7 +476,7 @@ test("menu: shows status, changes settings, exits on 0", async () => {
   menu.stdout.on("data", (d) => (out += d));
   menu.stderr.on("data", (d) => (out += d));
   const exited = new Promise((ok) => menu.on("exit", ok));
-  menu.stdin.write("7\n3072\n25599\n60\n5\n\n0\n"); // RAM, port, backup every, keep, Enter, exit
+  menu.stdin.write("n\n7\n3072\n25599\n60\n5\n\n0\n"); // no first-run setup, then RAM, port, backup every, keep, Enter, exit
   assert.equal(await exited, 0, out);
   assert.match(out, /MINECRAFT SERVER/);
   assert.match(out, /not installed — choose \[5\]/);
@@ -505,6 +505,22 @@ test("menu: start runs the server in this window and returns to the menu after '
   menu.stdin.write("\n0\n");
   assert.equal(await exited, 0, out);
   assert.match(out, /got: stop/);
+});
+
+test("a new folder defaults to the newest Minecraft and asks once to set it up", async () => {
+  const dir = join(tmp(), "server");
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  await waitFor(() => out, /Set up the newest Minecraft server \(Paper\) and its Java now\? \[Y\/n\]/);
+  menu.stdin.write("n\n");
+  await waitFor(() => out, /Choose/);
+  menu.stdin.write("0\n");
+  assert.equal(await exited, 0, out);
+  assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).version, "latest");
+  assert.equal((out.match(/Set up the newest/g) || []).length, 1, "asked once");
 });
 
 test("menu exits cleanly when its input closes", async () => {

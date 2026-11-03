@@ -101,7 +101,7 @@ Everything lives in the `server/` folder next to the launcher. The only thing yo
 ## 💻 mc-local — the CLI behind the menu
 
 ```bash
-node mc-local.mjs install paper latest  # download the server jar (or a version: 1.21.1)
+node mc-local.mjs install paper latest  # the newest server jar (Minecraft 26.3 today; or a version: 1.21.1)
 node mc-local.mjs java                  # download the Java this Minecraft version needs into ./java
 node mc-local.mjs init                  # create config + accept EULA
 node mc-local.mjs start --ram 2048      # boot it (2 GB heap); this terminal is the server console
@@ -112,6 +112,11 @@ node mc-local.mjs init --backup-every 60 --keep 24   # automatic hourly backups 
 node mc-local.mjs stop                  # saves the world, waits for exit
 node mc-local.mjs menu                  # the interactive menu
 ```
+
+**Newest by default:** a new folder is set up for the newest Minecraft (26.3 today), and the menu's first screen
+offers to install it — newest Paper plus **Java 25** — with one Enter. `start` also fetches the Java a server
+needs by itself (into `<folder>/java`) when none is set up; a Java you chose with `--java` is never swapped.
+The server jar is always downloaded from its official source, never bundled (Mojang's EULA forbids redistributing it).
 
 Supported engines: **paper · vanilla · fabric · purpur**. Config lives in `mc-local.json`, created on `init`.
 `--ram`, `--port` and `--java` are saved there, so you only pass them once. Use `--dir <path>` (or `MC_LOCAL_DIR`)
