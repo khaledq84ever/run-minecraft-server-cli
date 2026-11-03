@@ -17,12 +17,13 @@ before(async () => { if (WIN) mock = await startMock(); });
 after(() => mock?.close());
 
 /** Copies the template with BASE/TOKEN pointed at the mock, runs it with `input` on stdin. */
-function runBat(input, token = TOKEN) {
+function runBat(input, token = TOKEN, debug = false) {
   const dir = mkdtempSync(join(tmpdir(), "bat-"));
   const bat = join(dir, "start-test.bat");
   const src = readFileSync(TEMPLATE, "utf-8")
     .replace(/set "BASE=[^"]*"/, `set "BASE=${mock.url}"`)
-    .replace(/set "TOKEN=[^"]*"/, `set "TOKEN=${token}"`);
+    .replace(/set "TOKEN=[^"]*"/, `set "TOKEN=${token}"`)
+    .replace(/^@echo off/, debug ? "@echo on" : "@echo off");
   writeFileSync(bat, src);
   const inputFile = join(dir, "input.txt");
   writeFileSync(inputFile, input.join("\r\n") + "\r\n");
@@ -65,7 +66,7 @@ test("start on an online server says it's already online", { skip: !WIN && "Wind
 });
 
 test("server replies are shown as text, never run as commands", { skip: !WIN && "Windows only" }, async () => {
-  const r = await runBat(["2", "", "0"], EVIL_TOKEN); // status (menu) + stop reply, both hostile
+  const r = await runBat(["2", "", "0"], EVIL_TOKEN, true); // status (menu) + stop reply, both hostile
   assert.equal(r.code, 0, r.all);
   assert.equal(existsSync(join(r.dir, "pwned.txt")) || existsSync(join(r.dir, "pwned2.txt")), false, r.all);
   assert.match(r.out, /Address: x & echo PWNED>pwned\.txt \| echo PWNED2>pwned2\.txt %PATH%/, r.all);
