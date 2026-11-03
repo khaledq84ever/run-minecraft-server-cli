@@ -87,7 +87,7 @@ Works the same on **Windows, macOS and Linux**. Download this repo (Code → Dow
   ──────────────────────────────────────────────────
   [1] Start server          [5] Install / change version
   [2] Stop server           [6] Back up / restore
-  [3] Restart server        [7] Settings (RAM, port)
+  [3] Restart server        [7] Settings (RAM, port, auto-backup)
   [4] Send a command        [8] Get Java automatically
   [9] Open server folder    [0] Exit
 ```
@@ -108,6 +108,7 @@ node mc-local.mjs start --ram 2048      # boot it (2 GB heap); this terminal is 
 node mc-local.mjs command op Steve      # from ANY other terminal: type into the server console
 node mc-local.mjs backup                # .zip of every world — safe while running (flushes first)
 node mc-local.mjs restore               # put the newest backup back (or: restore backup-….zip)
+node mc-local.mjs init --backup-every 60 --keep 24   # automatic hourly backups while running, keep a day's worth
 node mc-local.mjs stop                  # saves the world, waits for exit
 node mc-local.mjs menu                  # the interactive menu
 ```

@@ -73,7 +73,7 @@ test("Minecraft-Server.bat opens the mc-local menu and makes a server folder", {
   writeFileSync(join(dir, "Minecraft-Server.bat"), readFileSync(LOCAL_BAT));
   writeFileSync(join(dir, "mc-local.mjs"), readFileSync(MC_LOCAL));
   const inputFile = join(dir, "input.txt");
-  writeFileSync(inputFile, "7\r\n2048\r\n\r\n\r\n0\r\n");
+  writeFileSync(inputFile, "7\r\n2048\r\n\r\n\r\n\r\n0\r\n"); // RAM, port, backup every, Enter, exit
   const stdin = openSync(inputFile, "r");
   const child = spawn("cmd.exe", ["/d", "/c", join(dir, "Minecraft-Server.bat")], { stdio: [stdin, "pipe", "pipe"], cwd: dir });
   let out = "";
