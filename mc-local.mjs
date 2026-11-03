@@ -498,8 +498,9 @@ async function startServer(dir, flags) {
     process.stdout.write(d);
     const text = d.toString();
     if (!ready) {
-      head = (head + text).slice(-512);
-      if (/Done \(/.test(head)) { ready = true; head = ""; }
+      const seen = head + text; // match before trimming: a big chunk can hold the line anywhere
+      if (/Done \(/.test(seen)) { ready = true; head = ""; }
+      else head = seen.slice(-16);
     }
     saved.feed(text);
   });

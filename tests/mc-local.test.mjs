@@ -49,7 +49,8 @@ if (process.argv.includes("-version")) {
 }
 require("fs").writeFileSync(${JSON.stringify(join(dir, "argv.json"))}, JSON.stringify(process.argv.slice(2)));
 if (process.env.FAKE_JAVA_CRASH) { console.log("**** FAILED TO BIND TO PORT!"); process.exit(0); }
-if (process.env.FAKE_JAVA_SPLIT) { // the ready line arrives in two pieces, as it can through a pipe
+if (process.env.FAKE_JAVA_NOISY) process.stdout.write("x".repeat(4000) + "\\n[Server] Done (0.1s)! For help\\n" + "y".repeat(4000) + "\\n");
+else if (process.env.FAKE_JAVA_SPLIT) { // the ready line arrives in two pieces, as it can through a pipe
   process.stdout.write("[Server] Do");
   setTimeout(() => console.log("ne (0.1s)! For help, type \\"help\\""), 300);
 } else console.log("[Server] Done (0.1s)! For help, type \\"help\\"");
@@ -220,6 +221,14 @@ test("a ready line split over two output chunks still counts as started", async 
   await waitFor(() => s.out, /ne \(0\.1s\)/);
   assert.equal((await run(["stop", dir])).code, 0);
   assert.equal(await s.exited, 0, s.out); // not "stopped before it finished starting"
+});
+
+test("a ready line in the middle of a big output chunk counts as started", async () => {
+  const { dir } = await fakeServer();
+  const s = startBg(["start", dir], { FAKE_JAVA_NOISY: "1" });
+  await waitFor(() => s.out, /y{4000}/);
+  assert.equal((await run(["stop", dir])).code, 0);
+  assert.equal(await s.exited, 0, s.out.slice(-500));
 });
 
 test("a server that quits before it is ready is reported as a failure", async () => {
