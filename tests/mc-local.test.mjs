@@ -179,6 +179,15 @@ test("a pid file from before the last boot is stale even if that pid is alive no
   assert.equal(existsSync(join(dir, ".mc-local.pid")), false);
 });
 
+test("stop explains a server owned by another user instead of 'kill EPERM'", { skip: (WIN || process.getuid?.() === 0) && "needs a non-root Unix user" }, async () => {
+  const dir = tmp();
+  await run(["init", dir]);
+  writeFileSync(join(dir, ".mc-local.pid"), "1"); // init/launchd: alive, owned by root
+  const r = await run(["stop", dir]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /runs under another user account/);
+});
+
 test("start without Java installed explains the problem", async () => {
   const dir = tmp();
   await run(["init", dir]);

@@ -54,7 +54,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.3.2 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.3.3 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 
@@ -547,6 +547,14 @@ async function startServer(dir, flags) {
   });
 }
 
+/** process.kill with a readable error when the server belongs to another user account. */
+function killServer(pid, signal) {
+  try { process.kill(pid, signal); } catch (err) {
+    if (err.code === "EPERM") throw new Error(`The server (pid ${pid}) runs under another user account; stop it from that account, or as administrator.`);
+    if (err.code !== "ESRCH") throw err; // ESRCH: it exited on its own meanwhile
+  }
+}
+
 async function stopServer(dir, flags = {}) {
   const pid = readPid(dir);
   if (pid === null || !isRunning(dir)) {
@@ -559,10 +567,10 @@ async function stopServer(dir, flags = {}) {
     console.log("Stopping server (pid " + pid + ")…");
   } else if (!IS_WIN) {
     // No console link (e.g. started by an older mc-local): SIGTERM runs Minecraft's save-and-exit hook.
-    process.kill(pid, "SIGTERM");
+    killServer(pid, "SIGTERM");
     console.log("Stopping server (pid " + pid + ")…");
   } else if (flags.force) {
-    process.kill(pid); // Windows has no SIGTERM: this is a hard kill
+    killServer(pid); // Windows has no SIGTERM: this is a hard kill
     console.log("Killed server (pid " + pid + "); changes since its last save are lost.");
   } else {
     throw new Error(`Can't reach the console of the server (pid ${pid}) to stop it safely. ` +
