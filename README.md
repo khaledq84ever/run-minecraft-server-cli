@@ -116,15 +116,17 @@ node mc-local.mjs menu                  # the interactive menu
 Supported engines: **paper · vanilla · fabric · purpur**. Config lives in `mc-local.json`, created on `init`.
 `--ram`, `--port` and `--java` are saved there, so you only pass them once. Use `--dir <path>` (or `MC_LOCAL_DIR`)
 to manage a server in another folder, and `install <type> <ver> --print-url` to see the download link without downloading.
-Use `latest` as the version for the newest stable release (`install fabric latest`). Paper and vanilla jars are
+Use `latest` as the version for the newest stable release (`install fabric latest`). Paper, vanilla and purpur jars are
 checksum-verified while streaming to disk, and `install` refuses to replace the jar of a running server.
 
 **Same behaviour on every OS:**
 - `stop`, `command` and `backup` talk to the running `start` over a private local link (127.0.0.1 + a random token in
   `.mc-local.ctl`), which types into the server console. So `stop` always saves the world — on Windows too, where
-  killing the process would not. (`stop --force` kills a server whose console can't be reached.)
+  killing the process would not. (`stop --force` kills a server whose console can't be reached;
+  a pid left from before a reboot is ignored, so it can never hit an unrelated program.)
 - `backup` writes a standard `.zip` with a built-in zip writer (ZIP64 for big worlds) — no `zip`/`tar` needed, and
-  files a running server keeps locked are skipped instead of failing the backup. `restore` checks every file's CRC
+  files a running server keeps locked are skipped instead of failing the backup. Autosave is paused only while a
+  backup is running and comes back on its own, even if the backup is interrupted. `restore` checks every file's CRC
   and only accepts `world*/` paths before touching anything, and keeps the replaced world as `world.before-restore-…`.
 - `start` checks Java before booting: Minecraft 26.1+ needs **Java 25**, 1.20.5–1.21.x **Java 21**, 1.18–1.20.4
   **Java 17** — and tells you how to get it (`mc-local java`). It also refuses a port that's already taken.
