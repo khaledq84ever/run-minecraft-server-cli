@@ -1,0 +1,35 @@
+name: real menu stress
+
+# Manual: Actions → "real menu stress" → Run workflow. Drives the real menu against a real Paper server
+# (downloaded, with the Java it needs fetched by `mc-local java`) N times per path. On Windows the menu is
+# opened through Minecraft-Server.bat, like a double-click. ~2 min per round, so n=100 takes ~3-4 h.
+on:
+  workflow_dispatch:
+    inputs:
+      n:
+        description: "Rounds per menu path"
+        default: "100"
+      paths:
+        description: "Comma-separated paths (empty = all)"
+        default: ""
+      version:
+        description: "Minecraft version"
+        default: "1.21.1"
+
+jobs:
+  stress:
+    name: real menu x${{ inputs.n }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: node tests/stress/menu-stress.mjs real ${{ inputs.n }} ${{ inputs.paths }}
+        env:
+          MC_STRESS_VERSION: ${{ inputs.version }}

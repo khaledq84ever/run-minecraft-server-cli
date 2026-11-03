@@ -131,6 +131,11 @@ checksum-verified while streaming to disk, and `install` refuses to replace the 
 - `start` checks Java before booting: Minecraft 26.1+ needs **Java 25**, 1.20.5–1.21.x **Java 21**, 1.18–1.20.4
   **Java 17** — and tells you how to get it (`mc-local java`). It also refuses a port that's already taken.
 
+**Real stress test of the menu:** `npm run stress` sets up a real Paper server with the project's own `install` and
+`java` commands, then drives every menu path 100 times against it (hours). `npm run stress:net` installs each
+server type and Java through the menu. On real Windows: Actions → *real menu stress* → Run workflow (opens the
+menu through `Minecraft-Server.bat`, like a double-click).
+
 ## ☁️ ch-cli — CraftHost from the terminal
 
 ```bash
