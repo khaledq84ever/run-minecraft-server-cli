@@ -55,7 +55,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.4.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.4.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 
@@ -664,31 +664,51 @@ async function getJson(url) {
   return res.json();
 }
 
-/** Streams url to dest (via dest.part) while hashing; verifies any given sha256/sha1/md5. Returns bytes. */
-async function download(url, dest, expected = {}, what = "download") {
-  const res = await fetchRetry(url, { timeoutMs: 15 * 60_000 }); // the whole file must arrive in 15 min
-  if (!res.ok || !res.body) throw new Error(`Download failed: HTTP ${res.status} (${url})`);
+/**
+ * Streams url to dest (via dest.part) while hashing; verifies any given sha256/sha1/md5. Returns bytes.
+ * A connection that drops mid-file, or a file that arrives corrupted, is downloaded again (3 tries in all).
+ */
+async function download(url, dest, expected = {}, what = "download", tries = 3) {
   const part = dest + ".part";
-  const hashes = Object.fromEntries(["sha256", "sha1", "md5"].filter((a) => expected[a]).map((a) => [a, createHash(a)]));
-  let bytes = 0;
-  const hasher = new Transform({
-    transform(chunk, _enc, done) {
-      bytes += chunk.length;
-      for (const h of Object.values(hashes)) h.update(chunk);
-      done(null, chunk);
-    },
-  });
-  try {
-    await pipeline(Readable.fromWeb(res.body), hasher, createWriteStream(part));
-    for (const [algo, h] of Object.entries(hashes)) {
-      if (h.digest("hex") !== expected[algo].toLowerCase()) throw new Error(`The ${what} failed its ${algo} check; nothing was installed. Try again.`);
+  for (let attempt = 1; ; attempt++) {
+    let res;
+    try {
+      res = await fetchRetry(url, { timeoutMs: 15 * 60_000 }); // the whole file must arrive in 15 min
+    } catch (err) {
+      throw new Error(`Download failed: ${err.message}`);
     }
-  } catch (err) {
+    if (!res.ok || !res.body) throw new Error(`Download failed: HTTP ${res.status} (${url})`); // retrying won't help
+    const hashes = Object.fromEntries(["sha256", "sha1", "md5"].filter((a) => expected[a]).map((a) => [a, createHash(a)]));
+    let bytes = 0;
+    const hasher = new Transform({
+      transform(chunk, _enc, done) {
+        bytes += chunk.length;
+        for (const h of Object.values(hashes)) h.update(chunk);
+        done(null, chunk);
+      },
+    });
+    let problem = null;
+    try {
+      await pipeline(Readable.fromWeb(res.body), hasher, createWriteStream(part));
+      const bad = Object.entries(hashes).find(([algo, h]) => h.digest("hex") !== expected[algo].toLowerCase());
+      if (bad) problem = `it failed its ${bad[0]} check`;
+    } catch (err) {
+      if (["ENOSPC", "EACCES", "EPERM", "EROFS"].includes(err.code)) { // the disk, not the network
+        try { unlinkSync(part); } catch {}
+        throw new Error(`Could not save the ${what}: ${err.message}`);
+      }
+      const why = err.name === "TimeoutError" || err.name === "AbortError" ? "it took longer than 15 min" : err.cause?.code || err.message;
+      problem = `the connection dropped after ${(bytes / 1048576).toFixed(1)} MB (${why})`;
+    }
+    if (!problem) {
+      renameSync(part, dest); // never leave a half-written file under the real name
+      return bytes;
+    }
     try { unlinkSync(part); } catch {}
-    throw err;
+    if (attempt >= tries) throw new Error(`The ${what} failed ${tries} times — last time ${problem}; nothing was installed. Check your connection and try again.`);
+    console.log(`The ${what} failed (${problem}); trying again (${attempt + 1}/${tries})…`);
+    await sleep(2000 * attempt);
   }
-  renameSync(part, dest); // never leave a half-written file under the real name
-  return bytes;
 }
 
 /** Resolves "latest" to the newest stable Minecraft version the given server type supports. */

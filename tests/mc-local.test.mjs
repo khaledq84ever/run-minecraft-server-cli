@@ -3,7 +3,7 @@
 // and Windows (the fake is a .cmd wrapper there).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, chmodSync, utimesSync } from "node:fs";
 import { createServer } from "node:net";
@@ -186,6 +186,35 @@ test("stop explains a server owned by another user instead of 'kill EPERM'", { s
   const r = await run(["stop", dir]);
   assert.equal(r.code, 1);
   assert.match(r.err, /runs under another user account/);
+});
+
+const FLAKY = fileURLToPath(new URL("./helpers/flaky-fetch.mjs", import.meta.url));
+const flakyInstall = (dir, mode) => run(["install", "paper", "1.21.1", "--dir", dir],
+  { env: { ...process.env, FLAKY_MODE: mode, NODE_OPTIONS: `--import=${pathToFileURL(FLAKY).href}` } });
+
+test("a download that breaks off part-way is fetched again, not reported as 'terminated'", async () => {
+  const dir = tmp();
+  const r = await flakyInstall(dir, "drop-once");
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /connection dropped after [\d.]+ MB \(terminated\)\); trying again \(2\/3\)/);
+  assert.deepEqual(readFileSync(join(dir, "server.jar")), Buffer.alloc(300_000, 7));
+  assert.equal(existsSync(join(dir, "server.jar.part")), false);
+});
+
+test("a download that arrives corrupted is fetched again", async () => {
+  const dir = tmp();
+  const r = await flakyInstall(dir, "corrupt-once");
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /failed its sha256 check\); trying again/);
+  assert.deepEqual(readFileSync(join(dir, "server.jar")), Buffer.alloc(300_000, 7));
+});
+
+test("a download that keeps breaking gives up after 3 tries and leaves nothing behind", async () => {
+  const dir = tmp();
+  const r = await flakyInstall(dir, "drop-always");
+  assert.equal(r.code, 1);
+  assert.match(r.err, /failed 3 times — last time the connection dropped .*nothing was installed/);
+  assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith("server.jar")), []);
 });
 
 test("start without Java installed explains the problem", async () => {
