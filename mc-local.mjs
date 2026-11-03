@@ -57,7 +57,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.6.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.6.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -1206,7 +1206,9 @@ async function restore(dir, file) {
   if (!archive) throw new Error("No backup-*.zip in this folder. Make one with 'mc-local backup', or pass the zip's path.");
   if (!existsSync(archive)) throw new Error(`${archive} not found`);
   const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  const staging = join(dir, `.restore-${ts}`);
+  // Names that are free right now: two restores in the same second must not collide (seen in the x100 stress).
+  const free = (name) => { let n = name; for (let i = 2; existsSync(join(dir, n)); i++) n = `${name}-${i}`; return n; };
+  const staging = join(dir, free(`.restore-${ts}`));
   const fd = openSync(archive, "r");
   const restored = new Set();
   try {
@@ -1247,7 +1249,7 @@ async function restore(dir, file) {
   try {
     for (const w of restored) {
       if (existsSync(join(dir, w))) {
-        const aside = `${w}.before-restore-${ts}`;
+        const aside = free(`${w}.before-restore-${ts}`);
         renameSync(join(dir, w), join(dir, aside));
         done.push([join(dir, aside), join(dir, w)]);
         kept.push(aside);

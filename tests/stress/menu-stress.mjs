@@ -245,7 +245,7 @@ const MORE_PATHS = {
     i = m.mark(); m.send(""); await m.prompt(i);
     m.send("0");
     if ((await m.exited) !== 0) throw new Error("menu exit code");
-    for (const f of readdirSync(ctx.dir)) if (f.startsWith("world.before-restore-")) rmSync(join(ctx.dir, f), { recursive: true, force: true });
+    for (const f of readdirSync(ctx.dir)) if (f.includes(".before-restore-")) rmSync(join(ctx.dir, f), { recursive: true, force: true });
   },
 };
 

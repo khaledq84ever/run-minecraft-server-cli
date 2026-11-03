@@ -647,17 +647,32 @@ test("restore undoes a half-done swap when a folder can't be moved", async () =>
   const dir = tmp();
   for (const w of ["world", "world_nether"]) { mkdirSync(join(dir, w)); writeFileSync(join(dir, w, "level.dat"), "mine-" + w); }
   writeFileSync(join(dir, "b.zip"), makeZip({ "world/level.dat": "theirs-world", "world_nether/level.dat": "theirs-nether" }));
-  // Block the nether's set-aside name for the next few seconds (a non-empty folder can't be renamed onto),
-  // so the overworld swap succeeds and the nether's fails.
+  // The overworld swap succeeds, then putting the restored nether in place fails like a folder open in Explorer.
+  const FAIL = fileURLToPath(new URL("./helpers/fail-rename.mjs", import.meta.url));
+  const r = await run(["restore", "b.zip", "--dir", dir],
+    { env: { ...process.env, FAIL_RENAME_TO: "world_nether", NODE_OPTIONS: `--import=${pathToFileURL(FAIL).href}` } });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /a world folder is open in another program.*Nothing was changed/);
+  for (const w of ["world", "world_nether"]) assert.equal(readFileSync(join(dir, w, "level.dat"), "utf-8"), "mine-" + w);
+  assert.equal(readdirSync(dir).some((f) => f.includes(".before-restore-") || f.startsWith(".restore-")), false);
+});
+
+test("two restores in the same second both work (set-aside names never collide)", async () => {
+  const dir = tmp();
+  for (const w of ["world", "world_nether"]) { mkdirSync(join(dir, w)); writeFileSync(join(dir, w, "level.dat"), "mine-" + w); }
+  writeFileSync(join(dir, "b.zip"), makeZip({ "world/level.dat": "theirs-world", "world_nether/level.dat": "theirs-nether" }));
+  // As if a restore a moment ago already used this second's names (the x100 stress hit exactly this).
   for (let i = 0; i < 6; i++) {
     const ts = new Date(Date.now() + i * 1000).toISOString().replace(/[:.]/g, "-").slice(0, 19);
-    mkdirSync(join(dir, `world_nether.before-restore-${ts}`, "busy"), { recursive: true });
+    mkdirSync(join(dir, `world_nether.before-restore-${ts}`, "earlier"), { recursive: true });
   }
   const r = await run(["restore", "b.zip", "--dir", dir]);
-  assert.equal(r.code, 1, r.out);
-  assert.match(r.err, /Nothing was changed/);
-  for (const w of ["world", "world_nether"]) assert.equal(readFileSync(join(dir, w, "level.dat"), "utf-8"), "mine-" + w);
-  assert.equal(readdirSync(dir).some((f) => f.startsWith("world.before-restore-") || f.startsWith(".restore-")), false);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(readFileSync(join(dir, "world", "level.dat"), "utf-8"), "theirs-world");
+  assert.equal(readFileSync(join(dir, "world_nether", "level.dat"), "utf-8"), "theirs-nether");
+  const kept = readdirSync(dir).filter((f) => /^world_nether\.before-restore-.*-2$/.test(f));
+  assert.equal(kept.length, 1, "the replaced nether was kept under a -2 name");
+  assert.equal(readFileSync(join(dir, kept[0], "level.dat"), "utf-8"), "mine-world_nether");
 });
 
 test("restore refuses while the server runs, and without a backup", async () => {
