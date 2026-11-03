@@ -5,9 +5,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, chmodSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, chmodSync, utimesSync } from "node:fs";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
+import { tmpdir, uptime } from "node:os";
 import { join } from "node:path";
 
 const CLI = fileURLToPath(new URL("../mc-local.mjs", import.meta.url));
@@ -159,6 +159,18 @@ test("status with a stale pid file reports not running and cleans up", async () 
   writeFileSync(join(dir, ".mc-local.pid"), "999999");
   const r = await run(["status", dir]);
   assert.match(r.out, /Running:\s+no/);
+  assert.equal(existsSync(join(dir, ".mc-local.pid")), false);
+});
+
+test("a pid file from before the last boot is stale even if that pid is alive now", async () => {
+  const dir = tmp();
+  await run(["init", dir]);
+  writeFileSync(join(dir, ".mc-local.pid"), String(process.pid)); // alive — but some other program after a reboot
+  const beforeBoot = (Date.now() - uptime() * 1000 - 3 * 3600_000) / 1000;
+  utimesSync(join(dir, ".mc-local.pid"), beforeBoot, beforeBoot);
+  const r = await run(["stop", dir, "--force"]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Server not running/);
   assert.equal(existsSync(join(dir, ".mc-local.pid")), false);
 });
 
@@ -328,6 +340,46 @@ test("backup of a running server flushes the world first and resumes autosave", 
   assert.match(s.out, /got: save-off[\s\S]*got: save-all flush[\s\S]*got: save-on/);
   assert.equal((await run(["stop", dir])).code, 0);
   await s.exited;
+});
+
+/** Opens a raw console-link connection and asks for a save hold; resolves with the socket once it says OK. */
+async function holdSave(dir) {
+  const { port, token } = JSON.parse(readFileSync(join(dir, ".mc-local.ctl"), "utf-8"));
+  const { createConnection } = await import("node:net");
+  return new Promise((ok, fail) => {
+    const sock = createConnection({ host: "127.0.0.1", port }, () => sock.write(JSON.stringify({ token, op: "save" }) + "\n"));
+    sock.on("data", (d) => (String(d).startsWith("OK") ? ok(sock) : fail(new Error(String(d)))));
+    sock.on("error", fail);
+  });
+}
+
+test("autosave comes back when the last backup disconnects, even one that died mid-way", async () => {
+  const { dir } = await fakeServer();
+  const s = startBg(["start", dir]);
+  await waitFor(() => s.out, /Done \(/);
+  await waitFor(() => (existsSync(join(dir, ".mc-local.ctl")) ? "y" : ""), /y/);
+  const a = await holdSave(dir);
+  const b = await holdSave(dir);
+  assert.equal(s.out.match(/got: save-off/g).length, 1, "autosave is paused once");
+  a.destroy(); // a backup killed mid-way
+  await new Promise((r) => setTimeout(r, 500));
+  assert.doesNotMatch(s.out, /got: save-on/, "still off while another backup runs");
+  b.destroy();
+  await waitFor(() => s.out, /got: save-on/);
+  assert.equal((await run(["stop", dir])).code, 0);
+  await s.exited;
+});
+
+test("two backups in the same second get separate files", async () => {
+  const dir = tmp();
+  mkdirSync(join(dir, "world"));
+  writeFileSync(join(dir, "world", "level.dat"), "data");
+  const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  writeFileSync(join(dir, `backup-${ts}.zip`), "taken"); // as if another backup just finished
+  const r = await run(["backup", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(readFileSync(join(dir, `backup-${ts}.zip`), "utf-8"), "taken", "the existing backup is not overwritten");
+  assert.equal(readdirSync(dir).filter((f) => /^backup-.*\.zip$/.test(f)).length, 2);
 });
 
 test("backup of a server it can't reach still works, with a warning", async () => {

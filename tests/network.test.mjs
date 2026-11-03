@@ -40,15 +40,23 @@ for (const type of ["paper", "vanilla", "fabric", "purpur"]) {
     const r = await run(["install", type, "latest", "--print-url"]);
     assert.equal(r.code, 0, r.err);
     assert.match(r.out.trim(), /^https:\/\//);
-    // "latest" may only appear as Purpur's build selector (/latest/download), never as the version
-    assert.doesNotMatch(r.out, /\/latest\/(?!download)|-rc|-pre/i, "no unresolved or pre-release version in the URL");
+    assert.doesNotMatch(r.out, /\/latest\/|-rc|-pre/i, "no unresolved or pre-release version in the URL");
   });
 }
 
 test("unknown paper version fails with an HTTP error, not a crash", { skip: !NET && "set RUN_NETWORK_TESTS=1" }, async () => {
   const r = await run(["install", "paper", "0.0.1", "--print-url"]);
   assert.equal(r.code, 1);
-  assert.match(r.err, /HTTP 404/);
+  assert.match(r.err, /HTTP 404.*is 0\.0\.1 a valid paper version\?/);
+});
+
+test("purpur install pins a build and verifies its md5", { skip: !NET && "set RUN_NETWORK_TESTS=1", timeout: 600000 }, async () => {
+  const url = (await run(["install", "purpur", VERSION, "--print-url"])).out.trim();
+  assert.match(url, /\/purpur\/[^/]+\/\d+\/download$/, "a numbered build, not 'latest'");
+  const dir = mkdtempSync(join(tmpdir(), "mcpurpur-"));
+  const r = await run(["install", "purpur", VERSION, "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.ok(existsSync(join(dir, "server.jar")));
 });
 
 test("real server: install paper, boot, console command, stop, backup", { skip: !BOOT && "set RUN_BOOT_TEST=1", timeout: 900000 }, async () => {

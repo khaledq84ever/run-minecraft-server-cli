@@ -8,7 +8,7 @@ import {
   createWriteStream, readdirSync, openSync, readSync, writeSync, closeSync, fstatSync,
 } from "fs";
 import { createConnection, createServer } from "net";
-import { networkInterfaces, totalmem } from "os";
+import { networkInterfaces, totalmem, uptime } from "os";
 import { Readable, Transform } from "stream";
 import { pipeline } from "stream/promises";
 import { join, resolve, isAbsolute, relative, basename, dirname } from "path";
@@ -54,7 +54,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.3.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.3.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 
@@ -134,15 +134,27 @@ function readPid(dir) {
   return Number.isInteger(pid) && pid > 0 ? pid : null;
 }
 
+function clearState(dir) {
+  for (const f of [pidFile(dir), controlFile(dir)]) try { unlinkSync(f); } catch {}
+}
+
 function isRunning(dir) {
   const pid = readPid(dir);
   if (pid === null) return false;
+  // Written before this boot (power cut, crash): the pid now belongs to some other program — Windows
+  // reuses pids quickly — so never treat it as our server, let alone kill it. The 10 min margin absorbs
+  // a clock that jumps forward after boot (NTP), which would otherwise make a fresh file look old.
+  const written = statSync(pidFile(dir), { throwIfNoEntry: false })?.mtimeMs ?? 0;
+  if (written < Date.now() - uptime() * 1000 - 600_000) {
+    clearState(dir);
+    return false;
+  }
   try {
     process.kill(pid, 0);
     return true;
   } catch (err) {
     if (err.code === "EPERM") return true; // alive, owned by another user
-    for (const f of [pidFile(dir), controlFile(dir)]) try { unlinkSync(f); } catch {} // stale
+    clearState(dir); // stale
     return false;
   }
 }
@@ -164,6 +176,7 @@ async function waitUntilStopped(dir, timeoutMs) {
 
 function openControl(dir, proc, saved) {
   const token = randomBytes(24).toString("hex");
+  let holds = 0; // backups in progress: autosave stays off until the last one disconnects
   const server = createServer((sock) => {
     sock.setEncoding("utf8");
     sock.setTimeout(90_000, () => sock.destroy());
@@ -180,10 +193,20 @@ function openControl(dir, proc, saved) {
       const given = Buffer.from(String(msg.token ?? ""));
       if (given.length !== token.length || !timingSafeEqual(given, Buffer.from(token))) return sock.end("ERR bad token\n");
       if (proc.exitCode !== null) return sock.end("ERR server is not running\n");
-      if (msg.op === "save") { // flush every chunk to disk and pause autosave, for a consistent backup
+      if (msg.op === "save") {
+        // Flush every chunk and pause autosave for a consistent backup. Autosave comes back when the
+        // backup closes this connection — also when it crashes or is killed, so it can't stay off.
+        sock.setTimeout(0); // zipping a big world can take a while
+        const limit = setTimeout(() => sock.destroy(), 6 * 3600_000); // …but not forever
+        if (holds++ === 0) proc.stdin.write("save-off\n");
+        sock.on("close", () => {
+          clearTimeout(limit);
+          if (--holds === 0 && proc.exitCode === null) proc.stdin.write("save-on\n");
+        });
         const done = saved.next();
-        proc.stdin.write("save-off\nsave-all flush\n");
-        return sock.end((await done) ? "OK\n" : "ERR the server did not confirm the save in time\n");
+        proc.stdin.write("save-all flush\n");
+        if (!(await done)) return sock.end("ERR the server did not confirm the save in time\n");
+        return sock.write("OK\n");
       }
       const line = String(msg.line ?? "").replace(/[\r\n]+/g, " ").trim();
       if (!line) return sock.end("ERR empty command\n");
@@ -199,15 +222,29 @@ function openControl(dir, proc, saved) {
   return server;
 }
 
-/** Sends one request to the running `start`. Returns its reply line, or null when it can't be reached. */
-async function sendControl(dir, msg, timeoutMs = 10_000) {
+/**
+ * Sends one request to the running `start`. Returns its reply line, or null when it can't be reached.
+ * With hold, an OK reply leaves the connection open and returns { reply, release }: the server keeps
+ * the request's effect (autosave off) until release() — or until this process exits.
+ */
+async function sendControl(dir, msg, timeoutMs = 10_000, { hold = false } = {}) {
   let ctl;
   try { ctl = JSON.parse(readFileSync(controlFile(dir), "utf-8")); } catch { return null; }
   if (ctl.pid !== readPid(dir)) return null; // left over from another run
   return new Promise((done) => {
     const sock = createConnection({ host: "127.0.0.1", port: ctl.port });
     let reply = "";
-    const finish = (v) => { sock.destroy(); done(v); };
+    let settled = false;
+    const finish = (v) => {
+      if (settled) return;
+      settled = true;
+      if (hold && v === "OK") {
+        sock.setTimeout(0);
+        return done({ reply: v, release: () => new Promise((ok) => { sock.once("close", ok); sock.end(); }) });
+      }
+      sock.destroy();
+      done(hold ? { reply: v, release: async () => {} } : v);
+    };
     sock.setTimeout(timeoutMs, () => finish(null));
     sock.on("error", () => finish(null));
     sock.on("connect", () => sock.write(JSON.stringify({ token: ctl.token, ...msg }) + "\n"));
@@ -448,7 +485,7 @@ async function startServer(dir, flags) {
   proc.stdin.on("error", () => {}); // server may exit before a pending write
   proc.on("error", (err) => {
     console.error(`Could not run Java ('${cfg.java}'): ${err.message}. Install Java or pass --java <path>.`);
-    for (const f of [pidFile(dir), controlFile(dir)]) try { unlinkSync(f); } catch {}
+    clearState(dir);
     process.exit(1);
   });
   if (!proc.pid) return; // spawn failed; the error handler reports it
@@ -493,7 +530,7 @@ async function startServer(dir, flags) {
     clearInterval(saveTimer);
     if (backupTimer) clearInterval(backupTimer);
     control.close();
-    for (const f of [pidFile(dir), controlFile(dir)]) try { unlinkSync(f); } catch {}
+    clearState(dir);
     // 143 = 128 + SIGTERM: the result of `mc-local stop` on an older mc-local, not a failure.
     const clean = code === 0 || code === 143 || signal === "SIGTERM";
     if (clean && !ready) { // e.g. Paper exits 0 after "FAILED TO BIND TO PORT"
@@ -590,12 +627,12 @@ async function getJson(url) {
   return res.json();
 }
 
-/** Streams url to dest (via dest.part) while hashing; verifies any given sha256/sha1. Returns bytes. */
+/** Streams url to dest (via dest.part) while hashing; verifies any given sha256/sha1/md5. Returns bytes. */
 async function download(url, dest, expected = {}, what = "download") {
   const res = await fetchRetry(url, { timeoutMs: 15 * 60_000 }); // the whole file must arrive in 15 min
   if (!res.ok || !res.body) throw new Error(`Download failed: HTTP ${res.status} (${url})`);
   const part = dest + ".part";
-  const hashes = Object.fromEntries(["sha256", "sha1"].filter((a) => expected[a]).map((a) => [a, createHash(a)]));
+  const hashes = Object.fromEntries(["sha256", "sha1", "md5"].filter((a) => expected[a]).map((a) => [a, createHash(a)]));
   let bytes = 0;
   const hasher = new Transform({
     transform(chunk, _enc, done) {
@@ -637,7 +674,7 @@ async function latestVersion(type) {
   }
 }
 
-/** Returns { url, version, sha256?, sha1? } for the requested server type and version. */
+/** Returns { url, version, sha256?, sha1?, md5? } for the requested server type and version. */
 async function resolveDownload(type, requested) {
   const version = requested.toLowerCase() === "latest" ? await latestVersion(type) : requested;
   const found = await resolveExact(type, version);
@@ -672,8 +709,12 @@ async function resolveExact(type, version) {
       const installer = installers.find((i) => i.stable) || installers[0];
       return { url: `https://meta.fabricmc.net/v2/versions/loader/${encodeURIComponent(version)}/${loader.version}/${installer.version}/server/jar` };
     }
-    case "purpur":
-      return { url: `https://api.purpurmc.org/v2/purpur/${encodeURIComponent(version)}/latest/download` };
+    case "purpur": {
+      // Pin the build the checksum belongs to: "latest" could move between the two requests.
+      const b = await getJson(`https://api.purpurmc.org/v2/purpur/${encodeURIComponent(version)}/latest`);
+      if (!b?.build) throw new Error(`No Purpur build found for ${version}`);
+      return { url: `https://api.purpurmc.org/v2/purpur/${encodeURIComponent(version)}/${encodeURIComponent(b.build)}/download`, md5: b.md5 };
+    }
     default:
       throw new Error(`Unknown type: ${type} (use ${SERVER_TYPES.join(", ")})`);
   }
@@ -682,7 +723,8 @@ async function resolveExact(type, version) {
 async function install(dir, type, version, flags) {
   if (!type || !version) throw new Error(`Usage: mc-local install <${SERVER_TYPES.join("|")}> <version|latest>`);
   if (!flags["print-url"] && isRunning(dir)) throw new Error("Stop the server first (mc-local stop) — server.jar is in use.");
-  const target = await resolveDownload(type, version);
+  const versionHint = (err) => /HTTP 40[04]/.test(err.message) ? new Error(`${err.message} — is ${version} a valid ${type} version?`) : err;
+  const target = await resolveDownload(type, version).catch((err) => { throw versionHint(err); });
   if (flags["print-url"]) {
     console.log(target.url);
     return;
@@ -696,8 +738,7 @@ async function install(dir, type, version, flags) {
   try {
     bytes = await download(target.url, jarPath, target, "downloaded jar");
   } catch (err) {
-    if (/HTTP 404/.test(err.message)) throw new Error(`${err.message} — is ${version} a valid ${type} version?`);
-    throw err;
+    throw versionHint(err);
   }
   cfg.type = type;
   cfg.version = target.version;
@@ -866,11 +907,10 @@ function pruneAutoBackups(dir, keep) {
 async function backup(dir, { auto = false } = {}) {
   const worlds = WORLDS.filter((w) => existsSync(join(dir, w)));
   if (!worlds.length) throw new Error("No world/ directory found.");
-  let paused = false;
+  let hold = null;
   if (isRunning(dir)) {
-    const reply = await sendControl(dir, { op: "save" }, 90_000);
-    if (reply === "OK") {
-      paused = true;
+    hold = await sendControl(dir, { op: "save" }, 90_000, { hold: true });
+    if (hold?.reply === "OK") {
       console.log("Saved the world and paused autosave for the backup…");
     } else {
       console.warn("Warning: the server is running — chunks it hasn't saved yet won't be in this backup.");
@@ -878,12 +918,15 @@ async function backup(dir, { auto = false } = {}) {
     }
   }
   const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  const backupPath = join(dir, `backup-${auto ? "auto-" : ""}${ts}.zip`);
+  const base = join(dir, `backup-${auto ? "auto-" : ""}${ts}`);
+  let backupPath = `${base}.zip`;
+  // A manual and an automatic backup can start in the same second: never share a file.
+  for (let n = 2; existsSync(backupPath) || existsSync(backupPath + ".part"); n++) backupPath = `${base}-${n}.zip`;
   let result;
   try {
     result = writeZip(backupPath, dir, worlds);
   } finally {
-    if (paused) await sendControl(dir, { line: "save-on" });
+    await hold?.release(); // the server turns autosave back on
   }
   if (result.skipped.length) console.warn(`Skipped ${result.skipped.length} file(s) in use: ${result.skipped.slice(0, 5).join(", ")}`);
   const size = statSync(backupPath).size;
