@@ -1,4 +1,6 @@
-// Drives the real `mc-local menu` through every path N times and reports pass/fail per path.
+// Drives the real `mc-local menu` through every path N times and reports pass/fail per path —
+// every menu command: [1] start [2] stop [3] restart [4] command [5] install [6] backup/restore [7] settings
+// [8] java [9] open folder [0] exit, plus junk input and a closed input.
 //   npm run stress                       # REAL server, every path x100 (hours: each real boot takes ~20-60 s)
 //   node tests/stress/menu-stress.mjs real 10 settings,backup_restore
 //   node tests/stress/menu-stress.mjs fake 100   # fake Java: quick check of the menu logic only
@@ -266,12 +268,51 @@ async function junkOnce(ctx) {
 }
 Object.assign(PATHS, MORE_PATHS);
 
+// [5] install (cycling paper/vanilla/purpur/fabric) + [8] java, in a folder of its own so the server under test keeps
+// its jar. Real downloads the first time per type; after that install/java verify checksums and skip what's current.
+const MENU_TYPES = ["paper", "vanilla", "fabric", "purpur"]; // the order mc-local's menu lists them
+let installRound = 0;
+let installDir = null;
+PATHS.install_java = async () => {
+  if (MODE !== "real") return; // needs the network
+  if (!installDir) {
+    const base = mkdtempSync(join(tmpdir(), "menustress-install-"));
+    if (IS_WIN) { copyFileSync(BAT, join(base, "Minecraft-Server.bat")); copyFileSync(CLI, join(base, "mc-local.mjs")); }
+    installDir = join(base, "server");
+  }
+  const types = ["paper", "vanilla", "purpur", "fabric"];
+  const type = types[installRound++ % types.length];
+  const version = process.env.MC_STRESS_VERSION || "1.21.1";
+  const m = openMenu(installDir);
+  await m.prompt(0);
+  let i = m.mark(); m.send("5");
+  await waitFor(m.since(i), /Server type \[1\]/, 10_000); m.send(String(MENU_TYPES.indexOf(type) + 1));
+  await waitFor(m.since(i), /Minecraft version/, 10_000); m.send(version);
+  await waitFor(m.since(i), /Downloaded [\d.]+ MB|already installed and up to date|Error/, 300_000);
+  if (/Error/.test(m.since(i)())) throw new Error(m.since(i)());
+  await waitFor(m.since(i), /Download Java \d+ into this folder now|Press Enter/, 60_000);
+  if (/Download Java/.test(m.since(i)())) { m.send("y"); await waitFor(m.since(i), /Java \d+ (ready|.*already installed)|Error/, 600_000); }
+  await waitFor(m.since(i), /Press Enter/, 60_000);
+  i = m.mark(); m.send(""); await m.prompt(i);
+  const cfg = JSON.parse(readFileSync(join(installDir, "mc-local.json"), "utf-8"));
+  if (cfg.type !== type || cfg.version !== version) throw new Error(`config after install: ${cfg.type} ${cfg.version}, wanted ${type} ${version}`);
+  if (!/✓/.test(m.since(i)())) throw new Error("menu does not show Java ✓:\n" + m.since(i)().slice(0, 600));
+  i = m.mark(); m.send("8");
+  await waitFor(m.since(i), /Java version \[\d+\]/, 10_000); m.send("");
+  await waitFor(m.since(i), /Java \d+ (ready|.*already installed)|Error/, 600_000);
+  if (/Error/.test(m.since(i)())) throw new Error(m.since(i)());
+  await waitFor(m.since(i), /Press Enter/, 30_000);
+  i = m.mark(); m.send(""); await m.prompt(i);
+  m.send("0");
+  if ((await m.exited) !== 0) throw new Error("menu exit code");
+};
+
 // ---------------------------------------------------------------- runner
 const names = ONLY ? ONLY.split(",") : Object.keys(PATHS);
 const n = Number(N);
 const results = {};
 if (MODE === "fake" && IS_WIN) { console.error("fake mode is Unix only; use real"); process.exit(2); }
-const ctx = await newServer();
+const ctx = names.every((x) => x === "install_java") ? {} : await newServer(); // install_java uses its own folder
 console.log(`mode=${MODE} n=${n} os=${process.platform} dir=${ctx.dir}`);
 for (const name of names) {
   results[name] = { pass: 0, fail: 0, ms: 0, errors: [] };

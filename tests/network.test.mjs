@@ -50,6 +50,16 @@ test("unknown paper version fails with an HTTP error, not a crash", { skip: !NET
   assert.match(r.err, /HTTP 404.*is 0\.0\.1 a valid paper version\?/);
 });
 
+test("install again is skipped when server.jar already matches the published checksum", { skip: !NET && "set RUN_NETWORK_TESTS=1", timeout: 600000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mcskip-"));
+  assert.equal((await run(["install", "paper", VERSION, "--dir", dir])).code, 0);
+  const again = await run(["install", "paper", VERSION, "--dir", dir]);
+  assert.equal(again.code, 0, again.err);
+  assert.match(again.out, /already installed and up to date \(sha256 matches\)/);
+  const forced = await run(["install", "paper", VERSION, "--dir", dir, "--force"]);
+  assert.match(forced.out, /Downloaded [\d.]+ MB/);
+});
+
 test("purpur install pins a build and verifies its md5", { skip: !NET && "set RUN_NETWORK_TESTS=1", timeout: 600000 }, async () => {
   const url = (await run(["install", "purpur", VERSION, "--print-url"])).out.trim();
   assert.match(url, /\/purpur\/[^/]+\/\d+\/download$/, "a numbered build, not 'latest'");
@@ -107,4 +117,7 @@ test("java: downloads a private Java for this OS/CPU and it runs", { skip: proce
   assert.match(java, /^java\//, "saved relative to the server folder");
   const v = await new Promise((ok) => execFile(join(dir, java), ["-version"], (e, out, err) => ok(err + out)));
   assert.match(v, /version "21/);
+  const again = await run(["java", "21", "--dir", dir]);
+  assert.equal(again.code, 0, again.err);
+  assert.match(again.out, /already installed and up to date/, "the same release is not downloaded twice");
 });

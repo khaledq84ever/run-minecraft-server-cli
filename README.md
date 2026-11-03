@@ -117,7 +117,9 @@ Supported engines: **paper · vanilla · fabric · purpur**. Config lives in `mc
 `--ram`, `--port` and `--java` are saved there, so you only pass them once. Use `--dir <path>` (or `MC_LOCAL_DIR`)
 to manage a server in another folder, and `install <type> <ver> --print-url` to see the download link without downloading.
 Use `latest` as the version for the newest stable release (`install fabric latest`). Paper, vanilla and purpur jars are
-checksum-verified while streaming to disk, and `install` refuses to replace the jar of a running server.
+checksum-verified while streaming to disk, and `install` refuses to replace the jar of a running server. Running
+`install` or `java` again downloads nothing when what's there already matches the newest release (`--force` to
+re-download).
 
 **Same behaviour on every OS:**
 - `stop`, `command` and `backup` talk to the running `start` over a private local link (127.0.0.1 + a random token in

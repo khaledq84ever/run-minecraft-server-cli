@@ -43,6 +43,7 @@ Options:
   --port  <port>          Server port (default: 25565)
   --print-url             install/java: print the resolved download URL, don't download
   --force                 stop: kill the server if its console can't be reached (unsaved changes are lost)
+                          install/java: download again even if already up to date
   --backup-every <min>    While running, back up every <min> minutes (0 = off) as backup-auto-*.zip
   --keep <n>              Keep the newest <n> automatic backups (default 10); manual ones are never deleted
 
@@ -54,7 +55,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.3.3 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.4.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 
@@ -348,10 +349,25 @@ async function installJava(dir, wanted, flags) {
   if (!pkg?.link) throw new Error(`Adoptium has no Java ${feature} for ${os}/${arch}.`);
   if (flags["print-url"]) return console.log(pkg.link);
 
+  const dest = join(dir, "java", `jre-${feature}`);
+  const marker = join(dest, ".mc-local-release"); // the checksum of the release unpacked here
+  const useJava = (bin, probe) => {
+    cfg.java = relative(dir, bin).split("\\").join("/"); // relative: the folder can be moved
+    saveConfig(dir, cfg);
+    return probe;
+  };
+  if (!flags.force && existsSync(marker) && readFileSync(marker, "utf-8").trim() === pkg.checksum) {
+    const bin = findJavaBinary(dest);
+    const probe = bin && probeJava(bin);
+    if (probe && !probe.error) {
+      useJava(bin, probe);
+      return console.log(`Java ${probe.major ?? feature} (${releases[0].release_name}) is already installed and up to date: ${bin}`);
+    } // broken install: download it again below
+  }
+
   const archive = join(dir, pkg.name.replace(/[^\w.+-]/g, "_"));
   console.log(`Downloading Java ${feature} (${releases[0].release_name}, ${os} ${arch}, ${(pkg.size / 1048576).toFixed(0)} MB)…`);
   await download(pkg.link, archive, { sha256: pkg.checksum });
-  const dest = join(dir, "java", `jre-${feature}`);
   rmSync(dest, { recursive: true, force: true });
   mkdirSync(dest, { recursive: true });
   try {
@@ -367,8 +383,8 @@ async function installJava(dir, wanted, flags) {
   javaCache.clear();
   const probe = probeJava(bin);
   if (probe.error) throw new Error(`Downloaded Java does not run: ${probe.error.message}`);
-  cfg.java = relative(dir, bin).split("\\").join("/"); // relative: the folder can be moved
-  saveConfig(dir, cfg);
+  writeFileSync(marker, pkg.checksum + "\n");
+  useJava(bin, probe);
   console.log(`Java ${probe.major ?? feature} ready: ${bin}`);
 }
 
@@ -752,9 +768,17 @@ async function install(dir, type, version, flags) {
   }
   mkdirSync(dir, { recursive: true });
   const cfg = loadConfig(dir);
+  const jarPath = join(dir, "server.jar");
+  const algo = ["sha256", "sha1", "md5"].find((a) => target[a]); // fabric publishes none: always downloaded (it's tiny)
+  if (!flags.force && algo && existsSync(jarPath) &&
+      createHash(algo).update(readFileSync(jarPath)).digest("hex") === target[algo].toLowerCase()) {
+    cfg.type = type;
+    cfg.version = target.version;
+    saveConfig(dir, cfg);
+    return console.log(`${type} ${target.version} is already installed and up to date (${algo} matches); nothing downloaded.`);
+  }
   console.log(`Downloading ${type} ${target.version} server JAR…`);
   console.log("From:", target.url);
-  const jarPath = join(dir, "server.jar");
   let bytes;
   try {
     bytes = await download(target.url, jarPath, target, "downloaded jar");
