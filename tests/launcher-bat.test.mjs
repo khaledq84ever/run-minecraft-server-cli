@@ -4,10 +4,10 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync, openSync, closeSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, openSync, closeSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startMock, TOKEN } from "./helpers/mock-crafthost.mjs";
+import { startMock, TOKEN, EVIL_TOKEN } from "./helpers/mock-crafthost.mjs";
 
 const WIN = process.platform === "win32";
 const TEMPLATE = fileURLToPath(new URL("../launcher-template.bat", import.meta.url));
@@ -36,7 +36,7 @@ function runBat(input, token = TOKEN) {
   return new Promise((ok) => child.on("close", (code) => {
     clearTimeout(timer);
     closeSync(stdin);
-    ok({ code, out, err, all: `--- stdout ---\n${out}\n--- stderr ---\n${err}` });
+    ok({ code, out, err, dir, all: `--- stdout ---\n${out}\n--- stderr ---\n${err}` });
   }));
 }
 
@@ -54,7 +54,8 @@ test("refresh then exit consumes exactly two menu inputs", { skip: !WIN && "Wind
 });
 
 test("stop sends POST /stop and shows the reply", { skip: !WIN && "Windows only" }, async () => {
-  const r = await runBat(["2", "", "0"]);
+  const r = await runBat(["2", "k0"]); // "k" is the key for pause, then 0 exits
+  assert.equal(r.code, 0, r.all);
   assert.match(r.out, /OK stopping/, r.all);
   assert.ok(mock.requests.some((q) => q.method === "POST" && q.path === `/api/launcher/${TOKEN}/stop`));
 });
@@ -62,6 +63,27 @@ test("stop sends POST /stop and shows the reply", { skip: !WIN && "Windows only"
 test("start on an online server says it's already online", { skip: !WIN && "Windows only" }, async () => {
   const r = await runBat(["1", "0"]);
   assert.match(r.out, /already online/, r.all);
+});
+
+test("server replies are shown as text, never run as commands", { skip: !WIN && "Windows only" }, async () => {
+  const r = await runBat(["2", "k0"], EVIL_TOKEN); // status (menu) + stop reply, both hostile
+  assert.equal(r.code, 0, r.all);
+  assert.equal(existsSync(join(r.dir, "pwned.txt")) || existsSync(join(r.dir, "pwned2.txt")), false, r.all);
+  assert.match(r.out, /Address: x & echo PWNED>pwned\.txt \| echo PWNED2>pwned2\.txt %PATH%/, r.all);
+  assert.match(r.out, /OK x & echo PWNED/, r.all);
+});
+
+test("typing quotes or & at the menu prompt neither crashes nor runs anything", { skip: !WIN && "Windows only" }, async () => {
+  const r = await runBat(['" & echo PWNED>typed.txt & "', "0"]);
+  assert.equal(r.code, 0, r.all);
+  assert.match(r.out, /Invalid option/, r.all);
+  assert.equal(existsSync(join(r.dir, "typed.txt")), false, r.all);
+});
+
+test("launcher-template.bat never expands a server reply with %var%", () => {
+  const text = readFileSync(TEMPLATE, "utf-8");
+  for (const v of ["_S1", "_S2", "_S3", "_S4", "STATUS", "REPLY", "ST", "_A", "CHOICE"]) assert.doesNotMatch(text, new RegExp(`%${v}%`), v);
+  assert.equal(text.split("\n").length, text.split("\r\n").length, "every line ends in CRLF");
 });
 
 // Minecraft-Server.bat: the double-click menu for a server on this PC.

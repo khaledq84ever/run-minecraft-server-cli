@@ -35,11 +35,13 @@ if not defined _S1 set "_S1=offline"
 if not defined _S2 set "_S2=-"
 if not defined _S3 set "_S3=?"
 if not defined _S4 set "_S4=0/0"
-echo    Status : %_S1%
-echo    Address: %_S2%
-echo    Type   : %_S3%
-echo    Players: %_S4%
-set "STATUS=%_S1%"
+REM Server replies are shown with !var!, never %var%: cmd re-parses %var% text, so a reply holding
+REM & | < > would run as a command on this PC. !var! prints it as plain text.
+echo    Status : !_S1!
+echo    Address: !_S2!
+echo    Type   : !_S3!
+echo    Players: !_S4!
+set "STATUS=!_S1!"
 set "_S1=" & set "_S2=" & set "_S3=" & set "_S4="
 echo.
 echo  --------  Actions  --------
@@ -51,23 +53,26 @@ echo  [4] Refresh status
 echo  [5] Open dashboard
 echo  [0] Exit
 echo.
+REM Compared with !CHOICE! (delayed expansion): typed quotes or ampersands must not break or run anything. Plain Enter refreshes.
+set "CHOICE="
 set /p CHOICE=Select an option (0-5):
 echo.
-if "%CHOICE%"=="1" goto :start
-if "%CHOICE%"=="2" goto :stop
-if "%CHOICE%"=="3" goto :restart
-if "%CHOICE%"=="4" goto :menu
-if "%CHOICE%"=="5" start "" "%BASE%" & goto :menu
-if "%CHOICE%"=="0" exit /b
+if not defined CHOICE goto :menu
+if "!CHOICE!"=="1" goto :start
+if "!CHOICE!"=="2" goto :stop
+if "!CHOICE!"=="3" goto :restart
+if "!CHOICE!"=="4" goto :menu
+if "!CHOICE!"=="5" start "" "%BASE%" & goto :menu
+if "!CHOICE!"=="0" exit /b
 echo  Invalid option. & timeout /t 2 /nobreak >nul & goto :menu
 
 :start
-if /i "%STATUS%"=="online" (echo  Server is already online! & timeout /t 2 /nobreak >nul & goto :menu)
+if /i "!STATUS!"=="online" (echo  Server is already online! & timeout /t 2 /nobreak >nul & goto :menu)
 echo  Starting your server...
 set "REPLY=" & for /f "usebackq delims=" %%A in (`curl -s -m 30 -X POST "%BASE%/api/launcher/%TOKEN%/start"`) do set "REPLY=%%A"
 if not defined REPLY set "REPLY=ERROR no reply from CraftHost"
-echo  %REPLY%
-echo %REPLY%| findstr /b /c:"ERROR" >nul && (echo. & pause & goto :menu)
+echo  !REPLY!
+if /i "!REPLY:~0,5!"=="ERROR" (echo. & pause & goto :menu)
 echo  Waiting for server to come online...
 set /a TRIES=0
 :poll
@@ -77,8 +82,8 @@ timeout /t 5 /nobreak >nul
 curl -s -m 15 -o "%STATUS_FILE%" "%BASE%/api/launcher/%TOKEN%/status"
 set "ST="
 <"%STATUS_FILE%" set /p ST=
-if /i "%ST%"=="crashed" (del "%STATUS_FILE%" 2>nul & echo  Server crashed. Auto-heal will retry. & pause & goto :menu)
-if /i "%ST%"=="online" (
+if /i "!ST!"=="crashed" (del "%STATUS_FILE%" 2>nul & echo  Server crashed. Auto-heal will retry. & pause & goto :menu)
+if /i "!ST!"=="online" (
   set "_A="
   < "%STATUS_FILE%" (set /p _A= & set /p _A=)
   del "%STATUS_FILE%" 2>nul
@@ -94,19 +99,19 @@ if /i "%ST%"=="online" (
   goto :menu
 )
 del "%STATUS_FILE%" 2>nul
-echo  ... waiting: %ST%  [%TRIES%/60]
+echo  ... waiting: !ST!  [%TRIES%/60]
 goto poll
 
 :stop
 echo  Stopping server...
 set "REPLY=" & for /f "usebackq delims=" %%A in (`curl -s -m 30 -X POST "%BASE%/api/launcher/%TOKEN%/stop"`) do set "REPLY=%%A"
-echo  %REPLY%
+echo  !REPLY!
 pause
 goto :menu
 
 :restart
 echo  Restarting server...
 set "REPLY=" & for /f "usebackq delims=" %%A in (`curl -s -m 30 -X POST "%BASE%/api/launcher/%TOKEN%/restart"`) do set "REPLY=%%A"
-echo  %REPLY%
+echo  !REPLY!
 pause
 goto :menu
