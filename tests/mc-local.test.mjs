@@ -108,6 +108,14 @@ test("help exits 0 and lists the commands", async () => {
   assert.match(r.out, /menu/);
 });
 
+test("the User-Agent version stays in step with package.json", () => {
+  const src = readFileSync(CLI, "utf8");
+  const ua = src.match(/run-minecraft-server-cli\/(\d+\.\d+\.\d+)/);
+  assert.ok(ua, "USER_AGENT should carry an x.y.z version");
+  const pkg = JSON.parse(readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8"));
+  assert.equal(ua[1], pkg.version, "bump the USER_AGENT string in mc-local.mjs when you bump package.json");
+});
+
 test("unknown option is an error, not silently ignored", async () => {
   const r = await run(["start", "--rma", "2048"]);
   assert.equal(r.code, 2);
