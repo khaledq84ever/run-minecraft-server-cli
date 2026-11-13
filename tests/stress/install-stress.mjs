@@ -1,0 +1,482 @@
+// Runs every way a server gets installed N times each and reports pass/fail per scenario: the four server
+// types, "latest" and exact versions, re-installs, the Java download, the menu's first-run setup, start's
+// automatic Java — and each of them over connections and hosts that misbehave.
+//   npm run stress:install                         # every scenario x100, offline (tests/helpers/mock-hosts.mjs)
+//   node tests/stress/install-stress.mjs 10 drop   # 10 runs of the scenarios whose name contains "drop"
+// No real host is contacted, so this is safe to loop; `npm run stress:net` does the real downloads (a few).
+// Unix only: the stand-in Java is a shell script packed with tar.
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, chmodSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir, cpus } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { jarFor, LATEST } from "../helpers/mock-hosts.mjs";
+
+const CLI = fileURLToPath(new URL("../../mc-local.mjs", import.meta.url));
+const MOCK = pathToFileURL(fileURLToPath(new URL("../helpers/mock-hosts.mjs", import.meta.url))).href;
+const N = Number(process.argv[2] || 100);
+const ONLY = process.argv[3];
+const ROOT = mkdtempSync(join(tmpdir(), "installstress-"));
+const TYPES = ["paper", "vanilla", "fabric", "purpur"];
+const CHECKED = ["paper", "vanilla", "purpur"]; // these publish a checksum; fabric does not
+const sha = (buf) => createHash("sha256").update(buf).digest("hex");
+
+// ---- a stand-in Java, packed the way Adoptium packs a JRE. It reports the version of the folder it is
+// unpacked into (java/jre-25 → 25) and behaves like a tiny Minecraft server once started.
+const stage = join(ROOT, "java-stage", "jdk-fake-jre", "bin");
+mkdirSync(stage, { recursive: true });
+writeFileSync(join(stage, "java.cjs"), `
+const v = (/jre-(\\d+)/.exec(__dirname) || [0, "25"])[1];
+if (process.argv.includes("-version")) { console.error('openjdk version "' + v + '.0.1"'); process.exit(0); }
+console.log('[Server] Done (0.1s)! For help, type "help"');
+require("readline").createInterface({ input: process.stdin }).on("line", (l) => { if (l === "stop") process.exit(0); });`);
+writeFileSync(join(stage, "java"), `#!/bin/sh\nexec "${process.execPath}" "$(dirname "$0")/java.cjs" "$@"\n`);
+chmodSync(join(stage, "java"), 0o755);
+const JAVA_TGZ = join(ROOT, "jre-fake.tar.gz");
+execFileSync("tar", ["-czf", JAVA_TGZ, "-C", join(ROOT, "java-stage"), "jdk-fake-jre"]);
+/** A PATH with tar and friends but no java: what a computer without Java looks like. */
+const NO_JAVA_PATH = join(ROOT, "bin-no-java");
+mkdirSync(NO_JAVA_PATH);
+for (const tool of ["tar", "gzip", "sh", "dirname"]) {
+  writeFileSync(join(NO_JAVA_PATH, tool), `#!/bin/sh\nexec ${execFileSync("sh", ["-c", `command -v ${tool}`]).toString().trim()} "$@"\n`);
+  chmodSync(join(NO_JAVA_PATH, tool), 0o755);
+}
+
+const env = (fault, extra = {}) => ({ ...process.env, NO_COLOR: "1", MOCK_FAULT: fault || "", MOCK_JAVA_TGZ: JAVA_TGZ, MC_LOCAL_RETRY_MS: "5", NODE_OPTIONS: `--import=${MOCK}`, ...extra });
+const run = (args, { fault, cwd, extra, timeout = 60_000 } = {}) => new Promise((ok) =>
+  execFile(process.execPath, [CLI, ...args], { timeout, cwd, env: env(fault, extra) }, (e, out, err) => ok({ code: e ? e.code ?? `signal ${e.signal}` : 0, out, err, all: out + err })));
+const freePort = () => new Promise((ok) => { const s = createServer().listen(0, () => { const { port } = s.address(); s.close(() => ok(port)); }); });
+const waitFor = (get, re, ms = 20_000) => new Promise((ok, fail) => {
+  const end = Date.now() + ms;
+  const poll = () => (re.test(get()) ? ok() : Date.now() > end ? fail(new Error(`timeout waiting for ${re}; saw:\n${get().slice(-700)}`)) : setTimeout(poll, 25));
+  poll();
+});
+
+let dirs = 0;
+const newDir = (name = "server") => join(mkdtempSync(join(ROOT, `d${dirs++}-`)), name);
+const cfgOf = (dir) => JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+const jarOf = (dir) => (existsSync(join(dir, "server.jar")) ? readFileSync(join(dir, "server.jar")) : null);
+const check = (cond, msg) => { if (!cond) throw new Error(msg); };
+
+/** What must hold after every mc-local run, whatever happened. */
+function invariants(dir, r, { allowPart = false } = {}) {
+  check([0, 1, 2].includes(r.code), `exit code ${r.code}\n${r.all}`);
+  check(!/^\s+at .+:\d+:\d+\)?$/m.test(r.all), `stack trace in the output:\n${r.all}`);
+  check(!/TypeError|ReferenceError|undefined|\[object Object\]|\bNaN\b|is not a function|Cannot read prop/.test(r.all), `raw JavaScript error in the output:\n${r.all}`);
+  if (r.code !== 0) check(/^Error: \S/m.test(r.err), `failed without an 'Error: …' line:\n${r.all}`);
+  if (!existsSync(dir)) return;
+  const names = readdirSync(dir);
+  if (!allowPart) check(!names.some((f) => f.endsWith(".part")), `left a .part file: ${names}`);
+  check(!names.some((f) => /\.(tar\.gz|zip)$/.test(f) && !f.startsWith("backup-")), `left the Java archive: ${names}`);
+  if (names.includes("mc-local.json")) cfgOf(dir); // must parse
+  const jar = jarOf(dir);
+  if (jar) check(jar.subarray(0, 2).toString() === "PK", `server.jar is not a jar (starts with ${JSON.stringify(jar.subarray(0, 20).toString())})`);
+}
+
+/** server.jar and mc-local.json describe the same server. */
+function installed(dir, type, version) {
+  const jar = jarOf(dir);
+  check(jar && sha(jar) === sha(jarFor(type, version)), `server.jar is not ${type} ${version}`);
+  const cfg = cfgOf(dir);
+  check(cfg.type === type && cfg.version === version, `config says ${cfg.type} ${cfg.version}, expected ${type} ${version}`);
+}
+
+/** A folder that already holds a working older server; returns a check that nothing in it changed. */
+async function withOldServer(type = "paper") {
+  const dir = newDir();
+  const r = await run(["install", type, "1.21.1", "--dir", dir]);
+  check(r.code === 0, "setup install failed: " + r.all);
+  const before = [sha(jarOf(dir)), readFileSync(join(dir, "mc-local.json"), "utf-8")];
+  return { dir, untouched: () => check(sha(jarOf(dir)) === before[0] && readFileSync(join(dir, "mc-local.json"), "utf-8") === before[1], "a failed install changed the existing server") };
+}
+
+const scenarios = {};
+for (const type of TYPES) {
+  scenarios[`${type}: latest`] = async () => {
+    const dir = newDir();
+    const r = await run(["install", type, "latest", "--dir", dir]);
+    invariants(dir, r);
+    check(r.code === 0 && /Downloaded 0\.3 MB/.test(r.out), r.all);
+    installed(dir, type, LATEST);
+  };
+  scenarios[`${type}: exact version`] = async () => {
+    const dir = newDir("my server (ü) & co");
+    const r = await run(["install", type, "1.21.11", "--dir", dir]);
+    invariants(dir, r);
+    check(r.code === 0, r.all);
+    installed(dir, type, "1.21.11");
+  };
+  scenarios[`${type}: again → up to date, --force → downloads`] = async () => {
+    const dir = newDir();
+    await run(["install", type, "latest", "--dir", dir]);
+    const again = await run(["install", type, "latest", "--dir", dir]);
+    invariants(dir, again);
+    check(again.code === 0, again.all);
+    if (CHECKED.includes(type)) check(/already installed and up to date/.test(again.out), "downloaded again: " + again.all);
+    const forced = await run(["install", type, "latest", "--dir", dir, "--force"]);
+    invariants(dir, forced);
+    check(forced.code === 0 && /Downloaded/.test(forced.out), forced.all);
+    installed(dir, type, LATEST);
+  };
+  scenarios[`${type}: upgrade an older server`] = async () => {
+    const { dir } = await withOldServer(type);
+    const r = await run(["install", type, "latest", "--dir", dir]);
+    invariants(dir, r);
+    check(r.code === 0, r.all);
+    installed(dir, type, LATEST);
+  };
+  scenarios[`${type}: connection drops once → retried`] = async () => {
+    const dir = newDir();
+    const r = await run(["install", type, "latest", "--dir", dir], { fault: "drop-once" });
+    invariants(dir, r);
+    check(r.code === 0 && /trying again \(2\/3\)/.test(r.out), r.all);
+    installed(dir, type, LATEST);
+  };
+  scenarios[`${type}: connection always drops → old server kept`] = async () => {
+    const { dir, untouched } = await withOldServer(type);
+    const r = await run(["install", type, "latest", "--dir", dir], { fault: "drop-always" });
+    invariants(dir, r);
+    check(r.code === 1 && /failed 3 times/.test(r.err), r.all);
+    untouched();
+  };
+  scenarios[`${type}: host answers HTTP 500 once → retried`] = async () => {
+    const dir = newDir();
+    const r = await run(["install", type, "latest", "--dir", dir], { fault: "http500-once" });
+    invariants(dir, r);
+    check(r.code === 0, r.all);
+    installed(dir, type, LATEST);
+  };
+  for (const fault of ["http500-always", "offline", "api-garbage", "api-empty", "html-jar", "empty-jar"]) {
+    scenarios[`${type}: ${fault} → clear error, old server kept`] = async () => {
+      const { dir, untouched } = await withOldServer(type);
+      const r = await run(["install", type, "latest", "--dir", dir, "--force"], { fault });
+      invariants(dir, r);
+      check(r.code === 1, `exit ${r.code}, expected an error:\n${r.all}`);
+      untouched();
+      const fresh = newDir(); // and in an empty folder: nothing half-installed is left behind
+      const r2 = await run(["install", type, "latest", "--dir", fresh], { fault });
+      invariants(fresh, r2);
+      check(r2.code === 1 && !jarOf(fresh), `exit ${r2.code}, jar ${!!jarOf(fresh)}:\n${r2.all}`);
+    };
+  }
+  scenarios[`${type}: version that doesn't exist`] = async () => {
+    const { dir, untouched } = await withOldServer(type);
+    const r = await run(["install", type, "9.99.9", "--dir", dir]);
+    invariants(dir, r);
+    check(r.code === 1 && /9\.99\.9/.test(r.err), r.all);
+    untouched();
+  };
+  scenarios[`${type}: two installs at once in one folder`] = async () => {
+    const dir = newDir();
+    const rs = await Promise.all([0, 1, 2].map(() => run(["install", type, "latest", "--dir", dir])));
+    for (const r of rs) {
+      invariants(dir, r, { allowPart: true });
+      check(r.code === 0 || /Another install is already running/.test(r.err), r.all);
+    }
+    check(rs.some((r) => r.code === 0), "no install succeeded:\n" + rs.map((r) => r.all).join("---\n"));
+    invariants(dir, rs[0]);
+    installed(dir, type, LATEST);
+  };
+  scenarios[`${type}: killed mid-download, then installed again`] = async () => {
+    const { dir, untouched } = await withOldServer(type);
+    const p = spawn(process.execPath, [CLI, "install", type, "latest", "--dir", dir], { env: env("stall"), stdio: ["ignore", "pipe", "pipe"] });
+    const exited = new Promise((ok) => p.on("exit", ok));
+    await waitFor(() => (readdirSync(dir).some((f) => f.endsWith(".part")) ? "part" : ""), /part/);
+    p.kill("SIGKILL");
+    await exited;
+    untouched();
+    const r = await run(["install", type, "latest", "--dir", dir]);
+    invariants(dir, r);
+    check(r.code === 0, r.all);
+    installed(dir, type, LATEST);
+  };
+}
+for (const type of CHECKED) {
+  scenarios[`${type}: download arrives corrupted once → retried`] = async () => {
+    const dir = newDir();
+    const r = await run(["install", type, "latest", "--dir", dir], { fault: "corrupt-once" });
+    invariants(dir, r);
+    check(r.code === 0 && /check\); trying again/.test(r.out), r.all);
+    installed(dir, type, LATEST);
+  };
+  scenarios[`${type}: download always corrupted → old server kept`] = async () => {
+    const { dir, untouched } = await withOldServer(type);
+    const r = await run(["install", type, "latest", "--dir", dir], { fault: "corrupt-always" });
+    invariants(dir, r);
+    check(r.code === 1, r.all);
+    untouched();
+  };
+}
+scenarios["fabric: download arrives as garbage → refused"] = async () => {
+  const { dir, untouched } = await withOldServer("fabric");
+  const r = await run(["install", "fabric", "latest", "--dir", dir], { fault: "corrupt-always" });
+  invariants(dir, r);
+  check(r.code === 1, `installed garbage as server.jar (exit ${r.code}):\n${r.all}`);
+  untouched();
+};
+
+scenarios["different installs at once in one folder → jar and settings still match"] = async () => {
+  const dir = newDir();
+  const rs = await Promise.all([...TYPES.map((t) => run(["install", t, "latest", "--dir", dir])), run(["java", "25", "--dir", dir])]);
+  for (const r of rs) check(r.code === 0 || /Another install is already running/.test(r.err), r.all);
+  check(rs.some((r) => r.code === 0), "nothing succeeded");
+  invariants(dir, rs[0]);
+  const cfg = cfgOf(dir);
+  if (jarOf(dir)) installed(dir, cfg.type, LATEST);
+  check(cfg.java === "java" || existsSync(join(dir, cfg.java)), `config java = ${cfg.java}`);
+  check(!existsSync(join(dir, ".mc-local.install")), "the install lock was left behind");
+};
+scenarios["a lock left by a killed install doesn't block the next one"] = async () => {
+  const dir = newDir();
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, ".mc-local.install"), "2147483646"); // no such process
+  writeFileSync(join(dir, "server.jar.part"), "left by an older mc-local");
+  const r = await run(["install", "paper", "latest", "--dir", dir]);
+  invariants(dir, r);
+  check(r.code === 0, r.all);
+  installed(dir, "paper", LATEST);
+};
+scenarios["usage: unknown type, missing version, stray argument"] = async () => {
+  const dir = newDir();
+  mkdirSync(dir, { recursive: true });
+  for (const args of [["install"], ["install", "paper"], ["install", "spigot", "latest"], ["install", "paper", "latest", "extra"], ["install", "paper", "latest", "--nope"]]) {
+    const r = await run([...args, "--dir", dir], { cwd: dir });
+    invariants(dir, r);
+    check(r.code !== 0 && !jarOf(dir), `'mc-local ${args.join(" ")}' exit ${r.code}, jar ${!!jarOf(dir)}:\n${r.all}`);
+  }
+  const upper = await run(["install", "Paper", "LATEST", "--dir", dir]); // people type it like the name
+  invariants(dir, upper);
+  check(upper.code === 0, upper.all);
+  installed(dir, "paper", LATEST);
+};
+scenarios["--print-url downloads nothing"] = async () => {
+  for (const type of TYPES) {
+    const dir = newDir();
+    const r = await run(["install", type, "latest", "--dir", dir, "--print-url"]);
+    invariants(dir, r);
+    check(r.code === 0 && /^https:\/\/\S+\n$/.test(r.out) && !existsSync(dir), `${type}: ${r.all} (folder created: ${existsSync(dir)})`);
+  }
+};
+scenarios["broken mc-local.json → clear error, jar untouched"] = async () => {
+  const { dir } = await withOldServer();
+  const jar = sha(jarOf(dir));
+  writeFileSync(join(dir, "mc-local.json"), "{ not json");
+  const r = await run(["install", "paper", "latest", "--dir", dir]);
+  check(r.code === 1 && /not valid JSON/.test(r.err) && sha(jarOf(dir)) === jar, r.all);
+  check(!readdirSync(dir).some((f) => f.endsWith(".part")), "left a .part file");
+};
+scenarios["folder that can't be written → clear error"] = async () => {
+  if (process.getuid?.() === 0) return; // root writes anywhere
+  const dir = newDir();
+  mkdirSync(dir, { recursive: true });
+  chmodSync(dir, 0o555);
+  try {
+    for (const args of [["install", "paper", "latest"], ["java", "25"]]) {
+      const r = await run([...args, "--dir", dir]);
+      invariants(dir, r);
+      check(r.code === 1, `'${args.join(" ")}': ${r.all}`);
+    }
+  } finally { chmodSync(dir, 0o755); }
+};
+scenarios["install while the server runs → refused"] = async () => {
+  const { dir, untouched } = await withOldServer();
+  writeFileSync(join(dir, ".mc-local.pid"), String(process.pid));
+  const r = await run(["install", "paper", "latest", "--dir", dir]);
+  invariants(dir, r);
+  check(r.code === 1 && /Stop the server first/.test(r.err), r.all);
+  untouched();
+};
+
+// ---- Java
+const javaOk = (dir, feature) => {
+  const cfg = cfgOf(dir);
+  check(cfg.java.startsWith(`java/jre-${feature}/`) && existsSync(join(dir, cfg.java)), `config java = ${cfg.java}`);
+  const v = execFileSync(join(dir, cfg.java), ["-version"], { stdio: ["ignore", "pipe", "pipe"], encoding: "utf-8" });
+  return v;
+};
+scenarios["java: download, again → up to date, --force"] = async () => {
+  const dir = newDir("srv with space");
+  await run(["install", "paper", "latest", "--dir", dir]);
+  const r = await run(["java", "--dir", dir]);
+  invariants(dir, r);
+  check(r.code === 0 && /Java 25 ready/.test(r.out), r.all);
+  javaOk(dir, 25);
+  const again = await run(["java", "--dir", dir]);
+  invariants(dir, again);
+  check(again.code === 0 && /already installed and up to date/.test(again.out), again.all);
+  const forced = await run(["java", "--dir", dir, "--force"]);
+  invariants(dir, forced);
+  check(forced.code === 0 && /Java 25 ready/.test(forced.out), forced.all);
+  javaOk(dir, 25);
+};
+scenarios["java: the version the server needs (1.21.1 → 21), and a chosen one"] = async () => {
+  const { dir } = await withOldServer();
+  const r = await run(["java", "--dir", dir]);
+  invariants(dir, r);
+  check(r.code === 0 && /Java 21 ready/.test(r.out), r.all);
+  javaOk(dir, 21);
+  const r17 = await run(["java", "17", "--dir", dir]);
+  invariants(dir, r17);
+  check(r17.code === 0, r17.all);
+  javaOk(dir, 17);
+};
+scenarios["java: connection drops once → retried"] = async () => {
+  const dir = newDir();
+  const r = await run(["java", "25", "--dir", dir], { fault: "java-drop-once" });
+  invariants(dir, r);
+  check(r.code === 0 && /trying again/.test(r.out), r.all);
+  javaOk(dir, 25);
+};
+for (const fault of ["java-corrupt-always", "java-bad-archive", "http500-always", "offline", "api-garbage", "api-empty"]) {
+  scenarios[`java: ${fault} → clear error, working Java kept`] = async () => {
+    const dir = newDir();
+    check((await run(["java", "25", "--dir", dir])).code === 0, "setup java failed");
+    const before = readFileSync(join(dir, "mc-local.json"), "utf-8");
+    const r = await run(["java", "25", "--dir", dir, "--force"], { fault });
+    invariants(dir, r);
+    check(r.code === 1, `exit ${r.code}:\n${r.all}`);
+    check(readFileSync(join(dir, "mc-local.json"), "utf-8") === before, "config changed by a failed Java download");
+    try { javaOk(dir, 25); } catch (e) { throw new Error(`the Java that worked before is gone after a failed download: ${e.message.split("\n")[0]}`); }
+    const fresh = newDir();
+    const r2 = await run(["java", "25", "--dir", fresh], { fault });
+    invariants(fresh, r2);
+    check(r2.code === 1, `exit ${r2.code}:\n${r2.all}`);
+    check(!existsSync(join(fresh, "mc-local.json")) || cfgOf(fresh).java === "java", "config points at a Java that was never installed");
+  };
+}
+scenarios["java: bad version argument"] = async () => {
+  const dir = newDir();
+  for (const v of ["abc", "0", "-5", "25.5", "999"]) {
+    const r = await run(["java", "--dir", dir, "--", v]);
+    invariants(dir, r);
+    check(r.code !== 0, `java ${v}: ${r.all}`);
+  }
+};
+
+// ---- the automatic paths: start on a computer without Java, and the menu's first run
+scenarios["start: no Java on this computer → fetched automatically, server boots"] = async () => {
+  const dir = newDir();
+  await run(["install", "paper", "latest", "--dir", dir]);
+  const port = await freePort();
+  const p = spawn(process.execPath, [CLI, "start", dir, "--port", String(port), "--ram", "512"], { env: env("", { PATH: NO_JAVA_PATH }), stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  p.stdout.on("data", (d) => (out += d));
+  p.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => p.on("exit", ok));
+  try {
+    await waitFor(() => out, /Done \(|Error/);
+    check(/getting it automatically/.test(out) && /Done \(/.test(out), out);
+    p.stdin.write("stop\n");
+    check((await exited) === 0, "exit code\n" + out);
+  } finally { p.kill("SIGKILL"); }
+  javaOk(dir, 25);
+};
+scenarios["start: no Java and the download fails → clear error, nothing started"] = async () => {
+  const dir = newDir();
+  await run(["install", "paper", "latest", "--dir", dir]);
+  const r = await run(["start", dir, "--port", String(await freePort())], { fault: "java-corrupt-always", extra: { PATH: NO_JAVA_PATH } });
+  invariants(dir, r);
+  check(r.code === 1 && !existsSync(join(dir, ".mc-local.pid")), r.all);
+  check(cfgOf(dir).java === "java", "config points at a Java that was never installed");
+};
+async function menuFirstRun(fault, answers = [""]) {
+  const dir = newDir();
+  const m = spawn(process.execPath, [CLI, "menu", "--dir", dir], { env: env(fault, { PATH: NO_JAVA_PATH }), stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  m.stdout.on("data", (d) => (out += d));
+  m.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => m.on("exit", ok));
+  try {
+    await waitFor(() => out, /Set up the newest/);
+    for (const a of answers) m.stdin.write(a + "\n");
+    return { dir, m, exited, get out() { return out; } };
+  } catch (e) { m.kill("SIGKILL"); throw e; }
+}
+scenarios["menu: first run, one Enter → server and Java installed"] = async () => {
+  const s = await menuFirstRun("");
+  try {
+    await waitFor(() => s.out, /Press Enter to return/);
+    s.m.stdin.write("\n");
+    await waitFor(() => s.out, /Choose 0-9: $/);
+    check(/Server : paper 26\.3/.test(s.out) && /✓/.test(s.out) && !/✗/.test(s.out), s.out.slice(-900));
+    s.m.stdin.write("0\n");
+    check((await s.exited) === 0, "exit code");
+  } finally { s.m.kill("SIGKILL"); }
+  installed(s.dir, "paper", LATEST);
+  javaOk(s.dir, 25);
+  invariants(s.dir, { code: 0, all: s.out, err: "" });
+};
+scenarios["menu: first run over a dropping connection → still installed"] = async () => {
+  const s = await menuFirstRun("drop-once");
+  try {
+    await waitFor(() => s.out, /Press Enter to return/);
+    s.m.stdin.write("\n0\n");
+    check((await s.exited) === 0, "exit code");
+  } finally { s.m.kill("SIGKILL"); }
+  installed(s.dir, "paper", LATEST);
+  javaOk(s.dir, 25);
+};
+scenarios["menu: first run with no connection → says so, menu still usable"] = async () => {
+  const s = await menuFirstRun("offline");
+  try {
+    await waitFor(() => s.out, /Choose 0-9: $/, 30_000);
+    check(/Error: /.test(s.out) && /not installed/.test(s.out), s.out.slice(-900));
+    check(!/TypeError|undefined|^\s+at /m.test(s.out), s.out);
+    s.m.stdin.write("0\n");
+    check((await s.exited) === 0, "exit code");
+  } finally { s.m.kill("SIGKILL"); }
+  check(!jarOf(s.dir), "a jar appeared without a connection");
+};
+scenarios["menu: [5] install each type by number"] = async () => {
+  const s = await menuFirstRun("", ["n"]);
+  try {
+    for (const [i, type] of TYPES.entries()) {
+      await waitFor(() => s.out, /Choose 0-9: $/);
+      let at = s.out.length;
+      s.m.stdin.write("5\n");
+      await waitFor(() => s.out.slice(at), /Server type \[1\]: $/);
+      s.m.stdin.write(`${i + 1}\n`);
+      await waitFor(() => s.out.slice(at), /Minecraft version.*: $/);
+      s.m.stdin.write("\n");
+      await waitFor(() => s.out.slice(at), /Press Enter to return/);
+      check(!/Error/.test(s.out.slice(at)), s.out.slice(at));
+      installed(s.dir, type, LATEST);
+      at = s.out.length;
+      s.m.stdin.write("\n");
+    }
+    await waitFor(() => s.out, /Choose 0-9: $/);
+    s.m.stdin.write("0\n");
+    check((await s.exited) === 0, "exit code");
+  } finally { s.m.kill("SIGKILL"); }
+  javaOk(s.dir, 25);
+};
+
+// ---- run
+const names = Object.keys(scenarios).filter((n) => !ONLY || n.includes(ONLY));
+const jobs = names.flatMap((name) => Array.from({ length: N }, () => name));
+const results = Object.fromEntries(names.map((n) => [n, { pass: 0, fail: 0, errors: new Map() }]));
+const started = Date.now();
+let next = 0;
+async function worker() {
+  while (next < jobs.length) {
+    const name = jobs[next++];
+    try { await scenarios[name](); results[name].pass++; } catch (e) {
+      results[name].fail++;
+      const key = String(e.message).replace(/\/tmp\/\S+|d\d+-\w+|pid \d+|port \d+/g, "…").slice(0, 700);
+      results[name].errors.set(key, (results[name].errors.get(key) || 0) + 1);
+    }
+  }
+}
+await Promise.all(Array.from({ length: Math.max(2, cpus().length) }, worker));
+let failed = 0;
+for (const name of names) {
+  const r = results[name];
+  console.log(`${r.fail ? "FAIL" : "ok  "} ${String(r.pass).padStart(4)}/${r.pass + r.fail}  ${name}`);
+  for (const [msg, count] of r.errors) console.log(`       x${count}: ${msg.split("\n").join("\n             ")}`);
+  failed += r.fail;
+}
+console.log(`\n${names.length} scenarios x ${N}: ${jobs.length - failed}/${jobs.length} passed in ${((Date.now() - started) / 1000).toFixed(0)} s`);
+rmSync(ROOT, { recursive: true, force: true });
+process.exit(failed ? 1 : 0);

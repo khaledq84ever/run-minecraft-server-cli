@@ -138,6 +138,12 @@ re-download).
 - `start` checks Java before booting: Minecraft 26.1+ needs **Java 25**, 1.20.5–1.21.x **Java 21**, 1.18–1.20.4
   **Java 17** — and tells you how to get it (`mc-local java`). It also refuses a port that's already taken.
 
+**Install stress test:** `npm run stress:install` runs every way a server gets installed 100 times each — all four
+types, `latest` and exact versions, re-installs, the Java download, the menu's first run, `start` fetching Java —
+over hosts and connections that misbehave (drops, corrupt files, HTTP 500, web pages instead of jars, no
+connection, two installs at once, an install killed half-way). It uses stand-ins for the download hosts, so it is
+safe to loop.
+
 **Real stress test of the menu:** `npm run stress` sets up a real Paper server with the project's own `install` and
 `java` commands, then drives every menu path 100 times against it (hours). `npm run stress:net` installs each
 server type and Java through the menu. On real Windows: Actions → *real menu stress* → Run workflow (opens the

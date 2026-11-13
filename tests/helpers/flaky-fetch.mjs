@@ -6,6 +6,7 @@
 import { createHash } from "node:crypto";
 
 export const JAR = Buffer.alloc(300_000, 7);
+JAR.set([0x50, 0x4b, 0x03, 0x04]); // a jar is a zip: mc-local refuses a download that does not start like one
 const sha256 = createHash("sha256").update(JAR).digest("hex");
 const mode = process.env.FLAKY_MODE || "drop-once";
 let downloads = 0;

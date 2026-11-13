@@ -197,6 +197,8 @@ test("stop explains a server owned by another user instead of 'kill EPERM'", { s
 });
 
 const FLAKY = fileURLToPath(new URL("./helpers/flaky-fetch.mjs", import.meta.url));
+const FLAKY_JAR = Buffer.alloc(300_000, 7); // the jar that helper serves: zip signature, then filler
+FLAKY_JAR.set([0x50, 0x4b, 0x03, 0x04]);
 const flakyInstall = (dir, mode) => run(["install", "paper", "1.21.1", "--dir", dir],
   { env: { ...process.env, FLAKY_MODE: mode, NODE_OPTIONS: `--import=${pathToFileURL(FLAKY).href}` } });
 
@@ -205,8 +207,8 @@ test("a download that breaks off part-way is fetched again, not reported as 'ter
   const r = await flakyInstall(dir, "drop-once");
   assert.equal(r.code, 0, r.out + r.err);
   assert.match(r.out, /connection dropped after [\d.]+ MB \(terminated\)\); trying again \(2\/3\)/);
-  assert.deepEqual(readFileSync(join(dir, "server.jar")), Buffer.alloc(300_000, 7));
-  assert.equal(existsSync(join(dir, "server.jar.part")), false);
+  assert.deepEqual(readFileSync(join(dir, "server.jar")), FLAKY_JAR);
+  assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith(".part")), []);
 });
 
 test("a download that arrives corrupted is fetched again", async () => {
@@ -214,7 +216,7 @@ test("a download that arrives corrupted is fetched again", async () => {
   const r = await flakyInstall(dir, "corrupt-once");
   assert.equal(r.code, 0, r.out + r.err);
   assert.match(r.out, /failed its sha256 check\); trying again/);
-  assert.deepEqual(readFileSync(join(dir, "server.jar")), Buffer.alloc(300_000, 7));
+  assert.deepEqual(readFileSync(join(dir, "server.jar")), FLAKY_JAR);
 });
 
 test("a download that keeps breaking gives up after 3 tries and leaves nothing behind", async () => {
@@ -223,6 +225,87 @@ test("a download that keeps breaking gives up after 3 tries and leaves nothing b
   assert.equal(r.code, 1);
   assert.match(r.err, /failed 3 times — last time the connection dropped .*nothing was installed/);
   assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith("server.jar")), []);
+});
+
+// Every download host replaced by a stand-in (tests/helpers/mock-hosts.mjs); MOCK_FAULT makes it misbehave.
+const MOCK = fileURLToPath(new URL("./helpers/mock-hosts.mjs", import.meta.url));
+const mocked = (args, fault = "", opts = {}) => run(args,
+  { ...opts, env: { ...process.env, MOCK_FAULT: fault, MC_LOCAL_RETRY_MS: "5", NODE_OPTIONS: `--import=${pathToFileURL(MOCK).href}`, ...opts.env } });
+
+test("install: a stray extra word is an error, not silently ignored (it used to install into the current folder)", async () => {
+  const dir = tmp();
+  const r = await mocked(["install", "paper", "latest", "myserver"], "", { cwd: dir });
+  assert.equal(r.code, 2, r.out + r.err);
+  assert.match(r.err, /unexpected 'myserver'.*--dir myserver/);
+  assert.deepEqual(readdirSync(dir), []);
+});
+
+test("install accepts the type and 'latest' in any case (Paper LATEST)", async () => {
+  const dir = tmp();
+  const r = await mocked(["install", "Paper", "LATEST", "--dir", dir]);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).type, "paper");
+});
+
+test("install: a host answering with an unexpected shape or a web page is named, never 'x is undefined'", async () => {
+  for (const type of ["paper", "vanilla", "fabric", "purpur"]) {
+    for (const fault of ["api-empty", "api-garbage"]) {
+      const dir = tmp();
+      const r = await mocked(["install", type, "latest", "--dir", dir], fault);
+      assert.equal(r.code, 1, `${type} ${fault}: ${r.out}${r.err}`);
+      assert.match(r.err, /^Error: (\S+ sent an answer mc-local doesn't understand|No Paper build found)/, `${type} ${fault}`);
+      assert.doesNotMatch(r.err, /undefined|is not valid JSON|Cannot/);
+    }
+  }
+});
+
+test("install: something that is not a jar never replaces server.jar (fabric publishes no checksum)", async () => {
+  for (const fault of ["html-jar", "empty-jar", "corrupt-always"]) {
+    const dir = tmp();
+    assert.equal((await mocked(["install", "fabric", "1.21.1", "--dir", dir])).code, 0);
+    const before = readFileSync(join(dir, "server.jar"));
+    const r = await mocked(["install", "fabric", "latest", "--dir", dir], fault);
+    assert.equal(r.code, 1, fault + r.out + r.err);
+    assert.match(r.err, /not a jar file|an empty file arrived/);
+    assert.deepEqual(readFileSync(join(dir, "server.jar")), before);
+    assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).version, "1.21.1");
+    assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith(".part")), []);
+  }
+});
+
+test("install: a second install in the same folder waits its turn; a dead one's lock and part file are cleared", async () => {
+  const dir = tmp();
+  writeFileSync(join(dir, ".mc-local.install"), String(process.pid)); // "another install", alive
+  const busy = await mocked(["install", "paper", "latest", "--dir", dir]);
+  assert.equal(busy.code, 1);
+  assert.match(busy.err, /Another install is already running in this folder/);
+  writeFileSync(join(dir, ".mc-local.install"), "2147483646"); // its process is gone
+  writeFileSync(join(dir, "server.jar.part"), "half a download");
+  const r = await mocked(["install", "paper", "latest", "--dir", dir]);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith(".part") || f === ".mc-local.install"), []);
+});
+
+test("java: a download that can't be unpacked leaves the Java that worked in place", { skip: WIN && "the stand-in Java is a shell script" }, async () => {
+  const base = tmp();
+  const bin = join(base, "pack", "jdk-fake-jre", "bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "java"), `#!/bin/sh\necho 'openjdk version "25.0.1"' >&2\n`);
+  chmodSync(join(bin, "java"), 0o755);
+  const tgz = join(base, "jre.tar.gz");
+  execFileSync("tar", ["-czf", tgz, "-C", join(base, "pack"), "jdk-fake-jre"]);
+  const dir = join(base, "server");
+  const env = { MOCK_JAVA_TGZ: tgz };
+  const ok = await mocked(["java", "25", "--dir", dir], "", { env });
+  assert.equal(ok.code, 0, ok.out + ok.err);
+  const java = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).java;
+  assert.match(java, /^java\/jre-25\//);
+  const bad = await mocked(["java", "25", "--dir", dir, "--force"], "java-bad-archive", { env });
+  assert.equal(bad.code, 1, bad.out + bad.err);
+  assert.match(bad.err, /Could not unpack the Java download/);
+  assert.equal(existsSync(join(dir, java)), true, "the working Java was deleted");
+  assert.deepEqual(readdirSync(join(dir, "java")), ["jre-25"]);
+  assert.deepEqual(readdirSync(dir).filter((f) => /\.tar\.gz$|\.part$|^\.mc-local\.install$/.test(f)), []);
 });
 
 test("start without Java installed explains the problem", async () => {

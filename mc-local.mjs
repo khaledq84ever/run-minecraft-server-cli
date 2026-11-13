@@ -56,7 +56,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.5.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.5.2 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 
@@ -84,6 +84,8 @@ const DEFAULT_CONFIG = { java: "java", ram_mb: 1024, port: 25565, type: "paper",
 const SERVER_TYPES = ["paper", "vanilla", "fabric", "purpur"];
 const WORLDS = ["world", "world_nether", "world_the_end"];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** Pause before a retry; the tests shorten it. */
+const RETRY_MS = Number(process.env.MC_LOCAL_RETRY_MS) || 1000;
 
 // ---------------------------------------------------------------- config
 
@@ -339,18 +341,52 @@ function findJavaBinary(root, depth = 0) {
   return null;
 }
 
-async function installJava(dir, wanted, flags) {
+/**
+ * Runs fn while holding the folder's install lock, so two installs started at once (the launcher opened twice)
+ * can't leave one's jar with the other's settings. A lock whose process is gone is taken over.
+ */
+async function withInstallLock(dir, fn) {
   mkdirSync(dir, { recursive: true });
+  const lock = join(dir, ".mc-local.install");
+  for (let attempt = 0; ; attempt++) {
+    try {
+      writeFileSync(lock, String(process.pid), { flag: "wx" });
+      break;
+    } catch (err) {
+      if (err.code !== "EEXIST") throw new Error(`Can't write to ${dir}: ${err.message}`);
+      let alive = false;
+      const pid = parseInt(readFileSync(lock, { encoding: "utf-8", flag: "r" }).trim(), 10);
+      if (pid > 0 && pid !== process.pid) try { process.kill(pid, 0); alive = true; } catch (e) { alive = e.code === "EPERM"; }
+      if (alive || attempt >= 3) throw new Error(`Another install is already running in this folder (pid ${pid}). Wait for it to finish, then try again.`);
+      try { unlinkSync(lock); } catch {}
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    try { unlinkSync(lock); } catch {}
+  }
+}
+
+async function installJava(dir, wanted, flags) {
+  const feature = wanted ? positiveInt("java version", wanted, 99) : null;
+  if (flags["print-url"]) return fetchJava(dir, feature, flags);
+  return withInstallLock(dir, () => fetchJava(dir, feature, flags));
+}
+
+async function fetchJava(dir, wanted, flags) {
   const cfg = loadConfig(dir);
-  const feature = wanted ? positiveInt("java version", wanted, 99) : requiredJava(cfg.version) || 21;
+  const feature = wanted || requiredJava(cfg.version) || 21;
   const os = adoptiumOs();
   const arch = ADOPTIUM_ARCH[process.arch];
   if (!os || !arch) throw new Error(`No ready-made Java for ${process.platform}/${process.arch}. Install Java ${feature} yourself and pass --java <path>.`);
   const api = `https://api.adoptium.net/v3/assets/feature_releases/${feature}/ga?os=${os}&architecture=${arch}` +
     "&image_type=jre&jvm_impl=hotspot&vendor=eclipse&page_size=1&sort_order=DESC";
-  const releases = await getJson(api);
-  const pkg = releases?.[0]?.binaries?.[0]?.package;
-  if (!pkg?.link) throw new Error(`Adoptium has no Java ${feature} for ${os}/${arch}.`);
+  const releases = await getFrom(api, (d) => (Array.isArray(d) ? d : null)).catch((err) => {
+    throw /HTTP 404/.test(err.message) ? new Error(`Adoptium has no Java ${feature} for ${os}/${arch}.`) : err;
+  });
+  const pkg = releases[0]?.binaries?.[0]?.package;
+  if (!pkg?.link || !pkg.name) throw new Error(`Adoptium has no Java ${feature} for ${os}/${arch}.`);
   if (flags["print-url"]) return console.log(pkg.link);
 
   const dest = join(dir, "java", `jre-${feature}`);
@@ -371,23 +407,31 @@ async function installJava(dir, wanted, flags) {
 
   const archive = join(dir, pkg.name.replace(/[^\w.+-]/g, "_"));
   console.log(`Downloading Java ${feature} (${releases[0].release_name}, ${os} ${arch}, ${(pkg.size / 1048576).toFixed(0)} MB)…`);
-  await download(pkg.link, archive, { sha256: pkg.checksum });
-  rmSync(dest, { recursive: true, force: true });
-  mkdirSync(dest, { recursive: true });
+  await download(pkg.link, archive, { sha256: pkg.checksum }, "Java download");
+  // Unpack next to the target and swap it in only once it runs: a Java that works is never traded for a broken one.
+  const fresh = `${dest}.new-${process.pid}`;
   try {
+    rmSync(fresh, { recursive: true, force: true });
+    mkdirSync(fresh, { recursive: true });
     // Windows' own bsdtar reads .zip; a GNU tar from Git earlier in PATH would not.
     const tar = IS_WIN ? join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe") : "tar";
-    const r = spawnSync(tar, ["-xf", archive, "-C", dest], { stdio: "inherit" });
-    if (r.error || r.status !== 0) throw new Error(`Could not unpack ${archive}: ${r.error?.message || "tar exit " + r.status}`);
+    const r = spawnSync(tar, ["-xf", archive, "-C", fresh], { stdio: ["ignore", "ignore", "pipe"], encoding: "utf-8" });
+    if (r.error || r.status !== 0) throw new Error(`Could not unpack the Java download: ${r.error?.message || (r.stderr || "").trim().split(/\r?\n/)[0] || "tar exit " + r.status}`);
+    const unpacked = findJavaBinary(fresh);
+    if (!unpacked) throw new Error("The Java download has no bin/java inside");
+    const check = probeJava(unpacked);
+    if (check.error) throw new Error(`Downloaded Java does not run: ${check.error.message}`);
+    writeFileSync(join(fresh, ".mc-local-release"), pkg.checksum + "\n");
+    rmSync(dest, { recursive: true, force: true });
+    renameSync(fresh, dest);
   } finally {
     try { unlinkSync(archive); } catch {}
+    rmSync(fresh, { recursive: true, force: true });
   }
   const bin = findJavaBinary(dest);
-  if (!bin) throw new Error(`Unpacked Java but found no bin/java in ${dest}`);
   javaCache.clear();
   const probe = probeJava(bin);
   if (probe.error) throw new Error(`Downloaded Java does not run: ${probe.error.message}`);
-  writeFileSync(marker, pkg.checksum + "\n");
   useJava(bin, probe);
   console.log(`Java ${probe.major ?? feature} ready: ${bin}`);
 }
@@ -666,7 +710,7 @@ async function fetchRetry(url, { tries = 3, timeoutMs = 30_000 } = {}) {
     } catch (err) {
       const reason = err.name === "TimeoutError" ? `no response in ${timeoutMs / 1000}s` : err.cause?.code || err.cause?.message || err.message;
       if (attempt >= tries) throw new Error(`${url} → ${reason}`);
-      await sleep(1000 * attempt);
+      await sleep(RETRY_MS * attempt);
     }
   }
 }
@@ -674,7 +718,25 @@ async function fetchRetry(url, { tries = 3, timeoutMs = 30_000 } = {}) {
 async function getJson(url) {
   const res = await fetchRetry(url);
   if (!res.ok) throw new Error(`${url} → HTTP ${res.status}`);
-  return res.json();
+  try {
+    return await res.json();
+  } catch {
+    throw unexpectedAnswer(url); // e.g. a proxy's or captive portal's HTML page
+  }
+}
+
+/** The host answered, but not with what its API promises: say which host, not "x is undefined". */
+function unexpectedAnswer(url) {
+  return new Error(`${new URL(url).hostname} sent an answer mc-local doesn't understand (${url}). Try again in a few minutes; if it keeps happening, update mc-local.`);
+}
+
+/** getJson, then `pick` the needed part; a missing part or a wrong shape is an unexpected answer. */
+async function getFrom(url, pick) {
+  const data = await getJson(url);
+  let picked;
+  try { picked = pick(data); } catch {}
+  if (picked === undefined || picked === null) throw unexpectedAnswer(url);
+  return picked;
 }
 
 /**
@@ -682,7 +744,9 @@ async function getJson(url) {
  * A connection that drops mid-file, or a file that arrives corrupted, is downloaded again (3 tries in all).
  */
 async function download(url, dest, expected = {}, what = "download", tries = 3) {
-  const part = dest + ".part";
+  // One part file per process: two installs started at once never write into each other's download.
+  const part = `${dest}.${process.pid}.part`;
+  removeDeadParts(dest);
   for (let attempt = 1; ; attempt++) {
     let res;
     try {
@@ -693,8 +757,10 @@ async function download(url, dest, expected = {}, what = "download", tries = 3) 
     if (!res.ok || !res.body) throw new Error(`Download failed: HTTP ${res.status} (${url})`); // retrying won't help
     const hashes = Object.fromEntries(["sha256", "sha1", "md5"].filter((a) => expected[a]).map((a) => [a, createHash(a)]));
     let bytes = 0;
+    let start = Buffer.alloc(0); // the first bytes: a jar is a zip and starts with "PK"
     const hasher = new Transform({
       transform(chunk, _enc, done) {
+        if (start.length < 4) start = Buffer.concat([start, chunk.subarray(0, 4 - start.length)]);
         bytes += chunk.length;
         for (const h of Object.values(hashes)) h.update(chunk);
         done(null, chunk);
@@ -705,6 +771,8 @@ async function download(url, dest, expected = {}, what = "download", tries = 3) 
       await pipeline(Readable.fromWeb(res.body), hasher, createWriteStream(part));
       const bad = Object.entries(hashes).find(([algo, h]) => h.digest("hex") !== expected[algo].toLowerCase());
       if (bad) problem = `it failed its ${bad[0]} check`;
+      else if (expected.jar && bytes === 0) problem = "an empty file arrived";
+      else if (expected.jar && (start.length < 4 || start.readUInt32LE(0) !== 0x04034b50)) problem = "what arrived is not a jar file";
     } catch (err) {
       if (["ENOSPC", "EACCES", "EPERM", "EROFS"].includes(err.code)) { // the disk, not the network
         try { unlinkSync(part); } catch {}
@@ -720,7 +788,21 @@ async function download(url, dest, expected = {}, what = "download", tries = 3) 
     try { unlinkSync(part); } catch {}
     if (attempt >= tries) throw new Error(`The ${what} failed ${tries} times — last time ${problem}; nothing was installed. Check your connection and try again.`);
     console.log(`The ${what} failed (${problem}); trying again (${attempt + 1}/${tries})…`);
-    await sleep(2000 * attempt);
+    await sleep(2 * RETRY_MS * attempt);
+  }
+}
+
+/** Deletes part files left by downloads that were killed (their process is gone). */
+function removeDeadParts(dest) {
+  const prefix = basename(dest) + ".";
+  let names = [];
+  try { names = readdirSync(dirname(dest)); } catch {}
+  for (const f of names) {
+    if (!f.startsWith(prefix) || !f.endsWith(".part")) continue;
+    const pid = Number(f.slice(prefix.length, -".part".length)); // NaN for the plain "x.part" older versions wrote
+    let alive = false;
+    if (Number.isInteger(pid) && pid > 0) try { process.kill(pid, 0); alive = true; } catch (err) { alive = err.code === "EPERM"; }
+    if (!alive) try { unlinkSync(join(dirname(dest), f)); } catch {}
   }
 }
 
@@ -728,17 +810,13 @@ async function download(url, dest, expected = {}, what = "download", tries = 3) 
 async function latestVersion(type) {
   switch (type) {
     case "paper": {
-      const { versions } = await getJson("https://fill.papermc.io/v3/projects/paper"); // newest group first
-      for (const group of Object.values(versions)) {
-        const stable = group.find((v) => !v.includes("-")); // skip -pre / -rc
-        if (stable) return stable;
-      }
-      throw new Error("Paper lists no stable version");
+      // newest group first; skip -pre / -rc
+      return getFrom("https://fill.papermc.io/v3/projects/paper", (d) => Object.values(d.versions).flat().find((v) => !v.includes("-")));
     }
     case "fabric":
-      return (await getJson("https://meta.fabricmc.net/v2/versions/game")).find((v) => v.stable).version;
+      return getFrom("https://meta.fabricmc.net/v2/versions/game", (d) => d.find((v) => v.stable).version);
     case "purpur":
-      return (await getJson("https://api.purpurmc.org/v2/purpur")).versions.at(-1); // oldest first
+      return getFrom("https://api.purpurmc.org/v2/purpur", (d) => d.versions.at(-1)); // oldest first
     default:
       return "latest"; // vanilla resolves it from its own manifest
   }
@@ -755,34 +833,32 @@ async function resolveExact(type, version) {
   switch (type) {
     case "paper": {
       // Paper's v2 API was shut down on 2026-07-01; v3 ("Fill") lists builds newest first.
-      const builds = await getJson(`https://fill.papermc.io/v3/projects/paper/versions/${encodeURIComponent(version)}/builds`);
-      const build = builds.find((b) => b.channel === "STABLE") || builds[0];
+      const builds = await getFrom(`https://fill.papermc.io/v3/projects/paper/versions/${encodeURIComponent(version)}/builds`, (d) => (Array.isArray(d) ? d : null));
+      const build = builds.find((b) => b?.channel === "STABLE") || builds[0];
       const dl = build?.downloads?.["server:default"];
-      if (!dl) throw new Error(`No Paper build found for ${version}`);
+      if (!dl?.url) throw new Error(`No Paper build found for ${version}`);
       return { url: dl.url, sha256: dl.checksums?.sha256 };
     }
     case "vanilla": {
-      const manifest = await getJson("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json");
+      const manifest = await getFrom("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json", (d) => (Array.isArray(d.versions) && d.latest.release ? d : null));
       const id = version === "latest" ? manifest.latest.release : version;
-      const ver = manifest.versions.find((v) => v.id === id);
-      if (!ver) throw new Error(`Unknown vanilla version: ${version}`);
-      const pkg = await getJson(ver.url);
-      if (!pkg.downloads?.server) throw new Error(`Vanilla ${id} has no server jar`);
-      return { url: pkg.downloads.server.url, sha1: pkg.downloads.server.sha1, version: id };
+      const ver = manifest.versions.find((v) => v?.id === id);
+      if (!ver?.url) throw new Error(`Unknown vanilla version: ${version}`);
+      const pkg = await getFrom(ver.url, (d) => d.downloads);
+      if (!pkg.server?.url) throw new Error(`Vanilla ${id} has no server jar`);
+      return { url: pkg.server.url, sha1: pkg.server.sha1, version: id };
     }
     case "fabric": {
-      const [loaders, installers] = await Promise.all([
-        getJson("https://meta.fabricmc.net/v2/versions/loader"),
-        getJson("https://meta.fabricmc.net/v2/versions/installer"),
+      const newest = (url) => getFrom(url, (d) => (d.find((x) => x.stable) || d[0]).version);
+      const [loader, installer] = await Promise.all([
+        newest("https://meta.fabricmc.net/v2/versions/loader"),
+        newest("https://meta.fabricmc.net/v2/versions/installer"),
       ]);
-      const loader = loaders.find((l) => l.stable) || loaders[0];
-      const installer = installers.find((i) => i.stable) || installers[0];
-      return { url: `https://meta.fabricmc.net/v2/versions/loader/${encodeURIComponent(version)}/${loader.version}/${installer.version}/server/jar` };
+      return { url: `https://meta.fabricmc.net/v2/versions/loader/${encodeURIComponent(version)}/${encodeURIComponent(loader)}/${encodeURIComponent(installer)}/server/jar` };
     }
     case "purpur": {
       // Pin the build the checksum belongs to: "latest" could move between the two requests.
-      const b = await getJson(`https://api.purpurmc.org/v2/purpur/${encodeURIComponent(version)}/latest`);
-      if (!b?.build) throw new Error(`No Purpur build found for ${version}`);
+      const b = await getFrom(`https://api.purpurmc.org/v2/purpur/${encodeURIComponent(version)}/latest`, (d) => (d.build ? d : null));
       return { url: `https://api.purpurmc.org/v2/purpur/${encodeURIComponent(version)}/${encodeURIComponent(b.build)}/download`, md5: b.md5 };
     }
     default:
@@ -792,6 +868,8 @@ async function resolveExact(type, version) {
 
 async function install(dir, type, version, flags) {
   if (!type || !version) throw new Error(`Usage: mc-local install <${SERVER_TYPES.join("|")}> <version|latest>`);
+  type = type.toLowerCase(); // "Paper" is how the name is written
+  if (!SERVER_TYPES.includes(type)) throw new Error(`Unknown type: ${type} (use ${SERVER_TYPES.join(", ")})`);
   if (!flags["print-url"] && isRunning(dir)) throw new Error("Stop the server first (mc-local stop) — server.jar is in use.");
   const versionHint = (err) => /HTTP 40[04]/.test(err.message) ? new Error(`${err.message} — is ${version} a valid ${type} version?`) : err;
   const target = await resolveDownload(type, version).catch((err) => { throw versionHint(err); });
@@ -799,9 +877,13 @@ async function install(dir, type, version, flags) {
     console.log(target.url);
     return;
   }
-  mkdirSync(dir, { recursive: true });
+  return withInstallLock(dir, () => fetchJar(dir, type, target, flags, versionHint));
+}
+
+async function fetchJar(dir, type, target, flags, versionHint) {
   const cfg = loadConfig(dir);
   const jarPath = join(dir, "server.jar");
+  removeDeadParts(jarPath);
   const algo = ["sha256", "sha1", "md5"].find((a) => target[a]); // fabric publishes none: always downloaded (it's tiny)
   if (!flags.force && algo && existsSync(jarPath) &&
       createHash(algo).update(readFileSync(jarPath)).digest("hex") === target[algo].toLowerCase()) {
@@ -814,7 +896,7 @@ async function install(dir, type, version, flags) {
   console.log("From:", target.url);
   let bytes;
   try {
-    bytes = await download(target.url, jarPath, target, "downloaded jar");
+    bytes = await download(target.url, jarPath, { ...target, jar: true }, "downloaded jar");
   } catch (err) {
     throw versionHint(err);
   }
@@ -1369,6 +1451,14 @@ try {
 }
 const { values: flags, positionals } = parsed;
 const cmd = flags.help ? "help" : positionals[0] || "help";
+/** How many words each command takes after its name; one more is a mistake, not something to ignore. */
+const MAX_ARGS = { menu: 1, init: 1, start: 1, console: 1, stop: 1, restart: 1, status: 1, backup: 1, restore: 1, install: 2, java: 1, help: Infinity, command: Infinity };
+if (positionals.length - 1 > (MAX_ARGS[cmd] ?? Infinity)) {
+  const extra = positionals[MAX_ARGS[cmd] + 1];
+  console.error(`Error: unexpected '${extra}' after 'mc-local ${positionals.slice(0, MAX_ARGS[cmd] + 1).join(" ")}'.` +
+    (cmd === "install" || cmd === "java" ? ` To choose the server folder, use --dir ${extra}` : " Put a path with spaces in quotes."));
+  process.exit(2);
+}
 const DIR_COMMANDS = ["init", "start", "stop", "restart", "status", "console", "backup", "menu"]; // restore's argument is a file
 const dir = resolve(flags.dir || (DIR_COMMANDS.includes(cmd) && positionals[1]) || process.env.MC_LOCAL_DIR || process.cwd());
 
