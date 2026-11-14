@@ -235,9 +235,16 @@ async function tailLogs(id) {
         `[stats] ${msg.stats.players ?? "?"} players · ${msg.stats.tps?.toFixed(1) ?? "?"} tps · ${msg.stats.ram_used != null ? Math.round(msg.stats.ram_used / 1024) : "?"}GB RAM`
       );
   });
-  ws.addEventListener("close", () => process.exit(0));
+  // 1000 = closed normally, 1005 = no code given. Anything else is the server ending the stream with an
+  // error (a revoked session, not your server…): say so and exit 1, or a script would think it worked.
+  ws.addEventListener("close", (ev) => {
+    if (ev.code === 1000 || ev.code === 1005) process.exit(0);
+    console.error(`Error: the live console was closed by the server (code ${ev.code}${ev.reason ? `: ${ev.reason}` : ""})`);
+    process.exit(1);
+  });
   ws.addEventListener("error", (e) => {
-    console.error("WS error:", e.message || "connection failed");
+    console.error(`Error: could not open the live console at ${wsUrl.replace(/\/ws\/.*/, "")} (${e.message || "connection failed"}). ` +
+      "If you were logged out, run: ch-cli login <email>");
     process.exit(1);
   });
 }

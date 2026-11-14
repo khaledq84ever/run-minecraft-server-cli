@@ -266,6 +266,13 @@ test("logs streams log lines and stats over the WebSocket", async () => {
   assert.equal(ws.cookie, "token=tok123");
 });
 
+test("logs ended by the server with an error says so and exits 1, not 0", async () => {
+  home = mkdtempSync(join(tmpdir(), "chcli-")); loggedIn();
+  const r = await run("logs", "2222bbbb");
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.err, /live console was closed by the server \(code 4000: not your server\)/);
+});
+
 test("an API that never answers fails after the timeout instead of hanging", async () => {
   home = mkdtempSync(join(tmpdir(), "chcli-"));
   loggedIn();
