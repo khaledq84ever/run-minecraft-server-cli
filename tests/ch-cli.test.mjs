@@ -196,6 +196,50 @@ test("delete asks for the server name and deletes only on a match", async () => 
   assert.equal(lastRequest().method, "DELETE");
 });
 
+test("an id copied from 'list' with its … still finds the server", async () => {
+  home = mkdtempSync(join(tmpdir(), "chcli-")); loggedIn();
+  for (const id of ["1111aaaa…", "1111aaaa..."]) {
+    const r = await run("status", id);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /Name:\s+survival/);
+  }
+  assert.match((await run("status", "…")).err, /Missing server id/);
+});
+
+test("a mistyped or valueless option is an error, not a server created with the defaults", async () => {
+  home = mkdtempSync(join(tmpdir(), "chcli-")); loggedIn();
+  const before = mock.requests.length;
+  const typo = await run("create", "foo", "--tyep", "vanilla");
+  assert.equal(typo.code, 2);
+  assert.match(typo.err, /unknown option --tyep for 'create' \(it takes: --type, --version, --plan, --region\)/);
+  const empty = await run("create", "foo", "--type");
+  assert.equal(empty.code, 2);
+  assert.match(empty.err, /--type needs a value/);
+  assert.match((await run("list", "--yes")).err, /unknown option --yes \('list' takes no options\)/);
+  assert.equal(mock.requests.length, before, "nothing was sent");
+  assert.match((await run("create", "--help")).out, /Usage: ch-cli/);
+});
+
+test("a proxy's error page or a redirect is reported by its status, not as a page of HTML", async () => {
+  home = mkdtempSync(join(tmpdir(), "chcli-")); loggedIn();
+  const proxy = createServer((req, res) => {
+    if (req.url.startsWith("/moved")) { res.writeHead(302, { location: "/login" }); return res.end(); }
+    res.writeHead(502, { "content-type": "text/html" });
+    res.end("<html><head><title>502 Bad Gateway</title></head><body><center>nginx</center></body></html>");
+  });
+  await new Promise((ok) => proxy.listen(0, "127.0.0.1", ok));
+  const at = (path) => new Promise((ok) => execFile(process.execPath, [CLI, "list"], {
+    env: { ...process.env, CRAFTHOST_API: `http://127.0.0.1:${proxy.address().port}${path}`, HOME: home, USERPROFILE: home }, timeout: 15000,
+  }, (e, out, err) => ok({ code: e ? e.code : 0, out, err })));
+  try {
+    const bad = await at("");
+    assert.equal(bad.code, 1);
+    assert.match(bad.err, /answered HTTP 502 Bad Gateway$/m);
+    assert.doesNotMatch(bad.err, /<html>/);
+    assert.match((await at("/moved")).err, /answered HTTP 302 Found \(a redirect — is CRAFTHOST_API the API's address\?\)/);
+  } finally { proxy.close(); }
+});
+
 test("unknown command is an error", async () => {
   const r = await run("detele", "x");
   assert.equal(r.code, 2);
