@@ -92,6 +92,10 @@ export async function startMock() {
     requests.push({ method: "WS", path: url.pathname, token: url.searchParams.get("token"), cookie: req.headers.cookie ?? null });
     const accept = createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    if (url.pathname.includes(SERVERS[1].id)) { // the server ends the stream with an error
+      const reason = Buffer.from("not your server");
+      return socket.end(Buffer.concat([Buffer.from([0x88, 2 + reason.length, 0x0f, 0xa0]), reason])); // close 4000
+    }
     socket.write(wsFrame(JSON.stringify({ type: "log", line: "[Server] Done (3.2s)!" })));
     socket.write(wsFrame(JSON.stringify({ type: "stats", stats: { players: 2, tps: 19.96, ram_used: 2048 } })));
     socket.end(Buffer.from([0x88, 0x00])); // close frame
