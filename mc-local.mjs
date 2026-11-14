@@ -1539,7 +1539,7 @@ async function menu(dir) {
     console.log(dim("  " + "─".repeat(50)));
     console.log(`  ${amber("[1]")} Start server          ${amber("[5]")} Install / change version`);
     console.log(`  ${amber("[2]")} Stop server           ${amber("[6]")} Back up / restore`);
-    console.log(`  ${amber("[3]")} Restart server        ${amber("[7]")} Settings (RAM, port, auto-backup)`);
+    console.log(`  ${amber("[3]")} Restart server        ${amber("[7]")} Settings (RAM, port, backups, sharing)`);
     console.log(`  ${amber("[4]")} Send a command        ${amber("[8]")} Get Java automatically`);
     console.log(`  ${amber("[9]")} Open server folder    ${amber("[0]")} Exit`);
     console.log(dim("  Running a server means you accept the Minecraft EULA: https://aka.ms/MinecraftEULA"));

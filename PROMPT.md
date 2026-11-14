@@ -14,7 +14,7 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
 - Double-click launchers that open the interactive menu: Minecraft-Server.bat (Windows),
   Minecraft-Server.command (macOS), minecraft-server.sh (Linux); the server lives in ./server.
   Menu: [1] Start [2] Stop [3] Restart [4] Send command [5] Install/change version [6] Backup/restore
-  [7] Settings (RAM, port, auto-backup) [8] Get Java [9] Open folder [0] Exit.
+  [7] Settings (RAM, port, backups, sharing) [8] Get Java [9] Open folder [0] Exit.
 - ch-cli.mjs — CLI for the CraftHost web panel (login, list, status, start/stop/restart, logs over WebSocket,
   create, delete with typed-name confirmation).
 - launcher-template.bat — one-click Windows launcher for a CraftHost-hosted server (/api/launcher/<token>/…).
