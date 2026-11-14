@@ -7,7 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { execFile, spawn } from "node:child_process";
-import { mkdtempSync, existsSync, readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, existsSync, readdirSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -100,7 +100,9 @@ test("menu first run: Enter installs the newest Paper and the Java it needs", { 
   const until = async (re, ms) => { const end = Date.now() + ms; while (!re.test(out)) { if (Date.now() > end) assert.fail(`no ${re}:\n${out.slice(-2000)}`); await new Promise((r) => setTimeout(r, 300)); } };
   await until(/Set up the newest/, 30000);
   menu.stdin.write("\n"); // Enter = yes
-  await until(/Press Enter/, 840000);
+  await until(/Let friends anywhere join/, 840000);
+  menu.stdin.write("n\n"); // no tunnel here: this test is about the install
+  await until(/Press Enter/, 30000);
   menu.stdin.write("\n0\n");
   assert.equal(await exited, 0, out.slice(-2000));
   const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
@@ -163,4 +165,51 @@ test("java: downloads a private Java for this OS/CPU and it runs", { skip: proce
   const again = await run(["java", "21", "--dir", dir]);
   assert.equal(again.code, 0, again.err);
   assert.match(again.out, /already installed and up to date/, "the same release is not downloaded twice");
+});
+
+// Runs with the Java download on Linux, Windows and macOS: every pinned tunnel asset and checksum is
+// exercised on its own OS. The server is a stand-in (no Minecraft needed to open a tunnel).
+test("share: downloads the pinned tunnel program for this OS/CPU and it runs", { skip: process.env.RUN_JAVA_DOWNLOAD_TEST !== "1" && "set RUN_JAVA_DOWNLOAD_TEST=1", timeout: 300000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mcshare-"));
+  const js = join(dir, "fake-java.cjs");
+  writeFileSync(js, `
+if (process.argv.includes("-version")) { console.error('openjdk version "25.0.1" 2026-10-20'); process.exit(0); }
+console.log('[Server] Done (0.1s)! For help, type "help"');
+require("readline").createInterface({ input: process.stdin }).on("line", (l) => {
+  if (l === "save-all flush") console.log("[Server] Saved the game");
+  if (l === "stop") process.exit(0);
+});
+`);
+  const WIN = process.platform === "win32";
+  const java = join(dir, WIN ? "fake-java.cmd" : "fake-java");
+  writeFileSync(java, WIN ? `@"${process.execPath}" "${js}" %*\r\n` : `#!/bin/sh\nexec "${process.execPath}" "${js}" "$@"\n`);
+  if (!WIN) chmodSync(java, 0o755);
+  const init = await run(["init", dir, "--java", java, "--port", "25612", "--ram", "768", "--share", "on"]);
+  assert.equal(init.code, 0, init.err);
+  writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")), version: "26.3" }));
+  writeFileSync(join(dir, "server.jar"), "x");
+
+  let out = "";
+  const server = spawn(process.execPath, [CLI, "start", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  server.stdout.on("data", (d) => (out += d));
+  server.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => server.on("exit", ok));
+  try {
+    // An address means all of it worked. "Tunnel closed" still proves the download, checksum and unpack
+    // (the program ran) on a night when bore.pub itself is unreachable; "Sharing is off" is a real failure.
+    const deadline = Date.now() + 240000;
+    while (!/Friends anywhere can join|Tunnel closed|Sharing is off/.test(out)) {
+      if (Date.now() > deadline || server.exitCode !== null) assert.fail("no tunnel result:\n" + out.slice(-3000));
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    assert.doesNotMatch(out, /Sharing is off/, out.slice(-3000));
+    assert.ok(existsSync(join(dir, "tools", WIN ? "bore.exe" : "bore")), "the tunnel program is in tools/");
+    assert.deepEqual(readdirSync(join(dir, "tools")).filter((f) => f.startsWith(".bore-") || /\.(zip|gz|part)$/.test(f)), [], "nothing left over from the download");
+    if (/Friends anywhere can join/.test(out)) assert.match((await run(["status", dir])).out, /Internet:\s+bore\.pub:\d+/);
+  } finally {
+    await run(["stop", dir]);
+    if (server.exitCode === null) setTimeout(() => server.kill(), 20000).unref();
+  }
+  assert.equal(await exited, 0, out.slice(-2000));
+  assert.equal(existsSync(join(dir, ".mc-local.share")), false, "address forgotten when the server stops");
 });
