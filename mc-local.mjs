@@ -4,7 +4,7 @@
 import { spawn, spawnSync } from "child_process";
 import { createHash, randomBytes, timingSafeEqual } from "crypto";
 import {
-  readFileSync, writeFileSync, existsSync, mkdirSync, statSync, unlinkSync, renameSync, rmSync,
+  readFileSync, writeFileSync, existsSync, mkdirSync, statSync, unlinkSync, renameSync, rmSync, chmodSync,
   createWriteStream, readdirSync, openSync, readSync, writeSync, closeSync, fstatSync,
 } from "fs";
 import { createConnection, createServer } from "net";
@@ -45,10 +45,11 @@ Options:
   --print-url             install/java: print the resolved download URL, don't download
   --force                 stop: kill the server if its console can't be reached (unsaved changes are lost)
                           install/java: download again even if already up to date
+  --share on|off          Let friends anywhere join through a free tunnel (bore.pub): start prints the address
   --backup-every <min>    While running, back up every <min> minutes (0 = off) as backup-auto-*.zip
   --keep <n>              Keep the newest <n> automatic backups (default 10); manual ones are never deleted
 
-  --java/--ram/--port/--backup-every/--keep are saved to mc-local.json and used from then on.
+  --java/--ram/--port/--share/--backup-every/--keep are saved to mc-local.json and used from then on.
 
 Files:
   mc-local.json           Server config (auto-created on init)
@@ -56,9 +57,12 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.5.2 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.6.2 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
+/** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
+const IN_MENU = process.env.MC_LOCAL_MENU === "1";
+const hint = (menu, cli) => (IN_MENU ? menu : cli);
 
 /**
  * JVM options passed before -jar: Aikar's G1 flags (https://docs.papermc.io/paper/aikars-flags), the tuning
@@ -80,7 +84,7 @@ function jvmFlags(ramMb) {
 
 /** The Java the newest Minecraft needs (26.x: 25, the current LTS). Used while the version is still "latest". */
 const LATEST_JAVA = 25;
-const DEFAULT_CONFIG = { java: "java", ram_mb: 1024, port: 25565, type: "paper", version: "latest", backup_every_min: 0, backup_keep: 10 };
+const DEFAULT_CONFIG = { java: "java", ram_mb: 1024, port: 25565, type: "paper", version: "latest", backup_every_min: 0, backup_keep: 10, share: false };
 const SERVER_TYPES = ["paper", "vanilla", "fabric", "purpur"];
 const WORLDS = ["world", "world_nether", "world_the_end"];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -118,6 +122,11 @@ function applyFlags(dir, cfg, flags) {
     changed = true;
   }
   if (flags.ram !== undefined) { cfg.ram_mb = positiveInt("ram", flags.ram, 1_048_576, 512); changed = true; } // MC needs 512+
+  if (flags.share !== undefined) {
+    if (!/^(on|off)$/i.test(flags.share)) throw new Error("--share must be on or off");
+    cfg.share = /^on$/i.test(flags.share);
+    changed = true;
+  }
   if (flags["backup-every"] !== undefined) { cfg.backup_every_min = positiveInt("backup-every", flags["backup-every"], 10_080, 0); changed = true; }
   if (flags.keep !== undefined) { cfg.backup_keep = positiveInt("keep", flags.keep, 1000); changed = true; }
   if (flags.port !== undefined) {
@@ -436,6 +445,99 @@ async function fetchJava(dir, wanted, flags) {
   console.log(`Java ${probe.major ?? feature} ready: ${bin}`);
 }
 
+// ---------------------------------------------------------------- share with friends (bore tunnel)
+// Friends outside your home network can't reach your PC directly (router, or the ISP's CGNAT). bore
+// (https://github.com/ekzhang/bore, MIT) relays a public address on bore.pub to your server: no account,
+// no router settings. The pinned release is checksum-verified like Java and the server jars.
+
+const BORE_VERSION = "v0.6.0";
+const BORE_ASSETS = {
+  "win32-x64": ["x86_64-pc-windows-msvc.zip", "01709c64fe2787cdc9a21d7030b0f08ad72dff0c36b7ecb72f4f667a55a34b4f"],
+  "win32-arm64": ["x86_64-pc-windows-msvc.zip", "01709c64fe2787cdc9a21d7030b0f08ad72dff0c36b7ecb72f4f667a55a34b4f"], // x64 emulation
+  "win32-ia32": ["i686-pc-windows-msvc.zip", "23a249d09987f14e114ea126dc19ed00654acf35f8169cbd0f575c8f656ea7c5"],
+  "darwin-arm64": ["aarch64-apple-darwin.tar.gz", "65f43a67b90874700538bdb6064c5e92276e64dfba24f5cd72ef24a035eec3bc"],
+  "darwin-x64": ["x86_64-apple-darwin.tar.gz", "206db723a382bbc18d2893fc8472868e0b5f41de35975269aab7891ecc8659cc"],
+  "linux-x64": ["x86_64-unknown-linux-musl.tar.gz", "e484d1e3acba77169b773f31a5bfb34192d4b660f44a094a658a2522cd2270f7"],
+  "linux-arm64": ["aarch64-unknown-linux-musl.tar.gz", "ffc4515f3617420b243758cf36ed6a63208d7dba76b2ec3e90d1f476a9742951"],
+  "linux-arm": ["armv7-unknown-linux-musleabihf.tar.gz", "d8c93e3c3d3da043bb9aa19fee1359f2160f5e9d4a146d69995e97307ce9067e"],
+};
+const shareFile = (dir) => join(dir, ".mc-local.share");
+
+/** Path of the bore program in <dir>/tools, downloading the pinned, checksum-verified release the first time. */
+async function ensureBore(dir) {
+  const bin = join(dir, "tools", IS_WIN ? "bore.exe" : "bore");
+  if (existsSync(bin)) return bin;
+  const asset = BORE_ASSETS[`${process.platform}-${process.arch}`];
+  if (!asset) throw new Error(`No ready-made tunnel program for ${process.platform}/${process.arch}.`);
+  const [name, sha256] = asset;
+  mkdirSync(join(dir, "tools"), { recursive: true });
+  const archive = join(dir, "tools", `bore-${BORE_VERSION}-${name}`);
+  console.log(`Downloading the tunnel program (bore ${BORE_VERSION}, ~1 MB)…`);
+  await download(`https://github.com/ekzhang/bore/releases/download/${BORE_VERSION}/bore-${BORE_VERSION}-${name}`, archive, { sha256 }, "tunnel download");
+  // Unpack beside the target and move the program in only when it is whole: an unpack that is cut off
+  // (window closed, disk full) must not leave a broken tools/bore that every later start would trust.
+  const unpacked = join(dir, "tools", `.bore-${process.pid}`);
+  try {
+    rmSync(unpacked, { recursive: true, force: true });
+    mkdirSync(unpacked);
+    const tar = IS_WIN ? join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe") : "tar";
+    const r = spawnSync(tar, ["-xf", archive, "-C", unpacked], { stdio: "inherit" });
+    if (r.error || r.status !== 0) throw new Error(`Could not unpack ${archive}: ${r.error?.message || "tar exit " + r.status}`);
+    const fresh = join(unpacked, basename(bin));
+    if (!existsSync(fresh)) throw new Error(`Unpacked the tunnel program but found no ${basename(bin)}`);
+    if (!IS_WIN) chmodSync(fresh, 0o755);
+    renameSync(fresh, bin);
+  } finally {
+    try { unlinkSync(archive); } catch {}
+    rmSync(unpacked, { recursive: true, force: true });
+  }
+  return bin;
+}
+
+/**
+ * Keeps a bore tunnel to the server's port open while the server runs; reconnects if it drops.
+ * Prints the public address and keeps it in .mc-local.share for `status` and the menu.
+ */
+function startShare(dir, port, isRunning) {
+  let child = null;
+  let stopped = false;
+  let tries = 0;
+  const say = (m) => console.log(`[mc-local] ${m}`);
+  try { unlinkSync(shareFile(dir)); } catch {} // an address left by a run that was killed is no longer valid
+  const connect = async () => {
+    let bin;
+    try { bin = await ensureBore(dir); } catch (err) { return say(`Sharing is off: ${err.message}`); }
+    if (stopped || !isRunning()) return;
+    child = spawn(bin, ["local", String(port), "--to", "bore.pub"], { stdio: ["ignore", "pipe", "pipe"] });
+    let announced = false;
+    const scan = (d) => {
+      const m = /listening at ([\w.-]+:\d+)/.exec(String(d).replace(/\x1b\[[0-9;]*m/g, ""));
+      if (m && !announced) {
+        announced = true;
+        tries = 0;
+        writeFileSync(shareFile(dir), m[1]);
+        say(`Friends anywhere can join:  ${m[1]}   (Multiplayer → Add Server; the address changes each start)`);
+      }
+    };
+    child.stdout.on("data", scan);
+    child.stderr.on("data", scan);
+    child.on("error", (err) => say(`Sharing is off: ${err.message}`));
+    child.on("exit", () => {
+      try { unlinkSync(shareFile(dir)); } catch {}
+      if (stopped || !isRunning()) return;
+      if (++tries > 5) return say("The tunnel keeps dropping (bore.pub unreachable?); friends outside can't join until the next start.");
+      say(`Tunnel closed; reconnecting (${tries}/5)…`);
+      setTimeout(connect, 5000 * tries).unref();
+    });
+  };
+  connect();
+  return () => {
+    stopped = true;
+    try { child?.kill(); } catch {}
+    try { unlinkSync(shareFile(dir)); } catch {}
+  };
+}
+
 // ---------------------------------------------------------------- server lifecycle
 
 function readEula(dir) {
@@ -479,8 +581,9 @@ function portFree(port) {
   });
 }
 
-async function init(dir, flags) {
+async function init(dir, flags, { quiet = false } = {}) {
   mkdirSync(dir, { recursive: true });
+  const existed = existsSync(join(dir, "mc-local.json"));
   const cfg = loadConfig(dir);
   saveConfig(dir, cfg);
   const eulaPath = join(dir, "eula.txt");
@@ -490,9 +593,13 @@ async function init(dir, flags) {
   }
   applyFlags(dir, cfg, flags);
   if (syncProperties(dir, cfg.port)) console.log("Created server.properties");
-  if (!existsSync(join(dir, "server.jar"))) {
-    console.log("No server.jar found. Run: mc-local install paper latest");
+  if (quiet) return;
+  if (existed && ["ram", "port", "java", "backup-every", "keep", "share"].some((f) => flags[f] !== undefined)) {
+    return console.log(`Settings saved: RAM ${cfg.ram_mb} MB, port ${cfg.port}, ` +
+      (cfg.backup_every_min > 0 ? `backup every ${cfg.backup_every_min} min (keep ${cfg.backup_keep})` : "automatic backups off") +
+      `, sharing with friends anywhere ${cfg.share ? "on" : "off"}.`);
   }
+  if (!existsSync(join(dir, "server.jar"))) console.log(hint("No server installed yet.", "No server.jar found. Run: mc-local install paper latest"));
   console.log("Initialized server at", dir);
 }
 
@@ -540,13 +647,13 @@ async function startServer(dir, flags) {
   if (!readEula(dir)) writeFileSync(join(dir, "eula.txt"), "eula=true\n");
   syncProperties(dir, cfg.port);
   if (!(await portFree(cfg.port))) {
-    throw new Error(`Port ${cfg.port} is already in use (another Minecraft server?). Stop it, or pick another port: --port <number>.`);
+    throw new Error(`Port ${cfg.port} is already in use (another Minecraft server?). Stop it, or pick another port: ${hint("[7] Settings", "--port <number>")}.`);
   }
 
   const java = javaPath(dir, cfg.java);
   const totalMb = Math.floor(totalmem() / 1048576);
   if (cfg.ram_mb >= totalMb) {
-    throw new Error(`RAM is set to ${cfg.ram_mb} MB but this computer has ${totalMb} MB. Use less, e.g. --ram ${Math.max(1024, Math.floor(totalMb / 2 / 512) * 512)}.`);
+    throw new Error(`RAM is set to ${cfg.ram_mb} MB but this computer has ${totalMb} MB. Use less, e.g. ${hint("[7] Settings →", "--ram")} ${Math.max(1024, Math.floor(totalMb / 2 / 512) * 512)}.`);
   }
   if (cfg.ram_mb > totalMb * 0.75) {
     console.warn(`Warning: ${cfg.ram_mb} MB is most of this computer's ${totalMb} MB; the server reserves it all at start, so other programs may slow down.`);
@@ -566,13 +673,19 @@ async function startServer(dir, flags) {
 
   const saved = saveWatcher();
   let ready = false; // saw Minecraft's "Done (…)! For help" line
+  let stopShare = null;
   let head = ""; // a line can arrive split over two chunks
   proc.stdout.on("data", (d) => {
     process.stdout.write(d);
     const text = d.toString();
     if (!ready) {
       const seen = head + text; // match before trimming: a big chunk can hold the line anywhere
-      if (/Done \(/.test(seen)) { ready = true; head = ""; }
+      if (/Done \(/.test(seen)) {
+        ready = true;
+        head = "";
+        if (cfg.share) stopShare = startShare(dir, cfg.port, () => proc.exitCode === null);
+        else console.log(`[mc-local] Friends on your Wi-Fi/LAN join ${lanAddress() || "<this PC's IP>"}:${cfg.port}. For friends anywhere: ${hint("[7] Settings → share", "--share on")}.`);
+      }
       else head = seen.slice(-16);
     }
     saved.feed(text);
@@ -605,6 +718,7 @@ async function startServer(dir, flags) {
   };
   for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, gracefulStop); // SIGHUP: terminal window closed
   proc.on("exit", (code, signal) => {
+    stopShare?.();
     clearInterval(saveTimer);
     if (backupTimer) clearInterval(backupTimer);
     control.close();
@@ -680,12 +794,15 @@ function serverStatus(dir) {
   console.log(`Java:      ${cfg.java}`);
   console.log(`JAR:       ${jarSize}`);
   console.log(`PID:       ${running ? readPid(dir) : "N/A"}`);
+  console.log(`Sharing:   ${cfg.share ? "on — friends anywhere join through bore.pub" : "off"}`);
   console.log(`Backups:   ${cfg.backup_every_min > 0 ? `every ${cfg.backup_every_min} min, keep ${cfg.backup_keep}` : "manual only"}`);
   const last = listBackups(dir)[0];
   console.log(`Last:      ${last ? `${last.name} (${ago(last.mtimeMs)})` : "no backup yet — mc-local backup"}`);
   if (running) {
     const lan = lanAddress();
     console.log(`Join:      localhost:${cfg.port}${lan ? `  (same network: ${lan}:${cfg.port})` : ""}`);
+    const shared = existsSync(shareFile(dir)) ? readFileSync(shareFile(dir), "utf-8").trim() : null;
+    console.log(`Internet:  ${shared ? `${shared}  (friends anywhere)` : cfg.share ? "connecting…" : "off (--share on)"}`);
   }
 }
 
@@ -905,7 +1022,9 @@ async function fetchJar(dir, type, target, flags, versionHint) {
   saveConfig(dir, cfg);
   console.log(`Downloaded ${(bytes / 1024 / 1024).toFixed(1)} MB to ${jarPath}`);
   const problem = javaProblem(dir, cfg);
-  if (problem) console.log(`Note: ${problem.message}`);
+  if (problem && cfg.java === "java") { // none chosen: start (and the menu) fetch it by themselves
+    if (!IN_MENU) console.log(`Java ${problem.need || LATEST_JAVA} will be downloaded into this folder automatically when the server first starts (or now: mc-local java).`);
+  } else if (problem) console.log(`Note: ${problem.message}`);
 }
 
 // ---------------------------------------------------------------- backup (built-in zip writer)
@@ -1178,7 +1297,9 @@ async function restore(dir, file) {
   if (!archive) throw new Error("No backup-*.zip in this folder. Make one with 'mc-local backup', or pass the zip's path.");
   if (!existsSync(archive)) throw new Error(`${archive} not found`);
   const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  const staging = join(dir, `.restore-${ts}`);
+  // Names that are free right now: two restores in the same second must not collide (seen in the x100 stress).
+  const free = (name) => { let n = name; for (let i = 2; existsSync(join(dir, n)); i++) n = `${name}-${i}`; return n; };
+  const staging = join(dir, free(`.restore-${ts}`));
   const fd = openSync(archive, "r");
   const restored = new Set();
   try {
@@ -1219,7 +1340,7 @@ async function restore(dir, file) {
   try {
     for (const w of restored) {
       if (existsSync(join(dir, w))) {
-        const aside = `${w}.before-restore-${ts}`;
+        const aside = free(`${w}.before-restore-${ts}`);
         renameSync(join(dir, w), join(dir, aside));
         done.push([join(dir, aside), join(dir, w)]);
         kept.push(aside);
@@ -1278,7 +1399,7 @@ function lineInput() {
 
 async function menu(dir) {
   mkdirSync(dir, { recursive: true });
-  if (!existsSync(join(dir, "mc-local.json"))) await init(dir, {});
+  if (!existsSync(join(dir, "mc-local.json"))) await init(dir, {}, { quiet: true });
   const input = lineInput();
   let childRunning = false;
   process.on("SIGINT", () => { if (!childRunning) { console.log(); process.exit(0); } }); // Ctrl+C in the server goes to the server
@@ -1286,7 +1407,7 @@ async function menu(dir) {
   const run = (command, ...args) => new Promise((done) => {
     input.pause();
     childRunning = true;
-    const child = spawn(process.execPath, [SELF, command, "--dir", dir, ...args], { stdio: "inherit" });
+    const child = spawn(process.execPath, [SELF, command, "--dir", dir, ...args], { stdio: "inherit", env: { ...process.env, MC_LOCAL_MENU: "1" } });
     child.on("error", (err) => { childRunning = false; console.error(red(err.message)); done(1); });
     child.on("exit", (code) => { childRunning = false; javaCache.clear(); done(code ?? 1); });
   });
@@ -1323,6 +1444,12 @@ async function menu(dir) {
     const yes = await askLine(`  Set up the newest Minecraft server (Paper) and its Java now? [Y/n] `);
     if (!/^n/i.test(yes) && (await run("install", "paper", "latest")) === 0) {
       await offerJava(loadConfig(dir));
+      const share = await askLine(`\n  Let friends anywhere join over the internet (free tunnel, bore.pub — no router setup)? [Y/n] `);
+      if (!/^n/i.test(share)) {
+        await run("init", "--share", "on");
+        console.log(dim("  Anyone with the address can try to join. Online mode keeps out cracked accounts; for friends only,"));
+        console.log(dim("  start the server and type: whitelist on   then   whitelist add <name>"));
+      }
       await pauseForKey();
     }
   }
@@ -1342,7 +1469,9 @@ async function menu(dir) {
     console.log(`  Java   : ${cfg.java}${problem ? red(`  ✗ needs Java ${problem.need || "?"} — choose [8]`) : hasJar ? green("  ✓") : ""}`);
     if (running) {
       console.log(`  Join   : ${amber(`localhost:${cfg.port}`)}${lan ? dim(`   same Wi-Fi/LAN: ${lan}:${cfg.port}`) : ""}`);
-      console.log(dim(`           friends elsewhere: forward TCP port ${cfg.port} on your router${lan ? ` to ${lan}` : ""}, then share your public IP`));
+      const shared = existsSync(shareFile(dir)) ? readFileSync(shareFile(dir), "utf-8").trim() : null;
+      if (shared) console.log(`  Friends: ${amber(shared)}${dim("   anywhere in the world (Multiplayer → Add Server)")}`);
+      else console.log(dim(`           friends anywhere: ${cfg.share ? "tunnel connecting…" : "turn on sharing in [7] Settings"}`));
     }
     console.log(dim("  " + "─".repeat(50)));
     console.log(`  ${amber("[1]")} Start server          ${amber("[5]")} Install / change version`);
@@ -1402,7 +1531,9 @@ async function menu(dir) {
         const port = await askLine(`  Port [${cfg.port}]: `);
         const every = await askLine(`  Automatic backup every N minutes, 0 = off [${cfg.backup_every_min}]: `);
         const keep = Number(every) > 0 ? await askLine(`  Keep how many automatic backups [${cfg.backup_keep}]: `) : "";
+        const share = await askLine(`  Let friends anywhere join over the internet (free tunnel, bore.pub)? [${cfg.share ? "Y/n" : "y/N"}]: `);
         const args = ["init"];
+        if (share) args.push("--share", /^y/i.test(share) ? "on" : "off");
         if (ram) args.push("--ram", ram);
         if (port) args.push("--port", port);
         if (every) args.push("--backup-every", every);
@@ -1441,7 +1572,7 @@ try {
     options: {
       dir: { type: "string" }, java: { type: "string" }, ram: { type: "string" }, port: { type: "string" },
       "print-url": { type: "boolean" }, force: { type: "boolean" }, help: { type: "boolean", short: "h" },
-      "backup-every": { type: "string" }, keep: { type: "string" }, auto: { type: "boolean" },
+      "backup-every": { type: "string" }, keep: { type: "string" }, auto: { type: "boolean" }, share: { type: "string" },
     },
   });
 } catch (err) {

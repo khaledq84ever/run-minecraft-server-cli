@@ -200,6 +200,7 @@ async function settingsOnce(ctx) {
     await waitFor(m.since(i), /Port \[/, 10_000); m.send(String(port));
     await waitFor(m.since(i), /Automatic backup every/, 10_000); m.send(String(every));
     if (every > 0) { await waitFor(m.since(i), /Keep how many/, 10_000); m.send(String(keep)); }
+    await waitFor(m.since(i), /Let friends anywhere join/, 10_000); m.send("");
     await waitFor(m.since(i), /Press Enter/, 30_000);
     i = m.mark(); m.send(""); await m.prompt(i);
     const cfg = JSON.parse(readFileSync(join(ctx.dir, "mc-local.json"), "utf-8"));
@@ -211,6 +212,7 @@ async function settingsOnce(ctx) {
     await waitFor(m.since(i), /RAM in MB/, 10_000); m.send("100");
     await waitFor(m.since(i), /Port \[/, 10_000); m.send("99999");
     await waitFor(m.since(i), /Automatic backup every/, 10_000); m.send("");
+    await waitFor(m.since(i), /Let friends anywhere join/, 10_000); m.send("");
     await waitFor(m.since(i), /Press Enter/, 30_000);
     if (!/must be a whole number/.test(m.since(i)())) throw new Error("invalid settings not rejected:\n" + m.since(i)());
     const cfg2 = JSON.parse(readFileSync(join(ctx.dir, "mc-local.json"), "utf-8"));
@@ -243,7 +245,7 @@ const MORE_PATHS = {
     i = m.mark(); m.send(""); await m.prompt(i);
     m.send("0");
     if ((await m.exited) !== 0) throw new Error("menu exit code");
-    for (const f of readdirSync(ctx.dir)) if (f.startsWith("world.before-restore-")) rmSync(join(ctx.dir, f), { recursive: true, force: true });
+    for (const f of readdirSync(ctx.dir)) if (f.includes(".before-restore-")) rmSync(join(ctx.dir, f), { recursive: true, force: true });
   },
 };
 

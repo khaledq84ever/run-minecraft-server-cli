@@ -4,7 +4,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync, openSync, closeSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, openSync, closeSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startMock, TOKEN, EVIL_TOKEN } from "./helpers/mock-crafthost.mjs";
@@ -95,7 +95,7 @@ test("Minecraft-Server.bat opens the mc-local menu and makes a server folder", {
   writeFileSync(join(dir, "Minecraft-Server.bat"), readFileSync(LOCAL_BAT));
   writeFileSync(join(dir, "mc-local.mjs"), readFileSync(MC_LOCAL));
   const inputFile = join(dir, "input.txt");
-  writeFileSync(inputFile, "n\r\n7\r\n2048\r\n\r\n\r\n\r\n0\r\n"); // no first-run setup, RAM, port, backup every, Enter, exit
+  writeFileSync(inputFile, "n\r\n7\r\n2048\r\n\r\n\r\n\r\n\r\n0\r\n"); // no first-run setup, RAM, port, backup every, Enter, exit
   const stdin = openSync(inputFile, "r");
   const child = spawn("cmd.exe", ["/d", "/c", join(dir, "Minecraft-Server.bat")], { stdio: [stdin, "pipe", "pipe"], cwd: dir });
   let out = "";
@@ -106,6 +106,47 @@ test("Minecraft-Server.bat opens the mc-local menu and makes a server folder", {
   assert.equal(code, 0, out);
   assert.match(out, /MINECRAFT SERVER/, out);
   assert.equal(JSON.parse(readFileSync(join(dir, "server", "mc-local.json"), "utf-8")).ram_mb, 2048, out);
+});
+
+// Folder names cmd.exe scripts trip over: spaces, "(1)" from a browser download, & % ! ^ ; , =, and non-English
+// (Arabic) user names. The menu must open and save settings in each.
+for (const name of ["Minecraft Server (1)", "Tom & Jerry's 100% server!", "خادم ماينكرافت", "a^b;c,d=e"]) {
+  test(`Minecraft-Server.bat works from a folder named ${JSON.stringify(name)}`, { skip: !WIN && "Windows only" }, async () => {
+    const dir = join(mkdtempSync(join(tmpdir(), "mcbatname-")), name);
+    mkdirSync(dir);
+    writeFileSync(join(dir, "Minecraft-Server.bat"), readFileSync(LOCAL_BAT));
+    writeFileSync(join(dir, "mc-local.mjs"), readFileSync(MC_LOCAL));
+    const inputFile = join(dir, "..", "input.txt");
+    writeFileSync(inputFile, "n\r\n7\r\n1536\r\n\r\n\r\n\r\n\r\n0\r\n"); // no first-run setup; RAM 1536; exit
+    const stdin = openSync(inputFile, "r");
+    // Started the way a double-click starts it: cmd /c ""<path>"". Plain `cmd /c <path>` is not that — cmd
+    // drops the quotes when the path holds & or ^ and then runs the pieces as separate commands.
+    const child = spawn("cmd.exe", ["/d", "/s", "/c", `""${join(dir, "Minecraft-Server.bat")}""`], { stdio: [stdin, "pipe", "pipe"], cwd: dir, windowsVerbatimArguments: true });
+    let out = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (out += d));
+    const code = await new Promise((ok) => child.on("close", ok));
+    closeSync(stdin);
+    assert.equal(code, 0, out);
+    assert.match(out, /MINECRAFT SERVER/, out);
+    assert.equal(JSON.parse(readFileSync(join(dir, "server", "mc-local.json"), "utf-8")).ram_mb, 1536, out);
+  });
+}
+
+test("Minecraft-Server.bat without mc-local.mjs next to it (opened inside a zip) says to extract first", { skip: !WIN && "Windows only" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mcbatzip-"));
+  writeFileSync(join(dir, "Minecraft-Server.bat"), readFileSync(LOCAL_BAT));
+  const inputFile = join(dir, "input.txt");
+  writeFileSync(inputFile, "k"); // the key for pause
+  const stdin = openSync(inputFile, "r");
+  const child = spawn("cmd.exe", ["/d", "/c", join(dir, "Minecraft-Server.bat")], { stdio: [stdin, "pipe", "pipe"], cwd: dir });
+  let out = "";
+  child.stdout.on("data", (d) => (out += d));
+  const code = await new Promise((ok) => child.on("close", ok));
+  closeSync(stdin);
+  assert.equal(code, 1, out);
+  assert.match(out, /mc-local\.mjs is missing/);
+  assert.match(out, /Extract All/);
 });
 
 test("Minecraft-Server.bat has CRLF line endings (cmd.exe misreads LF-only labels)", () => {

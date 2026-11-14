@@ -394,9 +394,11 @@ async function menuFirstRun(fault, answers = [""]) {
     return { dir, m, exited, get out() { return out; } };
   } catch (e) { m.kill("SIGKILL"); throw e; }
 }
-scenarios["menu: first run, one Enter → server and Java installed"] = async () => {
+scenarios["menu: first run, Enter → server and Java installed"] = async () => {
   const s = await menuFirstRun("");
   try {
+    await waitFor(() => s.out, /Let friends anywhere join/);
+    s.m.stdin.write("n\n");
     await waitFor(() => s.out, /Press Enter to return/);
     s.m.stdin.write("\n");
     await waitFor(() => s.out, /Choose 0-9: $/);
@@ -411,6 +413,8 @@ scenarios["menu: first run, one Enter → server and Java installed"] = async ()
 scenarios["menu: first run over a dropping connection → still installed"] = async () => {
   const s = await menuFirstRun("drop-once");
   try {
+    await waitFor(() => s.out, /Let friends anywhere join/);
+    s.m.stdin.write("n\n");
     await waitFor(() => s.out, /Press Enter to return/);
     s.m.stdin.write("\n0\n");
     check((await s.exited) === 0, "exit code");

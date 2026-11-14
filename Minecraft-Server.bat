@@ -11,6 +11,8 @@ title Minecraft Server
 cd /d "%~dp0"
 if not exist "%~dp0mc-local.mjs" (
   echo  mc-local.mjs is missing - keep this file in the same folder as mc-local.mjs.
+  echo  Opened it from inside a .zip? Extract the whole zip first: right-click it, Extract All,
+  echo  then double-click Minecraft-Server.bat in the extracted folder.
   pause
   exit /b 1
 )
@@ -35,6 +37,11 @@ where winget >nul 2>&1 || goto :browser
 choice /c YN /m " Install Node.js LTS now with winget"
 if errorlevel 2 goto :browser
 winget install --id OpenJS.NodeJS.LTS -e --accept-source-agreements --accept-package-agreements
+if errorlevel 1 (
+  echo.
+  echo  winget could not install Node.js.
+  goto :browser
+)
 echo.
 echo  Done. Close this window and double-click Minecraft-Server.bat again.
 pause

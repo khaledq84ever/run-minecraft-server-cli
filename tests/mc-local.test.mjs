@@ -360,6 +360,40 @@ test("a ready line in the middle of a big output chunk counts as started", async
   assert.equal(await s.exited, 0, s.out.slice(-500));
 });
 
+test("--share on: when the server is ready a tunnel opens, its address is shown, and it closes with the server", { skip: WIN && "the stand-in tunnel program is a shell script" }, async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "tools"));
+  const bore = join(dir, "tools", "bore"); // already there, so nothing is downloaded
+  writeFileSync(bore, `#!/bin/sh\necho "$@" > "${join(dir, "bore-args.txt")}"\necho "INFO bore_cli::client: listening at bore.pub:41234"\nexec sleep 300\n`);
+  chmodSync(bore, 0o755);
+  assert.match((await run(["init", dir, "--share", "on"])).out, /sharing with friends anywhere on/);
+  const s = startBg(["start", dir]);
+  await waitFor(() => s.out, /Friends anywhere can join:\s+bore\.pub:41234/);
+  assert.match(readFileSync(join(dir, "bore-args.txt"), "utf-8"), /^local \d+ --to bore\.pub/);
+  assert.match((await run(["status", dir])).out, /Internet:\s+bore\.pub:41234/);
+  assert.equal((await run(["stop", dir])).code, 0);
+  assert.equal(await s.exited, 0);
+  assert.equal(existsSync(join(dir, ".mc-local.share")), false, "address forgotten when the server stops");
+  assert.match((await run(["init", dir, "--share", "maybe"])).err, /--share must be on or off/);
+});
+
+test("--share on: an address left behind by a killed run is not shown as the current one", { skip: WIN && "the stand-in tunnel program is a shell script" }, async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "tools"));
+  const bore = join(dir, "tools", "bore");
+  writeFileSync(bore, `#!/bin/sh\necho started > "${join(dir, "bore-started.txt")}"\nexec sleep 300\n`); // never gets an address
+  chmodSync(bore, 0o755);
+  await run(["init", dir, "--share", "on"]);
+  writeFileSync(join(dir, ".mc-local.share"), "bore.pub:11111"); // what a kill -9 leaves behind
+  const s = startBg(["start", dir]);
+  await waitFor(() => (existsSync(join(dir, "bore-started.txt")) ? "up" : ""), /up/);
+  const status = (await run(["status", dir])).out;
+  assert.doesNotMatch(status, /11111/);
+  assert.match(status, /Internet:\s+connecting/);
+  assert.equal((await run(["stop", dir])).code, 0);
+  assert.equal(await s.exited, 0);
+});
+
 test("a server that quits before it is ready is reported as a failure", async () => {
   const { dir } = await fakeServer();
   const r = await run(["start", dir], { env: { ...process.env, FAKE_JAVA_CRASH: "1" } });
@@ -567,7 +601,7 @@ test("menu: shows status, changes settings, exits on 0", async () => {
   menu.stdout.on("data", (d) => (out += d));
   menu.stderr.on("data", (d) => (out += d));
   const exited = new Promise((ok) => menu.on("exit", ok));
-  menu.stdin.write("n\n7\n3072\n25599\n60\n5\n\n0\n"); // no first-run setup, then RAM, port, backup every, keep, Enter, exit
+  menu.stdin.write("n\n7\n3072\n25599\n60\n5\n\n\n0\n"); // no first-run setup, then RAM, port, backup every, keep, share (Enter = keep), Enter, exit
   assert.equal(await exited, 0, out);
   assert.match(out, /MINECRAFT SERVER/);
   assert.match(out, /not installed — choose \[5\]/);
@@ -721,17 +755,32 @@ test("restore undoes a half-done swap when a folder can't be moved", async () =>
   const dir = tmp();
   for (const w of ["world", "world_nether"]) { mkdirSync(join(dir, w)); writeFileSync(join(dir, w, "level.dat"), "mine-" + w); }
   writeFileSync(join(dir, "b.zip"), makeZip({ "world/level.dat": "theirs-world", "world_nether/level.dat": "theirs-nether" }));
-  // Block the nether's set-aside name for the next few seconds (a non-empty folder can't be renamed onto),
-  // so the overworld swap succeeds and the nether's fails.
+  // The overworld swap succeeds, then putting the restored nether in place fails like a folder open in Explorer.
+  const FAIL = fileURLToPath(new URL("./helpers/fail-rename.mjs", import.meta.url));
+  const r = await run(["restore", "b.zip", "--dir", dir],
+    { env: { ...process.env, FAIL_RENAME_TO: "world_nether", NODE_OPTIONS: `--import=${pathToFileURL(FAIL).href}` } });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /a world folder is open in another program.*Nothing was changed/);
+  for (const w of ["world", "world_nether"]) assert.equal(readFileSync(join(dir, w, "level.dat"), "utf-8"), "mine-" + w);
+  assert.equal(readdirSync(dir).some((f) => f.includes(".before-restore-") || f.startsWith(".restore-")), false);
+});
+
+test("two restores in the same second both work (set-aside names never collide)", async () => {
+  const dir = tmp();
+  for (const w of ["world", "world_nether"]) { mkdirSync(join(dir, w)); writeFileSync(join(dir, w, "level.dat"), "mine-" + w); }
+  writeFileSync(join(dir, "b.zip"), makeZip({ "world/level.dat": "theirs-world", "world_nether/level.dat": "theirs-nether" }));
+  // As if a restore a moment ago already used this second's names (the x100 stress hit exactly this).
   for (let i = 0; i < 6; i++) {
     const ts = new Date(Date.now() + i * 1000).toISOString().replace(/[:.]/g, "-").slice(0, 19);
-    mkdirSync(join(dir, `world_nether.before-restore-${ts}`, "busy"), { recursive: true });
+    mkdirSync(join(dir, `world_nether.before-restore-${ts}`, "earlier"), { recursive: true });
   }
   const r = await run(["restore", "b.zip", "--dir", dir]);
-  assert.equal(r.code, 1, r.out);
-  assert.match(r.err, /Nothing was changed/);
-  for (const w of ["world", "world_nether"]) assert.equal(readFileSync(join(dir, w, "level.dat"), "utf-8"), "mine-" + w);
-  assert.equal(readdirSync(dir).some((f) => f.startsWith("world.before-restore-") || f.startsWith(".restore-")), false);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(readFileSync(join(dir, "world", "level.dat"), "utf-8"), "theirs-world");
+  assert.equal(readFileSync(join(dir, "world_nether", "level.dat"), "utf-8"), "theirs-nether");
+  const kept = readdirSync(dir).filter((f) => /^world_nether\.before-restore-.*-2$/.test(f));
+  assert.equal(kept.length, 1, "the replaced nether was kept under a -2 name");
+  assert.equal(readFileSync(join(dir, kept[0], "level.dat"), "utf-8"), "mine-world_nether");
 });
 
 test("restore refuses while the server runs, and without a backup", async () => {
