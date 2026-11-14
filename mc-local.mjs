@@ -57,7 +57,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.6.2 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.6.3 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -93,18 +93,60 @@ const RETRY_MS = Number(process.env.MC_LOCAL_RETRY_MS) || 1000;
 
 // ---------------------------------------------------------------- config
 
-function loadConfig(dir) {
+/** What each saved setting must look like, and the command that sets it again. */
+const CONFIG_RULES = {
+  ram_mb: [(v) => Number.isInteger(v) && v >= 512 && v <= 1_048_576, "a whole number of MB, 512 or more", "mc-local init --ram <MB>"],
+  port: [(v) => Number.isInteger(v) && v >= 1 && v <= 65535, "a whole number between 1 and 65535", "mc-local init --port <number>"],
+  backup_every_min: [(v) => Number.isInteger(v) && v >= 0 && v <= 10_080, "a whole number of minutes, 0 to 10080", "mc-local init --backup-every <minutes>"],
+  backup_keep: [(v) => Number.isInteger(v) && v >= 1 && v <= 1000, "a whole number between 1 and 1000", "mc-local init --keep <n>"],
+  share: [(v) => typeof v === "boolean", "true or false", "mc-local init --share on|off"],
+  java: [(v) => typeof v === "string" && v !== "" && !/["\r\n]/.test(v), "the path of the java program", "mc-local java"],
+  type: [(v) => SERVER_TYPES.includes(v), "one of paper, vanilla, fabric, purpur", "mc-local install <type> <version>"],
+  version: [(v) => typeof v === "string" && v !== "", 'a version in quotes, like "1.21.1"', "mc-local install <type> <version>"],
+};
+const FLAG_KEYS = { ram: "ram_mb", port: "port", "backup-every": "backup_every_min", keep: "backup_keep", share: "share", java: "java" };
+/** The settings the given command-line flags are about to replace (so a bad saved value doesn't block its own fix). */
+const replacedBy = (flags) => Object.keys(FLAG_KEYS).filter((f) => flags[f] !== undefined).map((f) => FLAG_KEYS[f]);
+
+/**
+ * Reads mc-local.json over the defaults. A value of the wrong kind (the file is often edited by hand) is
+ * named here with its fix, instead of surfacing later as a raw error from Java or Node. Settings listed in
+ * `replacing` are about to be overwritten: a bad one falls back to its default instead of failing.
+ */
+function loadConfig(dir, replacing = []) {
   const p = join(dir, "mc-local.json");
   if (!existsSync(p)) return { ...DEFAULT_CONFIG };
+  let saved;
   try {
-    return { ...DEFAULT_CONFIG, ...JSON.parse(readFileSync(p, "utf-8")) };
+    saved = JSON.parse(readFileSync(p, "utf-8"));
   } catch (err) {
     throw new Error(`${p} is not valid JSON (${err.message}). Fix or delete it, then run 'mc-local init'.`);
   }
+  if (saved === null || typeof saved !== "object" || Array.isArray(saved)) {
+    throw new Error(`${p} must hold settings in { }, but it holds ${Array.isArray(saved) ? "a list" : JSON.stringify(saved)}. Fix or delete it, then run 'mc-local init'.`);
+  }
+  const cfg = { ...DEFAULT_CONFIG, ...saved };
+  for (const [key, [ok, wanted, fix]] of Object.entries(CONFIG_RULES)) {
+    if (ok(cfg[key])) continue;
+    if (replacing.includes(key)) { cfg[key] = DEFAULT_CONFIG[key]; continue; }
+    throw new Error(`${p}: "${key}" must be ${wanted}, but it is ${JSON.stringify(cfg[key])}. Set it again with '${fix}', or fix the file.`);
+  }
+  return cfg;
 }
 
+/** Written whole or not at all: a crash or full disk mid-write must not leave half a settings file. */
 function saveConfig(dir, cfg) {
-  writeFileSync(join(dir, "mc-local.json"), JSON.stringify(cfg, null, 2));
+  const p = join(dir, "mc-local.json");
+  const tmp = `${p}.${process.pid}.tmp`;
+  const text = JSON.stringify(cfg, null, 2);
+  try {
+    writeFileSync(tmp, text);
+    renameSync(tmp, p);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch {}
+    if (!["EPERM", "EACCES", "EBUSY"].includes(err.code)) throw err;
+    writeFileSync(p, text); // Windows: the file is held open (antivirus, an editor) — write it in place
+  }
 }
 
 function positiveInt(name, value, max, min = 1) {
@@ -384,7 +426,7 @@ async function installJava(dir, wanted, flags) {
 }
 
 async function fetchJava(dir, wanted, flags) {
-  const cfg = loadConfig(dir);
+  const cfg = loadConfig(dir, ["java"]);
   const feature = wanted || requiredJava(cfg.version) || 21;
   const os = adoptiumOs();
   const arch = ADOPTIUM_ARCH[process.arch];
@@ -515,7 +557,7 @@ function startShare(dir, port, isRunning) {
       if (m && !announced) {
         announced = true;
         tries = 0;
-        writeFileSync(shareFile(dir), m[1]);
+        try { writeFileSync(shareFile(dir), m[1]); } catch {} // only status and the menu read it; the line below still shows it
         say(`Friends anywhere can join:  ${m[1]}   (Multiplayer → Add Server; the address changes each start)`);
       }
     };
@@ -584,7 +626,7 @@ function portFree(port) {
 async function init(dir, flags, { quiet = false } = {}) {
   mkdirSync(dir, { recursive: true });
   const existed = existsSync(join(dir, "mc-local.json"));
-  const cfg = loadConfig(dir);
+  const cfg = loadConfig(dir, replacedBy(flags));
   saveConfig(dir, cfg);
   const eulaPath = join(dir, "eula.txt");
   if (!existsSync(eulaPath)) {
@@ -629,7 +671,7 @@ async function startServer(dir, flags) {
     console.log("Server is already running (pid " + readPid(dir) + ").");
     return;
   }
-  const cfg = applyFlags(dir, loadConfig(dir), flags);
+  const cfg = applyFlags(dir, loadConfig(dir, replacedBy(flags)), flags);
   if (!existsSync(join(dir, "server.jar"))) {
     throw new Error("No server.jar found. Run: mc-local install <type> <version>");
   }
@@ -998,7 +1040,7 @@ async function install(dir, type, version, flags) {
 }
 
 async function fetchJar(dir, type, target, flags, versionHint) {
-  const cfg = loadConfig(dir);
+  const cfg = loadConfig(dir, ["type", "version"]);
   const jarPath = join(dir, "server.jar");
   removeDeadParts(jarPath);
   const algo = ["sha256", "sha1", "md5"].find((a) => target[a]); // fabric publishes none: always downloaded (it's tiny)
@@ -1183,9 +1225,29 @@ function pruneAutoBackups(dir, keep) {
   }
 }
 
+/**
+ * Removes what a backup or restore that was killed left behind (a half-written backup-*.zip.part, a
+ * .restore-* staging folder): otherwise each one sits in the server folder for good, as large as the world.
+ * Only things untouched for a while are removed, so one that is still being written is left alone.
+ */
+function removeLeftovers(dir, pattern, olderThanMs) {
+  let names = [];
+  try { names = readdirSync(dir); } catch {}
+  for (const f of names) {
+    if (!pattern.test(f)) continue;
+    const st = statSync(join(dir, f), { throwIfNoEntry: false });
+    if (!st || Date.now() - st.mtimeMs < olderThanMs) continue;
+    try {
+      rmSync(join(dir, f), { recursive: true, force: true });
+      console.log(`Removed ${f}, left over from a ${f.startsWith(".restore-") ? "restore" : "backup"} that did not finish.`);
+    } catch {}
+  }
+}
+
 async function backup(dir, { auto = false } = {}) {
   const worlds = WORLDS.filter((w) => existsSync(join(dir, w)));
   if (!worlds.length) throw new Error("No world/ directory found.");
+  removeLeftovers(dir, /^backup-.*\.zip\.part$/, 15 * 60_000); // a backup in progress writes all the time
   let hold = null;
   if (isRunning(dir)) {
     hold = await sendControl(dir, { op: "save" }, 90_000, { hold: true });
@@ -1296,6 +1358,7 @@ async function restore(dir, file) {
   const archive = file ? resolve(dir, file) : listBackups(dir)[0]?.path;
   if (!archive) throw new Error("No backup-*.zip in this folder. Make one with 'mc-local backup', or pass the zip's path.");
   if (!existsSync(archive)) throw new Error(`${archive} not found`);
+  removeLeftovers(dir, /^\.restore-/, 60 * 60_000);
   const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
   // Names that are free right now: two restores in the same second must not collide (seen in the x100 stress).
   const free = (name) => { let n = name; for (let i = 2; existsSync(join(dir, n)); i++) n = `${name}-${i}`; return n; };
