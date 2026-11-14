@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, chmodSync, utimesSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, chmodSync, utimesSync, unlinkSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir, uptime } from "node:os";
 import { join } from "node:path";
@@ -284,6 +284,28 @@ test("install: a second install in the same folder waits its turn; a dead one's 
   const r = await mocked(["install", "paper", "latest", "--dir", dir]);
   assert.equal(r.code, 0, r.out + r.err);
   assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith(".part") || f === ".mc-local.install"), []);
+});
+
+test("install lock: an empty lock is one being written — waited for, never deleted; an old empty one is stale", async () => {
+  const dir = tmp();
+  const lock = join(dir, ".mc-local.install");
+  writeFileSync(lock, ""); // another install created it and has not written its pid yet
+  const env = { ...process.env, MOCK_FAULT: "", MC_LOCAL_RETRY_MS: "5", NODE_OPTIONS: `--import=${pathToFileURL(MOCK).href}` };
+  const s = startBg(["install", "paper", "latest", "--dir", dir], env);
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.equal(existsSync(lock), true, "the other install's lock was deleted:\n" + s.out);
+  assert.equal(existsSync(join(dir, "server.jar")), false, "installed while another install held the folder");
+  unlinkSync(lock); // the other install finished
+  assert.equal(await s.exited, 0, s.out);
+  assert.equal(existsSync(join(dir, "server.jar")), true);
+  assert.equal(existsSync(lock), false);
+
+  const dir2 = tmp(); // an empty lock nobody wrote for a long time: its writer was killed
+  writeFileSync(join(dir2, ".mc-local.install"), "");
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(join(dir2, ".mc-local.install"), old, old);
+  const r = await mocked(["install", "paper", "latest", "--dir", dir2]);
+  assert.equal(r.code, 0, r.out + r.err);
 });
 
 test("java: a download that can't be unpacked leaves the Java that worked in place", { skip: WIN && "the stand-in Java is a shell script" }, async () => {

@@ -57,7 +57,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.6.5 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.6.6 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -404,23 +404,41 @@ function findJavaBinary(root, depth = 0) {
 async function withInstallLock(dir, fn) {
   mkdirSync(dir, { recursive: true });
   const lock = join(dir, ".mc-local.install");
-  for (let attempt = 0; ; attempt++) {
+  // The lock is created first and its pid written a moment later, and another install may release it at any
+  // time: an empty lock is one being written (wait), a vanished one is free (try again). Only a lock whose
+  // process is gone, or one that stayed empty for 10 s (its writer was killed), is taken over.
+  const deadline = Date.now() + 15_000;
+  for (let takeovers = 0; ; ) {
     try {
       writeFileSync(lock, String(process.pid), { flag: "wx" });
       break;
     } catch (err) {
       if (err.code !== "EEXIST") throw new Error(`Can't write to ${dir}: ${err.message}`);
-      let alive = false;
-      const pid = parseInt(readFileSync(lock, { encoding: "utf-8", flag: "r" }).trim(), 10);
-      if (pid > 0 && pid !== process.pid) try { process.kill(pid, 0); alive = true; } catch (e) { alive = e.code === "EPERM"; }
-      if (alive || attempt >= 3) throw new Error(`Another install is already running in this folder (pid ${pid}). Wait for it to finish, then try again.`);
-      try { unlinkSync(lock); } catch {}
     }
+    let text, mtimeMs;
+    try {
+      text = readFileSync(lock, "utf-8").trim();
+      mtimeMs = statSync(lock).mtimeMs;
+    } catch (err) {
+      if (err.code === "ENOENT") continue; // released just now
+      throw new Error(`Can't read ${lock}: ${err.message}`);
+    }
+    const pid = /^\d+$/.test(text) ? Number(text) : null;
+    if (pid === null && Date.now() - mtimeMs < 10_000) {
+      if (Date.now() > deadline) throw new Error(`Another install is starting in this folder. Wait for it to finish, then try again.`);
+      await sleep(100);
+      continue;
+    }
+    let alive = false;
+    if (pid > 0 && pid !== process.pid) try { process.kill(pid, 0); alive = true; } catch (e) { alive = e.code === "EPERM"; }
+    if (alive || ++takeovers > 3) throw new Error(`Another install is already running in this folder (pid ${pid}). Wait for it to finish, then try again.`);
+    // Stale. Remove it only if it is still the same file: another install may have just replaced it with its own.
+    try { if (readFileSync(lock, "utf-8").trim() === text) unlinkSync(lock); } catch {}
   }
   try {
     return await fn();
   } finally {
-    try { unlinkSync(lock); } catch {}
+    try { if (readFileSync(lock, "utf-8").trim() === String(process.pid)) unlinkSync(lock); } catch {}
   }
 }
 
