@@ -62,7 +62,7 @@ test("stop sends POST /stop and shows the reply", { skip: !WIN && "Windows only"
 
 test("start on an online server says it's already online", { skip: !WIN && "Windows only" }, async () => {
   const r = await runBat(["1", "0"]);
-  assert.match(r.out, /already online/, r.all);
+  assert.match(r.out, /Server is already online!/, r.all); // the ! survives delayed expansion
 });
 
 test("server replies are shown as text, never run as commands", { skip: !WIN && "Windows only" }, async () => {
@@ -76,7 +76,8 @@ test("server replies are shown as text, never run as commands", { skip: !WIN && 
 test("the address of a server that came online is shown and copied as text, never run", { skip: !WIN && "Windows only" }, async () => {
   const r = await runBat(["1", "k0"], EVIL_ONLINE_TOKEN); // start, wait until online, a key for pause, exit
   assert.equal(r.code, 0, r.all);
-  assert.match(r.out, /SERVER IS ONLINE/, r.all);
+  assert.match(r.out, /SERVER IS ONLINE!/, r.all);
+  assert.match(r.out, /paste in MC!/, r.all);
   assert.match(r.out, /Address: x & echo PWNED>pwned3\.txt & rem/, r.all);
   assert.equal(existsSync(join(r.dir, "pwned3.txt")), false, r.all);
 });
