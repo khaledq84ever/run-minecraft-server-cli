@@ -3,14 +3,14 @@
 Paste this into an AI assistant to have it understand, continue or rebuild this project.
 
 ```text
-You are working on "run-minecraft-server-cli" (GitHub: kkkk3031-bit/run-minecraft-server-cli, MIT, v1.5.0).
+You are working on "run-minecraft-server-cli" (GitHub: khaledq84ever/run-minecraft-server-cli, MIT; the version is in package.json).
 It lets anyone run and control a Minecraft Java Edition server — one double-click or one command.
 
 ## What it is
 - mc-local.mjs — a single-file Node 22+ CLI with NO npm dependencies that runs a Minecraft server on your own PC
   (Windows, macOS, Linux). Commands: menu, init, install <paper|vanilla|fabric|purpur> <version|latest>,
   java [version], start, stop, restart, status, command <cmd>, backup, restore [zip].
-  Options: --dir, --java, --ram, --port, --backup-every <min>, --keep <n>, --force, --print-url.
+  Options: --dir, --java, --ram, --port, --share on|off, --backup-every <min>, --keep <n>, --force, --print-url.
 - Double-click launchers that open the interactive menu: Minecraft-Server.bat (Windows),
   Minecraft-Server.command (macOS), minecraft-server.sh (Linux); the server lives in ./server.
   Menu: [1] Start [2] Stop [3] Restart [4] Send command [5] Install/change version [6] Backup/restore
@@ -31,6 +31,15 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   never bundled (Mojang EULA).
 - start: this terminal becomes the console; Aikar's G1 JVM flags; refuses a taken port and RAM >= machine total;
   .mc-local.pid (a pid file older than the last boot is ignored).
+- Sharing: --share on (saved) opens a free bore.pub tunnel when the server is ready and prints
+  "Friends anywhere can join: bore.pub:NNNNN"; the pinned bore release is sha256-checked, unpacked beside its
+  target and moved in whole; the address lives in .mc-local.share while the server runs. The menu's first run
+  and [7] Settings ask about it.
+- Settings: mc-local.json is checked when read; a value of the wrong kind is named with the command that sets
+  it again, and that command still works while the saved value is bad. The file is written to a temp file and
+  renamed. Unknown options and extra positional arguments are errors.
+- Leftovers of killed runs are removed: backup-*.zip.part (15 min old), .restore-* (1 h old),
+  java/jre-N.new-<pid>, dead <file>.<pid>.part downloads; installs hold a per-folder lock (.mc-local.install).
 - Control link: 127.0.0.1 random port + random token in .mc-local.ctl (mode 600). stop/command/backup type into
   the console through it, so stop always saves the world (Windows too).
 - Backups: built-in zip writer (ZIP64, UTF-8 names, skips session.lock / locked files). Hot backup = save-off +
@@ -39,12 +48,17 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
 - restore: pure-Node zip reader; CRC check; only world*/ paths; inflation capped at each entry's declared size;
   unpacks to staging, swaps folders with rollback; old world kept as world.before-restore-*.
 - .bat security: every server-provided value and the menu choice is printed/compared with !var! (delayed
-  expansion), never %var% — with %var%, text containing & | < > would run as commands.
+  expansion), never %var% — with %var%, text containing & | < > would run as commands. Never pipe such a value either
+  ("echo !var!| clip" re-parses it in a second cmd): write it to a file and redirect. A literal ! is written ^^!.
+- ch-cli: options a command does not have, or without a value, are errors; ids copied from `list` with their …
+  work; non-JSON error replies are reported by HTTP status.
 
 ## Tests (all must stay green)
 - npm test — offline: fake Java (fake-java.cjs), mock CraftHost API, a --import fetch preload (flaky-fetch.mjs)
   that simulates broken downloads, Windows-only .bat tests.
 - npm run test:live — real downloads + real Paper boot (RUN_NETWORK_TESTS=1, RUN_BOOT_TEST=1, RUN_JAVA_DOWNLOAD_TEST=1).
+- npm run stress:install — offline install stress: 94 scenarios x100 over stand-in download hosts
+  (tests/helpers/mock-hosts.mjs, MOCK_FAULT modes). Never loop real downloads.
 - npm run stress — REAL menu stress: every menu command x100 against a real Paper server set up with the project's
   own install + java; on Windows the menu is opened through Minecraft-Server.bat.
 - CI (.github/workflows/test.yml): offline on ubuntu/windows/macos, Java download on all three, live boot.
@@ -55,12 +69,15 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
 - [5] install + [8] java x100: 100/100 on Windows, Linux and locally (v1.4.1+).
 - [1] start → console → stop x100: 100/100 locally (real Paper 1.21.1, project-installed Java 21).
 - Real bugs these tests found and fixed: split "Done (" line, a download dropping mid-file ("terminated"),
-  .bat injection via server replies and typed input.
+  .bat injection via server replies and typed input, and via the address piped to clip (reproduced on
+  windows-latest before the fix).
 
 ## How to work on it
 - Branch from main; small PRs; squash-merge only after Linux + Windows CI are green (macOS runners are often
   unavailable — say so in the PR when merging without them).
-- Bump the version in package.json AND USER_AGENT in mc-local.mjs.
+- Bump the version in package.json AND USER_AGENT in mc-local.mjs (a test checks they match).
+- A harness that drives the menu's first run must answer the share question that follows the install.
+- .bat tests start the file the way a double-click does: cmd /d /s /c ""<path>"" with windowsVerbatimArguments.
 - Keep mc-local.mjs one file, no dependencies; plain-English messages that say what happened and what to do.
 - Never commit server.jar, worlds, Java runtimes or tokens.
 ```

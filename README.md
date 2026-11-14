@@ -112,6 +112,8 @@ node mc-local.mjs command op Steve      # from ANY other terminal: type into the
 node mc-local.mjs backup                # .zip of every world — safe while running (flushes first)
 node mc-local.mjs restore               # put the newest backup back (or: restore backup-….zip)
 node mc-local.mjs init --backup-every 60 --keep 24   # automatic hourly backups while running, keep a day's worth
+node mc-local.mjs init --share on       # friends anywhere can join: start prints a bore.pub address (--share off to stop)
+node mc-local.mjs status                # running? version, port, join addresses, last backup
 node mc-local.mjs stop                  # saves the world, waits for exit
 node mc-local.mjs menu                  # the interactive menu
 ```
@@ -122,7 +124,8 @@ needs by itself (into `<folder>/java`) when none is set up; a Java you chose wit
 The server jar is always downloaded from its official source, never bundled (Mojang's EULA forbids redistributing it).
 
 Supported engines: **paper · vanilla · fabric · purpur**. Config lives in `mc-local.json`, created on `init`.
-`--ram`, `--port` and `--java` are saved there, so you only pass them once. Use `--dir <path>` (or `MC_LOCAL_DIR`)
+`--ram`, `--port`, `--java`, `--share`, `--backup-every` and `--keep` are saved there, so you only pass them once.
+If you edit the file by hand and a value is wrong, mc-local names the setting and the command that sets it again. Use `--dir <path>` (or `MC_LOCAL_DIR`)
 to manage a server in another folder, and `install <type> <ver> --print-url` to see the download link without downloading.
 Use `latest` as the version for the newest stable release (`install fabric latest`). Paper, vanilla and purpur jars are
 checksum-verified while streaming to disk, and `install` refuses to replace the jar of a running server. Running
@@ -138,6 +141,10 @@ re-download).
   files a running server keeps locked are skipped instead of failing the backup. Autosave is paused only while a
   backup is running and comes back on its own, even if the backup is interrupted. `restore` checks every file's CRC
   and only accepts `world*/` paths before touching anything, and keeps the replaced world as `world.before-restore-…`.
+- **Sharing (`--share on`)** opens a free [bore](https://github.com/ekzhang/bore) tunnel to `bore.pub` while the
+  server runs (the program is downloaded once into `<folder>/tools`, checksum-verified). Anyone who has the address
+  can try to join: keep `online-mode=true`, and for friends only type `whitelist on` and `whitelist add <name>`
+  in the console. The address changes each start; `status` and the menu show the current one.
 - `start` checks Java before booting: Minecraft 26.1+ needs **Java 25**, 1.20.5–1.21.x **Java 21**, 1.18–1.20.4
   **Java 17** — and tells you how to get it (`mc-local java`). It also refuses a port that's already taken.
 
@@ -158,8 +165,11 @@ menu through `Minecraft-Server.bat`, like a double-click).
 export CRAFTHOST_API=https://crafthost-production.up.railway.app
 node ch-cli.mjs login <email>            # prompts for the password (or set CRAFTHOST_PASSWORD)
 node ch-cli.mjs list                    # your servers + status
+node ch-cli.mjs status <server-id>       # details, live players/tps/RAM, join address
 node ch-cli.mjs start <server-id>        # the 8-char id prefix from `list` works
 node ch-cli.mjs stop <server-id>
+node ch-cli.mjs logs <server-id>         # live console + stats
+node ch-cli.mjs create <name> --type paper --version latest   # also --plan, --region
 node ch-cli.mjs delete <server-id>      # asks you to type the server's name (scripts: --yes)
 ```
 
