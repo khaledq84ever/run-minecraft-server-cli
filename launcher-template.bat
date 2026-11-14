@@ -35,6 +35,7 @@ if not defined _S1 set "_S1=offline"
 if not defined _S2 set "_S2=-"
 if not defined _S3 set "_S3=?"
 if not defined _S4 set "_S4=0/0"
+REM A literal exclamation mark is written ^^! here: delayed expansion would otherwise swallow it.
 REM Server replies are shown with !var!, never %var%: cmd re-parses %var% text, so a reply holding
 REM & | < > would run as a command on this PC. !var! prints it as plain text.
 echo    Status : !_S1!
@@ -67,7 +68,7 @@ if "!CHOICE!"=="0" exit /b
 echo  Invalid option. & timeout /t 2 /nobreak >nul & goto :menu
 
 :start
-if /i "!STATUS!"=="online" (echo  Server is already online! & timeout /t 2 /nobreak >nul & goto :menu)
+if /i "!STATUS!"=="online" (echo  Server is already online^^! & timeout /t 2 /nobreak >nul & goto :menu)
 echo  Starting your server...
 set "REPLY=" & for /f "usebackq delims=" %%A in (`curl -s -m 30 -X POST "%BASE%/api/launcher/%TOKEN%/start"`) do set "REPLY=%%A"
 if not defined REPLY set "REPLY=ERROR no reply from CraftHost"
@@ -89,9 +90,9 @@ if /i "!ST!"=="online" (
   del "%STATUS_FILE%" 2>nul
   echo.
   echo  ========================================
-  echo    SERVER IS ONLINE!
+  echo    SERVER IS ONLINE^^!
   echo    Address: !_A!
-  echo    Copied to clipboard - paste in MC!
+  echo    Copied to clipboard - paste in MC^^!
   echo  ========================================
   REM Copied through a file, not "echo !_A!| clip": each side of a pipe runs in a second cmd that parses
   REM the text again, so an address holding an ampersand would run as a command there.

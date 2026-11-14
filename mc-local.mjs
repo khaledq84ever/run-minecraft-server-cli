@@ -57,7 +57,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.6.4 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.6.5 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -149,9 +149,14 @@ function saveConfig(dir, cfg) {
   }
 }
 
+/** What the menu calls each setting: someone using the menu never typed a --flag. */
+const MENU_NAMES = { ram: "RAM", port: "Port", "backup-every": "Automatic backup minutes", keep: "Backups to keep", "java version": "Java version" };
 function positiveInt(name, value, max, min = 1) {
   const n = Number(value);
-  if (!Number.isInteger(n) || n < min || n > max) throw new Error(`--${name} must be a whole number between ${min} and ${max}`);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    const what = IN_MENU ? MENU_NAMES[name] : name === "java version" ? "The Java version" : `--${name}`;
+    throw new Error(`${what} must be a whole number between ${min} and ${max}`);
+  }
   return n;
 }
 
@@ -441,6 +446,10 @@ async function fetchJava(dir, wanted, flags) {
   if (flags["print-url"]) return console.log(pkg.link);
 
   const dest = join(dir, "java", `jre-${feature}`);
+  // Half-unpacked Javas of installs that were killed (~150 MB each). The install lock is ours, so none is in use.
+  try {
+    for (const f of readdirSync(join(dir, "java"))) if (/\.new-\d+$/.test(f)) rmSync(join(dir, "java", f), { recursive: true, force: true });
+  } catch {}
   const marker = join(dest, ".mc-local-release"); // the checksum of the release unpacked here
   const useJava = (bin, probe) => {
     cfg.java = relative(dir, bin).split("\\").join("/"); // relative: the folder can be moved

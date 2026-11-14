@@ -300,6 +300,7 @@ test("java: a download that can't be unpacked leaves the Java that worked in pla
   assert.equal(ok.code, 0, ok.out + ok.err);
   const java = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).java;
   assert.match(java, /^java\/jre-25\//);
+  mkdirSync(join(dir, "java", "jre-25.new-999999", "half"), { recursive: true }); // an install that was killed mid-unpack
   const bad = await mocked(["java", "25", "--dir", dir, "--force"], "java-bad-archive", { env });
   assert.equal(bad.code, 1, bad.out + bad.err);
   assert.match(bad.err, /Could not unpack the Java download/);
@@ -611,6 +612,15 @@ test("backup of a server it can't reach still works, with a warning", async () =
   const r = await run(["backup", dir]);
   assert.equal(r.code, 0, r.err);
   assert.match(r.err, /server is running/);
+});
+
+test("a wrong setting typed in the menu is explained in the menu's words, on the command line with the flag", async () => {
+  const dir = tmp();
+  const inMenu = await run(["init", dir, "--ram", "100"], { env: { ...process.env, MC_LOCAL_MENU: "1" } });
+  assert.match(inMenu.err, /^Error: RAM must be a whole number between 512 and/m);
+  assert.doesNotMatch(inMenu.err, /--ram/);
+  assert.match((await run(["init", dir, "--ram", "100"])).err, /^Error: --ram must be a whole number between 512 and/m);
+  assert.match((await run(["java", "x", "--dir", dir])).err, /^Error: The Java version must be a whole number between 1 and 99/m);
 });
 
 test("a corrupt mc-local.json gives a clear message, not a stack trace", async () => {
