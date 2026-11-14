@@ -119,7 +119,9 @@ for (const name of ["Minecraft Server (1)", "Tom & Jerry's 100% server!", "خا�
     const inputFile = join(dir, "..", "input.txt");
     writeFileSync(inputFile, "n\r\n7\r\n1536\r\n\r\n\r\n\r\n\r\n0\r\n"); // no first-run setup; RAM 1536; exit
     const stdin = openSync(inputFile, "r");
-    const child = spawn("cmd.exe", ["/d", "/c", join(dir, "Minecraft-Server.bat")], { stdio: [stdin, "pipe", "pipe"], cwd: dir });
+    // Started the way a double-click starts it: cmd /c ""<path>"". Plain `cmd /c <path>` is not that — cmd
+    // drops the quotes when the path holds & or ^ and then runs the pieces as separate commands.
+    const child = spawn("cmd.exe", ["/d", "/s", "/c", `""${join(dir, "Minecraft-Server.bat")}""`], { stdio: [stdin, "pipe", "pipe"], cwd: dir, windowsVerbatimArguments: true });
     let out = "";
     child.stdout.on("data", (d) => (out += d));
     child.stderr.on("data", (d) => (out += d));
