@@ -93,7 +93,11 @@ if /i "!ST!"=="online" (
   echo    Address: !_A!
   echo    Copied to clipboard - paste in MC!
   echo  ========================================
-  echo !_A!| clip
+  REM Copied through a file, not "echo !_A!| clip": each side of a pipe runs in a second cmd that parses
+  REM the text again, so an address holding an ampersand would run as a command there.
+  > "%STATUS_FILE%" echo(!_A!
+  clip < "%STATUS_FILE%"
+  del "%STATUS_FILE%" 2>nul
   echo.
   pause
   goto :menu

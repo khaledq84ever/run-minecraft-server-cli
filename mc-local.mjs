@@ -57,7 +57,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.6.3 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.6.4 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -1539,7 +1539,7 @@ async function menu(dir) {
     console.log(dim("  " + "─".repeat(50)));
     console.log(`  ${amber("[1]")} Start server          ${amber("[5]")} Install / change version`);
     console.log(`  ${amber("[2]")} Stop server           ${amber("[6]")} Back up / restore`);
-    console.log(`  ${amber("[3]")} Restart server        ${amber("[7]")} Settings (RAM, port, auto-backup)`);
+    console.log(`  ${amber("[3]")} Restart server        ${amber("[7]")} Settings (RAM, port, backups, sharing)`);
     console.log(`  ${amber("[4]")} Send a command        ${amber("[8]")} Get Java automatically`);
     console.log(`  ${amber("[9]")} Open server folder    ${amber("[0]")} Exit`);
     console.log(dim("  Running a server means you accept the Minecraft EULA: https://aka.ms/MinecraftEULA"));

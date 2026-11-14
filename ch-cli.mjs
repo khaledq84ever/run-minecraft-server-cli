@@ -116,8 +116,14 @@ async function api(method, path, body) {
   if (res.status === 401) {
     throw new Error(cfg.token ? "Session expired or revoked — run: ch-cli login <email>" : "Not logged in (run: ch-cli login <email>)");
   }
-  if (!res.ok && !data.ok)
-    throw new Error(data.error || data.raw || res.statusText);
+  if (!res.ok && !data.ok) {
+    if (data.error) throw new Error(data.error);
+    // Not the API's own JSON: a proxy's error page or a redirect. Name the status, not a page of HTML.
+    const http = `HTTP ${res.status}${res.statusText ? " " + res.statusText : ""}`;
+    const plain = (data.raw || "").trim();
+    const detail = plain && plain.length <= 200 && !/<\w+[^>]*>/.test(plain) ? `: ${plain}` : "";
+    throw new Error(`${BASE} answered ${http}${detail}${res.status >= 300 && res.status < 400 ? " (a redirect — is CRAFTHOST_API the API's address?)" : ""}`);
+  }
   return data;
 }
 
@@ -168,6 +174,8 @@ async function listServers() {
 
 /** Finds a server by full id or by the id prefix `list` prints. */
 async function findServer(id) {
+  if (!id) throw new Error("Missing server id (see: ch-cli list)");
+  id = id.replace(/(…|\.{3})$/, ""); // copied from `list`, which prints "1111aaaa…"
   if (!id) throw new Error("Missing server id (see: ch-cli list)");
   const list = await api("GET", "/servers");
   const matches = (list.servers || []).filter((x) => x.id.startsWith(id));
@@ -306,7 +314,23 @@ for (let i = 2; i < process.argv.length; i++) {
 }
 args._ = positional;
 
-const cmd = positional[0] || "help";
+const cmd = args.help === true ? "help" : positional[0] || "help";
+
+// An option this command doesn't have is a mistake to report: `create x --tyep vanilla` used to make a
+// paper server without a word.
+const OPTIONS = { create: ["type", "version", "plan", "region"], delete: ["yes"] };
+for (const [name, value] of Object.entries(args)) {
+  if (name === "_" || name === "help") continue;
+  const allowed = OPTIONS[cmd] || [];
+  if (!allowed.includes(name)) {
+    console.error(`Error: unknown option --${name}${allowed.length ? ` for '${cmd}' (it takes: ${allowed.map((o) => "--" + o).join(", ")})` : ` ('${cmd}' takes no options)`}`);
+    process.exit(2);
+  }
+  if (!BOOLEAN_FLAGS.has(name) && (value === true || value === "")) {
+    console.error(`Error: --${name} needs a value, e.g. --${name} ${{ type: "paper", version: "1.21.1", plan: "free", region: "eu" }[name]}`);
+    process.exit(2);
+  }
+}
 
 try {
   switch (cmd) {

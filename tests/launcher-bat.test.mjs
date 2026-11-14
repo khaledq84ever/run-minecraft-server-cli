@@ -7,7 +7,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, openSync, closeSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startMock, TOKEN, EVIL_TOKEN } from "./helpers/mock-crafthost.mjs";
+import { startMock, TOKEN, EVIL_TOKEN, EVIL_ONLINE_TOKEN } from "./helpers/mock-crafthost.mjs";
 
 const WIN = process.platform === "win32";
 const TEMPLATE = fileURLToPath(new URL("../launcher-template.bat", import.meta.url));
@@ -71,6 +71,14 @@ test("server replies are shown as text, never run as commands", { skip: !WIN && 
   assert.equal(existsSync(join(r.dir, "pwned.txt")) || existsSync(join(r.dir, "pwned2.txt")), false, r.all);
   assert.match(r.out, /Address: x & echo PWNED>pwned\.txt \| echo PWNED2>pwned2\.txt %PATH%/, r.all);
   assert.match(r.out, /OK x & echo PWNED/, r.all);
+});
+
+test("the address of a server that came online is shown and copied as text, never run", { skip: !WIN && "Windows only" }, async () => {
+  const r = await runBat(["1", "k0"], EVIL_ONLINE_TOKEN); // start, wait until online, a key for pause, exit
+  assert.equal(r.code, 0, r.all);
+  assert.match(r.out, /SERVER IS ONLINE/, r.all);
+  assert.match(r.out, /Address: x & echo PWNED>pwned3\.txt & rem/, r.all);
+  assert.equal(existsSync(join(r.dir, "pwned3.txt")), false, r.all);
 });
 
 test("typing quotes or & at the menu prompt neither crashes nor runs anything", { skip: !WIN && "Windows only" }, async () => {

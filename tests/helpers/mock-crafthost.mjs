@@ -7,6 +7,9 @@ export const TOKEN = "a".repeat(48);
 /** A token whose replies are full of cmd.exe metacharacters, as a compromised or buggy server might send. */
 export const EVIL_TOKEN = "e".repeat(48);
 export const EVIL = "x & echo PWNED>pwned.txt | echo PWNED2>pwned2.txt %PATH% ^& <nul";
+/** A token whose server goes online at a hostile "address" (the line the launcher copies to the clipboard). */
+export const EVIL_ONLINE_TOKEN = "f".repeat(48);
+export const EVIL_ADDRESS = "x & echo PWNED>pwned3.txt & rem ";
 export const SERVERS = [
   { id: "1111aaaa-0000-4000-8000-000000000001", name: "survival", type: "paper", version: "1.21.1", status: "online",
     plan_name: "free", ram_mb: 2048, port: 25565, max_players: 20, motd: "hi", is_public: true,
@@ -43,6 +46,11 @@ export async function startMock() {
         if (launcher[1] === EVIL_TOKEN) {
           if (launcher[2] === "status") return text(200, `offline ${EVIL}\r\n${EVIL}\r\n${EVIL}\r\n${EVIL}\r\n`);
           return text(200, `OK ${EVIL}`);
+        }
+        if (launcher[1] === EVIL_ONLINE_TOKEN) {
+          if (launcher[2] !== "status") return text(200, "OK starting");
+          const polls = requests.filter((q) => q.path === url.pathname).length; // this request included
+          return text(200, polls === 1 ? "offline\r\n-\r\npaper 1.21.1\r\n0/20\r\n" : `online\r\n${EVIL_ADDRESS}\r\npaper 1.21.1\r\n0/20\r\n`);
         }
         if (launcher[1] !== TOKEN) return text(404, "ERROR unknown token");
         if (launcher[2] === "status") return text(200, "online\r\namber-creeper.joinmc.link\r\npaper 1.21.1\r\n2/20\r\n");

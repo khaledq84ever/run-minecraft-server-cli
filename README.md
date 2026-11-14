@@ -87,7 +87,7 @@ Works the same on **Windows, macOS and Linux**. Download this repo (Code → Dow
   ──────────────────────────────────────────────────
   [1] Start server          [5] Install / change version
   [2] Stop server           [6] Back up / restore
-  [3] Restart server        [7] Settings (RAM, port, auto-backup)
+  [3] Restart server        [7] Settings (RAM, port, backups, sharing)
   [4] Send a command        [8] Get Java automatically
   [9] Open server folder    [0] Exit
 ```
