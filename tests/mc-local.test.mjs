@@ -394,6 +394,42 @@ test("--share on: an address left behind by a killed run is not shown as the cur
   assert.equal(await s.exited, 0);
 });
 
+test("a hand-edited mc-local.json with a wrong value is named with its fix, not a raw error", async () => {
+  const cases = [
+    ['{"port":"abc"}', /"port" must be a whole number between 1 and 65535, but it is "abc".*init --port/],
+    ['{"port":70000}', /"port" must be.*but it is 70000/],
+    ['{"ram_mb":"2G"}', /"ram_mb" must be a whole number of MB.*but it is "2G".*init --ram/],
+    ['{"java":5}', /"java" must be the path of the java program.*mc-local java/],
+    ['{"type":"spigot"}', /"type" must be one of paper, vanilla, fabric, purpur.*mc-local install/],
+    ['{"share":"yes"}', /"share" must be true or false.*--share on\|off/],
+    ["[]", /must hold settings in \{ \}, but it holds a list/],
+    ["null", /must hold settings in \{ \}, but it holds null/],
+  ];
+  for (const [text, message] of cases) {
+    const dir = tmp();
+    writeFileSync(join(dir, "mc-local.json"), text);
+    writeFileSync(join(dir, "server.jar"), "x");
+    for (const command of ["status", "start"]) {
+      const r = await run([command, "--dir", dir]);
+      assert.equal(r.code, 1, `${command} ${text}: ${r.out}${r.err}`);
+      assert.match(r.err, message, `${command} ${text}`);
+      assert.doesNotMatch(r.out + r.err, /options\.port|argument must be|getting it automatically|TypeError/, `${command} ${text}`);
+    }
+  }
+});
+
+test("a wrong saved value can be repaired with the flag that sets it", async () => {
+  const dir = tmp();
+  writeFileSync(join(dir, "mc-local.json"), '{"port":"abc","ram_mb":2048}');
+  const r = await run(["init", dir, "--port", "25570"]);
+  assert.equal(r.code, 0, r.err);
+  const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  assert.equal(cfg.port, 25570);
+  assert.equal(cfg.ram_mb, 2048, "the other settings are kept");
+  assert.equal(readdirSync(dir).some((f) => f.endsWith(".tmp")), false, "no temporary settings file left behind");
+  assert.equal((await run(["status", "--dir", dir])).code, 0);
+});
+
 test("a server that quits before it is ready is reported as a failure", async () => {
   const { dir } = await fakeServer();
   const r = await run(["start", dir], { env: { ...process.env, FAKE_JAVA_CRASH: "1" } });
@@ -781,6 +817,27 @@ test("two restores in the same second both work (set-aside names never collide)"
   const kept = readdirSync(dir).filter((f) => /^world_nether\.before-restore-.*-2$/.test(f));
   assert.equal(kept.length, 1, "the replaced nether was kept under a -2 name");
   assert.equal(readFileSync(join(dir, kept[0], "level.dat"), "utf-8"), "mine-world_nether");
+});
+
+test("backup and restore clear what a killed run left behind, but not one still in progress", async () => {
+  const dir = tmp();
+  mkdirSync(join(dir, "world"));
+  writeFileSync(join(dir, "world", "level.dat"), "v1");
+  const old = new Date(Date.now() - 2 * 3600_000);
+  writeFileSync(join(dir, "backup-2026-01-01T00-00-00.zip.part"), "half");
+  utimesSync(join(dir, "backup-2026-01-01T00-00-00.zip.part"), old, old);
+  writeFileSync(join(dir, "backup-auto-2026-01-02T00-00-00.zip.part"), "being written right now");
+  mkdirSync(join(dir, ".restore-2026-01-01T00-00-00", "world"), { recursive: true });
+  utimesSync(join(dir, ".restore-2026-01-01T00-00-00"), old, old);
+  const b = await run(["backup", "--dir", dir]);
+  assert.equal(b.code, 0, b.err);
+  assert.match(b.out, /Removed backup-2026-01-01T00-00-00\.zip\.part, left over from a backup/);
+  assert.equal(existsSync(join(dir, "backup-2026-01-01T00-00-00.zip.part")), false);
+  assert.equal(existsSync(join(dir, "backup-auto-2026-01-02T00-00-00.zip.part")), true, "a fresh part file belongs to a running backup");
+  const r = await run(["restore", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Removed \.restore-2026-01-01T00-00-00, left over from a restore/);
+  assert.equal(readdirSync(dir).some((f) => f.startsWith(".restore-")), false);
 });
 
 test("restore refuses while the server runs, and without a backup", async () => {
