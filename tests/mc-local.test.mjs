@@ -716,6 +716,37 @@ test("a new folder defaults to the newest Minecraft and asks once to set it up",
   assert.equal((out.match(/Set up the newest/g) || []).length, 1, "asked once");
 });
 
+test("menu [5]: the server type can be typed by name; a wrong answer installs nothing (it used to install Paper)", async () => {
+  const dir = tmp();
+  await run(["init", dir, "--java", fakeJava(dir)]);
+  const env = { ...process.env, MOCK_FAULT: "", MC_LOCAL_RETRY_MS: "5", NODE_OPTIONS: `--import=${pathToFileURL(MOCK).href}` };
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"], env });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+  await waitFor(() => out, /\[Y\/n\]/);
+  menu.stdin.write("n\n");
+  for (const wrong of ["x", "0", "9"]) {
+    await waitFor(() => out, /Choose/);
+    out = "";
+    menu.stdin.write(`5\n${wrong}\n`);
+    await waitFor(() => out, /Not a valid choice — type 1-4 or a name/);
+    assert.equal(existsSync(join(dir, "server.jar")), false, `'${wrong}' installed something`);
+    menu.stdin.write("\n");
+  }
+  await waitFor(() => out, /Choose/);
+  out = "";
+  menu.stdin.write("5\nFabric\n\n");
+  await waitFor(() => out, /Press Enter to return/, 30000);
+  assert.match(out, /Downloading fabric 26\.3/);
+  menu.stdin.write("\n0\n");
+  assert.equal(await exited, 0, out);
+  } finally { menu.kill(); } // a failed step must not leave the menu running (it holds the test run open)
+  assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).type, "fabric");
+});
+
 test("menu exits cleanly when its input closes", async () => {
   const menu = spawn(process.execPath, [CLI, "menu", "--dir", join(tmp(), "s")], { stdio: ["pipe", "pipe", "pipe"] });
   const exited = new Promise((ok) => menu.on("exit", ok));

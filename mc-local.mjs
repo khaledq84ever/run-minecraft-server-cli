@@ -57,7 +57,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.6.8 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.6.9 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -1594,9 +1594,11 @@ async function menu(dir) {
       case "5": {
         if (running) { console.log("  Stop the server first ([2])."); break; }
         SERVER_TYPES.forEach((t, i) => console.log(`  ${amber(`[${i + 1}]`)} ${t}${t === "paper" ? dim("  (recommended: fast, supports plugins)") : t === "fabric" ? dim("  (mods)") : ""}`));
-        const t = await askLine(`\n  Server type [1]: `);
-        const type = SERVER_TYPES[(Number(t) || 1) - 1];
-        if (!type) { console.log(red("  Not a valid choice.")); break; }
+        const t = (await askLine(`\n  Server type [1]: `)).toLowerCase();
+        // Enter = paper; else its number or its name. Anything else used to fall back to paper, so typing
+        // "fabric" quietly installed Paper.
+        const type = !t ? SERVER_TYPES[0] : /^\d+$/.test(t) ? SERVER_TYPES[Number(t) - 1] : SERVER_TYPES.find((x) => x === t);
+        if (!type) { console.log(red(`  Not a valid choice — type 1-${SERVER_TYPES.length} or a name (${SERVER_TYPES.join(", ")}).`)); break; }
         const ver = (await askLine("  Minecraft version (Enter = the newest, or e.g. 1.21.11): ")) || "latest";
         if ((await run("install", type, ver)) === 0) await offerJava(loadConfig(dir));
         break;
