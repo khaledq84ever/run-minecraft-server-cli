@@ -308,6 +308,35 @@ test("install lock: an empty lock is one being written — waited for, never del
   assert.equal(r.code, 0, r.out + r.err);
 });
 
+test("java: won't replace the Java the running server uses; another version installs fine", { skip: WIN && "the stand-in Java is a shell script" }, async () => {
+  const { dir } = await fakeServer();
+  const bin = join(dir, "java", "jre-25", "bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "java"), readFileSync(join(dir, "fake-java"))); // the server-capable stand-in, now inside java/
+  chmodSync(join(bin, "java"), 0o755);
+  const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ ...cfg, java: "java/jre-25/bin/java" }));
+  const pack = tmp(); // what the mocked Adoptium hands out
+  mkdirSync(join(pack, "jdk-x", "bin"), { recursive: true });
+  writeFileSync(join(pack, "jdk-x", "bin", "java"), `#!/bin/sh\necho 'openjdk version "21.0.5"' >&2\n`);
+  chmodSync(join(pack, "jdk-x", "bin", "java"), 0o755);
+  execFileSync("tar", ["-czf", join(pack, "jre.tgz"), "-C", pack, "jdk-x"]);
+  const s = startBg(["start", "--dir", dir]);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    await waitFor(() => (existsSync(join(dir, ".mc-local.ctl")) ? "ctl" : ""), /ctl/);
+    const same = await mocked(["java", "25", "--force", "--dir", dir], "", { env: { MOCK_JAVA_TGZ: join(pack, "jre.tgz") } });
+    assert.equal(same.code, 1, same.out + same.err);
+    assert.match(same.err, /Stop the server first \(mc-local stop\) — it is running from this Java \(java\/jre-25\)/);
+    assert.equal(existsSync(join(bin, "java")), true, "the running Java was deleted");
+    const other = await mocked(["java", "21", "--dir", dir], "", { env: { MOCK_JAVA_TGZ: join(pack, "jre.tgz") } });
+    assert.equal(other.code, 0, other.out + other.err); // a different Java is not in use
+  } finally {
+    await run(["stop", "--dir", dir]);
+    s.proc.kill();
+  }
+});
+
 test("java: a download that can't be unpacked leaves the Java that worked in place", { skip: WIN && "the stand-in Java is a shell script" }, async () => {
   const base = tmp();
   const bin = join(base, "pack", "jdk-fake-jre", "bin");
