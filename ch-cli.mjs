@@ -141,16 +141,21 @@ async function login(email, password) {
     body: JSON.stringify({ email, password }),
     redirect: "manual",
   });
-  const setCookie = res.headers.get("set-cookie");
-  if (!setCookie) {
-    const text = await res.text();
-    let message = text;
-    try { message = JSON.parse(text).error || text; } catch {}
-    throw new Error(message || `Login failed (HTTP ${res.status})`);
+  const text = await res.text();
+  let body = null;
+  try { body = JSON.parse(text); } catch {}
+  // Decide on the status, not on "a cookie came back": a proxy in front (Cloudflare's __cf_bm…) adds
+  // cookies to a wrong-password reply too.
+  if (!res.ok) {
+    const plain = text.trim();
+    throw new Error(body?.error || (plain && plain.length <= 200 && !/<\w+[^>]*>/.test(plain) ? plain : `Login failed (HTTP ${res.status})`));
   }
-  const m = setCookie.match(/token=([^;]+)/);
-  if (!m) throw new Error("No token in response");
-  save({ token: m[1], email });
+  // The cookie named exactly "token" (not csrftoken=, refresh_token=…); the API also returns it in the body,
+  // which survives a proxy that drops Set-Cookie.
+  const token = res.headers.getSetCookie().map((c) => /^\s*token=([^;]+)/.exec(c)?.[1]).find(Boolean) ||
+    (typeof body?.token === "string" && body.token ? body.token : null);
+  if (!token) throw new Error(`${BASE} accepted the login but sent no session token — is CRAFTHOST_API the API's address?`);
+  save({ token, email });
   console.log("Logged in as", email);
 }
 
@@ -228,12 +233,18 @@ async function tailLogs(id) {
   ws.addEventListener("message", (ev) => {
     let msg;
     try { msg = JSON.parse(String(ev.data)); } catch { return; }
+    if (!msg || typeof msg !== "object") return; // "null" or a bare number parses too
     if (msg.type === "log") console.log(msg.line);
     else if (msg.type === "dropped") console.log(`[console] ${msg.n} lines skipped (slow connection)`);
-    else if (msg.type === "stats")
-      console.log(
-        `[stats] ${msg.stats.players ?? "?"} players · ${msg.stats.tps?.toFixed(1) ?? "?"} tps · ${msg.stats.ram_used != null ? Math.round(msg.stats.ram_used / 1024) : "?"}GB RAM`
-      );
+    else if (msg.type === "stats") {
+      // ram_used is in MB, as in `status` (dividing by 1024 showed a 400 MB server as "0GB"). A field that is
+      // missing or not a number prints "?" instead of throwing, which would end the stream.
+      const st = msg.stats || {};
+      const num = (v) => (v === null || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
+      const players = num(st.players), tps = num(st.tps), ram = num(st.ram_used), max = num(st.ram_max);
+      console.log(`[stats] ${players ?? "?"} players · ${tps?.toFixed(1) ?? "?"} tps · ` +
+        `${ram != null ? `${Math.round(ram)}MB${max ? ` / ${Math.round(max)}MB` : ""}` : "?"} RAM`);
+    }
   });
   // 1000 = closed normally, 1005 = no code given. Anything else is the server ending the stream with an
   // error (a revoked session, not your server…): say so and exit 1, or a script would think it worked.
