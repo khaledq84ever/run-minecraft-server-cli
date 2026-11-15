@@ -57,7 +57,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.6.10 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.6.11 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -483,6 +483,13 @@ async function fetchJava(dir, wanted, flags) {
     } // broken install: download it again below
   }
 
+  // Replacing the Java the server is running from deletes it under the running JVM: on Windows the files in use
+  // can't be deleted, so it stops halfway and leaves a half-deleted Java for the next start.
+  const current = javaPath(dir, cfg.java); // a bare "java" (from PATH) is never this folder's
+  const inUse = isAbsolute(current) ? relative(dest, current) : "..";
+  if (inUse && !inUse.startsWith("..") && !isAbsolute(inUse) && isRunning(dir)) {
+    throw new Error(`Stop the server first (${hint("[2]", "mc-local stop")}) — it is running from this Java (${relative(dir, dest)}).`);
+  }
   const archive = join(dir, pkg.name.replace(/[^\w.+-]/g, "_"));
   console.log(`Downloading Java ${feature} (${releases[0].release_name}, ${os} ${arch}, ${(pkg.size / 1048576).toFixed(0)} MB)…`);
   await download(pkg.link, archive, { sha256: pkg.checksum }, "Java download");
