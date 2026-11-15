@@ -240,6 +240,38 @@ test("a proxy's error page or a redirect is reported by its status, not as a pag
   } finally { proxy.close(); }
 });
 
+test("login keeps the cookie named exactly 'token' and ignores a proxy's cookies", async () => {
+  const api = createServer((req, res) => {
+    const reply = (code, obj, cookies) => { res.writeHead(code, { "content-type": "application/json", ...(cookies && { "set-cookie": cookies }) }); res.end(JSON.stringify(obj)); };
+    if (req.url.startsWith("/badpw")) return reply(401, { error: "Invalid credentials" }, "__cf_bm=abc; path=/; HttpOnly"); // Cloudflare adds this to every reply
+    if (req.url.startsWith("/decoy")) return reply(200, { ok: true }, ["csrftoken=WRONG; path=/", "token=RIGHT; path=/; HttpOnly"]);
+    if (req.url.startsWith("/bodyonly")) return reply(200, { token: "FROMBODY" }); // a proxy dropped Set-Cookie
+    return reply(200, { ok: true }, "__cf_bm=abc; path=/");
+  });
+  await new Promise((ok) => api.listen(0, "127.0.0.1", ok));
+  const login = (path) => {
+    home = mkdtempSync(join(tmpdir(), "chcli-"));
+    return new Promise((ok) => execFile(process.execPath, [CLI, "login", "a@b.c", "pw"], {
+      env: { ...process.env, CRAFTHOST_API: `http://127.0.0.1:${api.address().port}${path}`, HOME: home, USERPROFILE: home }, timeout: 15000,
+    }, (e, out, err) => ok({ code: e ? e.code : 0, out, err })));
+  };
+  const saved = () => JSON.parse(readFileSync(join(home, ".crafthost-cli.json"), "utf-8")).token;
+  try {
+    const bad = await login("/badpw");
+    assert.equal(bad.code, 1);
+    assert.match(bad.err, /^Error: Invalid credentials$/m);
+    const decoy = await login("/decoy");
+    assert.equal(decoy.code, 0, decoy.err);
+    assert.equal(saved(), "RIGHT");
+    const body = await login("/bodyonly");
+    assert.equal(body.code, 0, body.err);
+    assert.equal(saved(), "FROMBODY");
+    const none = await login("/none");
+    assert.equal(none.code, 1);
+    assert.match(none.err, /accepted the login but sent no session token/);
+  } finally { api.close(); }
+});
+
 test("unknown command is an error", async () => {
   const r = await run("detele", "x");
   assert.equal(r.code, 2);
@@ -259,7 +291,9 @@ test("logs streams log lines and stats over the WebSocket", async () => {
   const r = await run("logs", "1111aaaa");
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /\[Server\] Done \(3\.2s\)!/);
-  assert.match(r.out, /\[stats\] 2 players · 20\.0 tps · 2GB RAM/);
+  assert.match(r.out, /\[stats\] 2 players · 20\.0 tps · 412MB \/ 2048MB RAM/); // MB, as `status` shows it (not "0GB")
+  assert.match(r.out, /\[stats\] \? players · \? tps · \? RAM/, "a stats message without stats does not crash the stream");
+  assert.match(r.out, /\[stats\] 3 players · \? tps · \? RAM/);
   const ws = mock.requests.find((q) => q.method === "WS");
   assert.equal(ws.path, `/ws/servers/${SERVERS[0].id}/logs`);
   assert.equal(ws.token, null, "the token is not in the URL (URLs land in logs)");

@@ -97,7 +97,11 @@ export async function startMock() {
       return socket.end(Buffer.concat([Buffer.from([0x88, 2 + reason.length, 0x0f, 0xa0]), reason])); // close 4000
     }
     socket.write(wsFrame(JSON.stringify({ type: "log", line: "[Server] Done (3.2s)!" })));
-    socket.write(wsFrame(JSON.stringify({ type: "stats", stats: { players: 2, tps: 19.96, ram_used: 2048 } })));
+    // ram_used/ram_max are MB, like CraftHost's getStats (RSS kB / 1024)
+    socket.write(wsFrame(JSON.stringify({ type: "stats", stats: { players: 2, tps: 19.96, ram_used: 412, ram_max: 2048 } })));
+    socket.write(wsFrame(JSON.stringify({ type: "stats" }))); // malformed: no stats at all
+    socket.write(wsFrame("null"));
+    socket.write(wsFrame(JSON.stringify({ type: "stats", stats: { players: "3", tps: "n/a", ram_used: null } })));
     socket.end(Buffer.from([0x88, 0x00])); // close frame
   });
 
