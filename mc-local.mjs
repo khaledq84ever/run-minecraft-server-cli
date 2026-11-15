@@ -57,7 +57,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.6.9 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.6.10 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -531,6 +531,8 @@ const BORE_ASSETS = {
   "linux-arm": ["armv7-unknown-linux-musleabihf.tar.gz", "d8c93e3c3d3da043bb9aa19fee1359f2160f5e9d4a146d69995e97307ce9067e"],
 };
 const shareFile = (dir) => join(dir, ".mc-local.share");
+/** The public address, or null. The tunnel deletes the file whenever it reconnects, so it can vanish between a check and the read. */
+const readShare = (dir) => { try { return readFileSync(shareFile(dir), "utf-8").trim() || null; } catch { return null; } };
 
 /** Path of the bore program in <dir>/tools, downloading the pinned, checksum-verified release the first time. */
 async function ensureBore(dir) {
@@ -870,7 +872,7 @@ function serverStatus(dir) {
   if (running) {
     const lan = lanAddress();
     console.log(`Join:      localhost:${cfg.port}${lan ? `  (same network: ${lan}:${cfg.port})` : ""}`);
-    const shared = existsSync(shareFile(dir)) ? readFileSync(shareFile(dir), "utf-8").trim() : null;
+    const shared = readShare(dir);
     console.log(`Internet:  ${shared ? `${shared}  (friends anywhere)` : cfg.share ? "connecting…" : "off (--share on)"}`);
   }
 }
@@ -1320,7 +1322,7 @@ function readZipIndex(fd) {
   const tailLen = Math.min(size, 65_557); // EOCD (22) + max comment (65535)
   const tail = read(size - tailLen, tailLen);
   const eocd = tail.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
-  if (eocd < 0) throw new Error("not a zip file (no end-of-archive record)");
+  if (eocd < 0) throw new Error("it is not a zip file, or it was cut off (copied or downloaded only in part)");
   let count = tail.readUInt16LE(eocd + 10);
   let cdSize = tail.readUInt32LE(eocd + 12);
   let cdStart = tail.readUInt32LE(eocd + 16);
@@ -1419,7 +1421,10 @@ async function restore(dir, file) {
     if (!restored.size) throw new Error("the backup has no world folders");
   } catch (err) {
     rmSync(staging, { recursive: true, force: true });
-    throw new Error(`Can't restore ${basename(archive)}: ${err.message}. Nothing was changed.`);
+    // A damaged index makes the reads above land outside the file: Node then says "offset is out of range" or
+    // "outside buffer bounds", which tells nobody what is wrong. (Disk errors keep their own message.)
+    const why = err instanceof RangeError ? "the backup is damaged (its index points outside the file)" : err.message;
+    throw new Error(`Can't restore ${basename(archive)}: ${why}. Nothing was changed.`);
   } finally {
     closeSync(fd);
   }
@@ -1559,7 +1564,7 @@ async function menu(dir) {
     console.log(`  Java   : ${cfg.java}${problem ? red(`  ✗ needs Java ${problem.need || "?"} — choose [8]`) : hasJar ? green("  ✓") : ""}`);
     if (running) {
       console.log(`  Join   : ${amber(`localhost:${cfg.port}`)}${lan ? dim(`   same Wi-Fi/LAN: ${lan}:${cfg.port}`) : ""}`);
-      const shared = existsSync(shareFile(dir)) ? readFileSync(shareFile(dir), "utf-8").trim() : null;
+      const shared = readShare(dir);
       if (shared) console.log(`  Friends: ${amber(shared)}${dim("   anywhere in the world (Multiplayer → Add Server)")}`);
       else console.log(dim(`           friends anywhere: ${cfg.share ? "tunnel connecting…" : "turn on sharing in [7] Settings"}`));
     }
