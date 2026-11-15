@@ -826,6 +826,29 @@ test("restore of a damaged backup changes nothing", async () => {
   assert.equal(readFileSync(join(dir, "world", "level.dat"), "utf-8"), "current");
 });
 
+test("restore of a cut-off backup or a damaged index says so in words, not Node's buffer errors", async () => {
+  const dir = tmp();
+  mkdirSync(join(dir, "world"));
+  writeFileSync(join(dir, "world", "level.dat"), "x".repeat(5000));
+  await run(["backup", dir]);
+  const good = readFileSync(join(dir, readdirSync(dir).find((f) => f.endsWith(".zip"))));
+  const eocd = good.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  const damaged = {
+    "cut off": good.subarray(0, good.length - 30),
+    "index start": (() => { const b = Buffer.from(good); b.writeUInt32LE(0x7ffffff0, eocd + 16); return b; })(),
+    "entry count": (() => { const b = Buffer.from(good); b.writeUInt16LE(500, eocd + 10); return b; })(),
+  };
+  writeFileSync(join(dir, "world", "level.dat"), "current");
+  for (const [what, bytes] of Object.entries(damaged)) {
+    writeFileSync(join(dir, "bad.zip"), bytes);
+    const r = await run(["restore", "bad.zip", "--dir", dir]);
+    assert.equal(r.code, 1, what);
+    assert.match(r.err, what === "cut off" ? /not a zip file, or it was cut off/ : /the backup is damaged \(its index points outside the file\)\. Nothing was changed/, what);
+    assert.doesNotMatch(r.err, /out of range|buffer bounds/, what);
+    assert.equal(readFileSync(join(dir, "world", "level.dat"), "utf-8"), "current", what);
+  }
+});
+
 test("restore refuses a deflated entry that unpacks past its stated size (zip bomb)", async () => {
   const { deflateRawSync, crc32 } = await import("node:zlib");
   const dir = tmp();
