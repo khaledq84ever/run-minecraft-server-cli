@@ -522,6 +522,7 @@ test("start → console → command → stop → restart cycle (fake java)", asy
   assert.equal(cmd.code, 0, cmd.err);
   await waitFor(() => s.out, /got: op Steve/);
 
+
   const stop = await run(["stop", dir]);
   assert.equal(stop.code, 0, stop.err);
   assert.match(stop.out, /Server stopped\./);
@@ -535,6 +536,25 @@ test("start → console → command → stop → restart cycle (fake java)", asy
   await waitFor(() => again.out, /Done \(/);
   assert.equal((await run(["stop", dir])).code, 0);
   assert.equal(await again.exited, 0);
+});
+
+test("a command too long for the console link is named, and one under the limit still goes through", async () => {
+  const { dir } = await fakeServer();
+  const s = startBg(["start", dir]);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    const huge = await run(["command", "say", "x".repeat(20_000), "--dir", dir]);
+    assert.equal(huge.code, 1);
+    assert.match(huge.err, /too long \(20004 characters/);
+    assert.doesNotMatch(huge.err, /older mc-local/);
+    const long = await run(["command", "say", "y".repeat(16_000), "--dir", dir]);
+    assert.equal(long.code, 0, long.err);
+    await waitFor(() => s.out, /got: say y{16000}/);
+  } finally {
+    await run(["stop", dir]);
+    s.proc.kill();
+    await s.exited;
+  }
 });
 
 test("the console link rejects a wrong token", async () => {
@@ -825,7 +845,7 @@ test("restore puts the newest backup back and keeps the current world aside", as
 });
 
 test("restore refuses archives that try to escape or touch non-world files", async () => {
-  for (const name of ["world/../server.jar", "../evil.txt", "/etc/evil", "C:/evil", "world\\..\\x", "server.jar", "plugins/x.jar"]) {
+  for (const name of ["world/../server.jar", "../evil.txt", "/etc/evil", "C:/evil", "world\\..\\x", "server.jar", "plugins/x.jar", "world", "world_nether"]) {
     const dir = tmp();
     mkdirSync(join(dir, "world"));
     writeFileSync(join(dir, "world", "level.dat"), "mine");

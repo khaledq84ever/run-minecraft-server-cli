@@ -166,12 +166,14 @@ async function listServers() {
     return;
   }
   for (const s of data.servers) {
+    // Any field may be missing or null in the API's reply; print a dash instead of crashing.
+    const str = (v) => (v === null || v === undefined || v === "" ? "-" : String(v));
     const line = [
-      s.id.slice(0, 8) + "…",
-      s.name.padEnd(24),
-      (s.type + " " + (s.version || "")).padEnd(18),
-      s.status.padEnd(10),
-      `plan: ${s.plan_name}`,
+      str(s.id).slice(0, 8) + "…",
+      str(s.name).padEnd(24),
+      `${str(s.type)} ${s.version ?? ""}`.trim().padEnd(18),
+      str(s.status).padEnd(10),
+      `plan: ${str(s.plan_name)}`,
     ];
     console.log(line.join("  "));
   }
