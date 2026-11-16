@@ -57,7 +57,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.6.11 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.6.12 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -236,6 +236,9 @@ async function waitUntilStopped(dir, timeoutMs) {
 // a random token are in .mc-local.ctl (only readable by this user). This replaces signals, which
 // Windows doesn't have: there, killing the JVM skips the world save.
 
+/** Longest request line the console link reads; anything longer is cut off. */
+const CONTROL_MAX = 16_384;
+
 function openControl(dir, proc, saved) {
   const token = randomBytes(24).toString("hex");
   let holds = 0; // backups in progress: autosave stays off until the last one disconnects
@@ -246,7 +249,7 @@ function openControl(dir, proc, saved) {
     let buf = "";
     sock.on("data", async (d) => {
       buf += d;
-      if (buf.length > 16_384) return sock.destroy();
+      if (buf.length > CONTROL_MAX) return sock.destroy();
       const nl = buf.indexOf("\n");
       if (nl < 0) return;
       sock.removeAllListeners("data");
@@ -887,6 +890,12 @@ function serverStatus(dir) {
 async function sendCommand(dir, cmd) {
   if (!cmd.trim()) throw new Error("Usage: mc-local command <server command>   e.g. mc-local command op Steve");
   if (!isRunning(dir)) throw new Error("Server not running.");
+  // The console link drops a longer request, which used to read as "started by an older mc-local".
+  // Measured like the request: JSON-escaped, beside the 48-character token and its wrapper.
+  const size = JSON.stringify({ token: "x".repeat(48), line: cmd }).length + 1;
+  if (size > CONTROL_MAX) {
+    throw new Error(`That command is too long (${cmd.length} characters; the limit is about ${CONTROL_MAX - 80}).`);
+  }
   const reply = await sendControl(dir, { line: cmd });
   if (reply === "OK") return console.log(`Sent: ${cmd.trim()}  (the reply shows in the server console)`);
   throw new Error(reply?.startsWith("ERR ") ? reply.slice(4)
@@ -1406,9 +1415,12 @@ async function restore(dir, file) {
     for (const e of entries) {
       const parts = safeWorldPath(e.name);
       if (!parts) throw new Error(`refusing '${e.name}': backups may only contain ${WORLDS.join("/, ")}/`);
+      const isDir = e.name.endsWith("/");
+      // A bare "world" file would be swapped in where the world folder belongs.
+      if (parts.length === 1 && !isDir) throw new Error(`refusing '${e.name}': it is a file, but ${parts[0]} must be a folder`);
       restored.add(parts[0]);
       const target = join(staging, ...parts);
-      if (e.name.endsWith("/")) { mkdirSync(target, { recursive: true }); continue; }
+      if (isDir) { mkdirSync(target, { recursive: true }); continue; }
       const head = read(e.offset, 30);
       if (head.readUInt32LE(0) !== 0x04034b50) throw new Error(`${e.name}: broken entry`);
       const start = e.offset + 30 + head.readUInt16LE(26) + head.readUInt16LE(28);

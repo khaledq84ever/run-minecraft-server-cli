@@ -307,6 +307,22 @@ test("logs ended by the server with an error says so and exits 1, not 0", async 
   assert.match(r.err, /live console was closed by the server \(code 4000: not your server\)/);
 });
 
+test("list prints a dash for missing or null fields instead of crashing", async () => {
+  home = mkdtempSync(join(tmpdir(), "chcli-"));
+  loggedIn();
+  const api = createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ servers: [{ id: "9999ffffeeee", name: null, type: "paper", version: null, status: null }] }));
+  });
+  await new Promise((ok) => api.listen(0, "127.0.0.1", ok));
+  const r = await new Promise((ok) => execFile(process.execPath, [CLI, "list"], {
+    env: { ...process.env, HOME: home, USERPROFILE: home, CRAFTHOST_API: `http://127.0.0.1:${api.address().port}` }, timeout: 15000,
+  }, (e, out, err) => ok({ code: e ? e.code : 0, out, err })));
+  api.close();
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /9999ffff…\s+-\s+paper\s+-\s+plan: -/);
+});
+
 test("an API that never answers fails after the timeout instead of hanging", async () => {
   home = mkdtempSync(join(tmpdir(), "chcli-"));
   loggedIn();
