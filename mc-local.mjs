@@ -60,7 +60,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.10.2 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.10.3 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -1269,14 +1269,23 @@ async function install(dir, type, version, flags) {
   if (!type || !version) throw new Error(`Usage: mc-local install <${SERVER_TYPES.join("|")}> <version|latest>`);
   type = type.toLowerCase(); // "Paper" is how the name is written
   if (!SERVER_TYPES.includes(type)) throw new Error(`Unknown type: ${type} (use ${SERVER_TYPES.join(", ")})`);
-  if (!flags["print-url"] && isRunning(dir)) throw new Error("Stop the server first (mc-local stop) — server.jar is in use.");
+  if (!flags["print-url"] && isRunning(dir)) throw new Error(`Stop the server first (${hint("[2]", "mc-local stop")}) — it is using the files an install replaces.`);
   const versionHint = (err) => /HTTP 40[04]/.test(err.message) ? new Error(`${err.message} — is ${version} a valid ${type} version?`) : err;
   const target = await resolveDownload(type, version).catch((err) => { throw versionHint(err); });
   if (flags["print-url"]) {
     console.log(target.url);
     return;
   }
-  return withInstallLock(dir, () => fetchJar(dir, type, target, flags, versionHint));
+  const before = loadConfigForMenu(dir).cfg;
+  const hadServer = serverInstalled(dir, before);
+  await withInstallLock(dir, () => fetchJar(dir, type, target, flags, versionHint));
+  // Mods are made for one Minecraft version and one loader: say so when either just changed.
+  const mods = modFiles(dir, { type });
+  if (mods.length && hadServer && (before.type !== type || before.version !== target.version)) {
+    console.log(`Note: mods/ holds ${mods.length} mod${mods.length > 1 ? "s" : ""} (${mods.slice(0, 3).join(", ")}${mods.length > 3 ? ", …" : ""}). ` +
+      `${before.type === type ? `They were made for Minecraft ${before.version}` : `They were set up for ${before.type}`}: ` +
+      `the server won't start unless each is a ${type} mod for ${target.version}. Replace or remove the ones that aren't.`);
+  }
 }
 
 /**

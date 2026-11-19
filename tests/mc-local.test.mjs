@@ -403,6 +403,25 @@ test("menu [U] with mods: warns, Enter = no; y moves the mods aside and updates"
   assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).version, "26.3");
 });
 
+test("install: a different Minecraft or loader with mods in mods/ says they must match; same version or a fresh folder says nothing", async () => {
+  const dir = tmp();
+  await run(["init", dir, "--java", fakeJava(dir)]);
+  mkdirSync(join(dir, "mods"));
+  writeFileSync(join(dir, "mods", "a.jar"), "PK");
+  let r = await mocked(["install", "fabric", "1.21.1", "--dir", dir]); // fresh folder: the mods were put there for it
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.doesNotMatch(r.out, /Note: mods\//);
+  r = await mocked(["install", "fabric", "1.21.1", "--dir", dir]);
+  assert.doesNotMatch(r.out, /Note: mods\//);
+  r = await mocked(["install", "fabric", "1.21.11", "--dir", dir]);
+  assert.match(r.out, /Note: mods\/ holds 1 mod \(a\.jar\)\. They were made for Minecraft 1\.21\.1: the server won't start unless each is a fabric mod for 1\.21\.11/);
+  r = await mocked(["install", "neoforge", "1.21.11", "--dir", dir], "", { env: { FAKE_INSTALL_OUT: neoArgs("21.11.48") } });
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /They were set up for fabric: the server won't start unless each is a neoforge mod for 1\.21\.11/);
+  r = await mocked(["install", "paper", "1.21.11", "--dir", dir]); // Paper doesn't read mods/
+  assert.doesNotMatch(r.out, /Note: mods\//);
+});
+
 test("update: Paper plugins don't stop it (plugins usually keep working)", async () => {
   const dir = tmp();
   await run(["init", dir, "--java", fakeJava(dir)]);
