@@ -49,6 +49,7 @@ Options:
   --share on|off          Let friends anywhere join through a free tunnel (bore.pub): start prints the address
   --backup-every <min>    While running, back up every <min> minutes (0 = off) as backup-auto-*.zip
   --keep <n>              Keep the newest <n> automatic backups (default 10); manual ones are never deleted
+  --lang en|ar            The menu's language (English or Arabic); [L] in the menu switches it
 
   --java/--ram/--port/--share/--backup-every/--keep are saved to mc-local.json and used from then on.
 
@@ -58,7 +59,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.9.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.10.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -106,10 +107,11 @@ const CONFIG_RULES = {
   java: [(v) => typeof v === "string" && v !== "" && !/["\r\n]/.test(v), "the path of the java program", "mc-local java"],
   type: [(v) => SERVER_TYPES.includes(v), `one of ${SERVER_TYPES.join(", ")}`, "mc-local install <type> <version>"],
   // Part of a path under libraries/: digits first, no slashes.
+  lang: [(v) => v === undefined || v === "en" || v === "ar", '"en" or "ar"', "mc-local init --lang en|ar"],
   loader: [(v) => v === undefined || (typeof v === "string" && /^\d[\w.+-]*$/.test(v)), 'a Forge/NeoForge version like "26.3.0.113"', "mc-local install <type> <version>"],
   version: [(v) => typeof v === "string" && v !== "", 'a version in quotes, like "1.21.1"', "mc-local install <type> <version>"],
 };
-const FLAG_KEYS = { ram: "ram_mb", port: "port", "backup-every": "backup_every_min", keep: "backup_keep", share: "share", java: "java" };
+const FLAG_KEYS = { ram: "ram_mb", port: "port", "backup-every": "backup_every_min", keep: "backup_keep", share: "share", java: "java", lang: "lang" };
 /** The settings the given command-line flags are about to replace (so a bad saved value doesn't block its own fix). */
 const replacedBy = (flags) => Object.keys(FLAG_KEYS).filter((f) => flags[f] !== undefined).map((f) => FLAG_KEYS[f]);
 
@@ -189,6 +191,11 @@ function applyFlags(dir, cfg, flags) {
   if (flags.share !== undefined) {
     if (!/^(on|off)$/i.test(flags.share)) throw new Error("--share must be on or off");
     cfg.share = /^on$/i.test(flags.share);
+    changed = true;
+  }
+  if (flags.lang !== undefined) {
+    if (!/^(en|ar)$/i.test(flags.lang)) throw new Error("--lang must be en or ar");
+    cfg.lang = flags.lang.toLowerCase();
     changed = true;
   }
   if (flags["backup-every"] !== undefined) { cfg.backup_every_min = positiveInt("backup-every", flags["backup-every"], 10_080, 0); changed = true; }
@@ -720,7 +727,7 @@ async function init(dir, flags, { quiet = false } = {}) {
   applyFlags(dir, cfg, flags);
   if (syncProperties(dir, cfg.port)) console.log("Created server.properties");
   if (quiet) return;
-  if (existed && ["ram", "port", "java", "backup-every", "keep", "share"].some((f) => flags[f] !== undefined)) {
+  if (existed && ["ram", "port", "java", "backup-every", "keep", "share", "lang"].some((f) => flags[f] !== undefined)) {
     return console.log(`Settings saved: RAM ${cfg.ram_mb} MB, port ${cfg.port}, ` +
       (cfg.backup_every_min > 0 ? `backup every ${cfg.backup_every_min} min (keep ${cfg.backup_keep})` : "automatic backups off") +
       `, sharing with friends anywhere ${cfg.share ? "on" : "off"}.`);
@@ -1735,12 +1742,152 @@ function lineInput() {
   };
 }
 
+/** The menu's words. English is the default; Arabic is chosen with [L] (or --lang ar). Only the menu is
+ *  translated: messages printed by the commands it runs stay English. Digits stay Western. */
+const MENU_TEXT = {
+  en: {
+    pressEnter: "\n  Press Enter to return to the menu… ",
+    javaAuto: (n) => `\n  Installing Java ${n} for this server automatically (one time, ~60 MB)…`,
+    javaAsk: (n) => `\n  Download Java ${n} into this folder now (~60 MB)? [Y/n] `,
+    noServer: "\n  No server installed yet — choose [5] first.",
+    noServerShort: "  No server installed yet — choose [5] first.",
+    consoleHint: "\n  Server console — type 'stop' to save and return to the menu.\n",
+    welcome: "\n  Welcome! There's no Minecraft server in this folder yet.",
+    setupAsk: "  Set up the newest Minecraft server (Paper) and its Java now? [Y/n] ",
+    shareAskFirst: "\n  Let friends anywhere join over the internet (free tunnel, bore.pub — no router setup)? [Y/n] ",
+    shareNote1: "  Anyone with the address can try to join. Online mode keeps out cracked accounts; for friends only,",
+    shareNote2: "  start the server and type: whitelist on   then   whitelist add <name>",
+    title: "MINECRAFT SERVER",
+    folder: "Folder :", status: "Status :", server: "Server :", java: "Java   :", join: "Join   :", friends: "Friends:",
+    running: (pid) => `● RUNNING (pid ${pid})`, stopped: "○ stopped",
+    notInstalled: "not installed — choose [5]", ram: "RAM", port: "Port",
+    needsJava: (n) => `  ✗ needs Java ${n} — choose [8]`,
+    lan: (a) => `   same Wi-Fi/LAN: ${a}`,
+    anywhere: "   anywhere in the world (Multiplayer → Add Server)",
+    tunnelWait: "           friends anywhere: tunnel connecting…",
+    shareOff: "           friends anywhere: turn on sharing in [7] Settings",
+    settingsBroken: "Settings: ✗",
+    brokenFix: "           Fix it in [7] Settings, or [R] to reset all settings to the defaults.",
+    m1: "Start server", m2: "Stop server", m3: "Restart server", m4: "Send a command",
+    m5: "Install / change version", m6: "Back up / restore", m7: "Settings (RAM, port, backups, sharing)",
+    m8: "Get Java automatically", m9: "Open server folder", mP: "Players (whitelist, operators)",
+    mU: "Update to the newest Minecraft (backs up first)", m0: "Exit", mL: "العربية",
+    mR: "Reset settings to the defaults (the old file is kept)",
+    eula: "  Running a server means you accept the Minecraft EULA: https://aka.ms/MinecraftEULA",
+    choose: "Choose",
+    invalid: "  Not a valid choice.",
+    resetDone: (f) => `  Settings reset to the defaults. The old file is kept as ${f}.`,
+    resetHint: "  Set RAM, port and sharing again in [7] if you had changed them.",
+    already: "  Already running — use [4] to send commands or [2] to stop.",
+    notRunning: "  Server is not running.",
+    cmdAsk: "  Command (e.g. op Steve, whitelist add Alex, say hi): ",
+    stopFirst: "  Stop the server first ([2]).",
+    typeNote: { paper: "  (recommended: fast, supports plugins)", fabric: "  (mods)", forge: "  (mods — Forge)", neoforge: "  (mods — NeoForge)" },
+    typeAsk: "\n  Server type [1]: ",
+    typeBad: (n, names) => `  Not a valid choice — type 1-${n} or a name (${names}).`,
+    verAsk: "  Minecraft version (Enter = the newest, or e.g. 1.21.11): ",
+    backupNow: "Make a backup now", safeRunning: "  (safe while running)", restore: "Restore",
+    chooseOne: "\n  Choose [1]: ",
+    replaceAsk: (n) => `  Replace the current worlds with ${n}? (they are kept aside) [y/N] `,
+    ramAsk: (cur, has) => `  RAM in MB [${cur}] (this computer has ${has} MB; 2048–4096 is typical): `,
+    portAsk: (cur) => `  Port [${cur}]: `,
+    everyAsk: (cur) => `  Automatic backup every N minutes, 0 = off [${cur}]: `,
+    keepAsk: (cur) => `  Keep how many automatic backups [${cur}]: `,
+    shareAsk: (yn) => `  Let friends anywhere join over the internet (free tunnel, bore.pub)? [${yn}]: `,
+    restartApply: "  Restart the server ([3]) to apply.",
+    javaVerAsk: (n) => `  Java version [${n}]: `,
+    updateAsk: (t, v) => `  Update ${t} ${v} to the newest version? The worlds are backed up first. [Y/n] `,
+    wl: "  Whitelist :", allowed: "  Allowed   :", ops: "  Operators :", nobody: "nobody yet",
+    wlOn: "on", wlOff: "off", wlOnNote: " — only the players below can join", wlOffNote: " — anyone with the address can try to join",
+    p1: "Allow a player (whitelist add)", p2: "Remove a player from the whitelist",
+    p3: (on) => `Turn the whitelist ${on ? "off" : "on"}`, p4: "Make a player an operator (op)",
+    p5: "Remove an operator (deop)", back: "Enter = back", choosePlain: "\n  Choose: ",
+    wlTurned: (on) => `  Whitelist turned ${on ? "on" : "off"}. It applies when the server starts.`,
+    addSelf: "  Add your own name too ([1]), or you can't join either.",
+    startFirstPlayers: "  Start the server first ([1]) — Minecraft checks the player's account when you add them.",
+    nameAsk: "  Player name: ",
+    nameBad: (n) => `  '${n}' is not a Minecraft player name (3-16 letters, numbers or _).`,
+    folderAt: (d) => `  Folder: ${d}`,
+    langSet: "  Menu language: English.",
+  },
+  ar: {
+    pressEnter: "\n  اضغط Enter للرجوع إلى القائمة… ",
+    javaAuto: (n) => `\n  جارٍ تثبيت Java ${n} لهذا السيرفر تلقائياً (مرة واحدة، حوالي 60 MB)…`,
+    javaAsk: (n) => `\n  تنزيل Java ${n} في هذا المجلد الآن (حوالي 60 MB)؟ [Y/n] `,
+    noServer: "\n  لا يوجد سيرفر مثبّت بعد — اختر [5] أولاً.",
+    noServerShort: "  لا يوجد سيرفر مثبّت بعد — اختر [5] أولاً.",
+    consoleHint: "\n  وحدة تحكم السيرفر — اكتب stop للحفظ والرجوع إلى القائمة.\n",
+    welcome: "\n  أهلاً! لا يوجد سيرفر ماينكرافت في هذا المجلد بعد.",
+    setupAsk: "  تجهيز أحدث سيرفر ماينكرافت (Paper) مع Java الخاص به الآن؟ [Y/n] ",
+    shareAskFirst: "\n  السماح للأصدقاء في أي مكان بالدخول عبر الإنترنت (نفق مجاني bore.pub — بدون إعداد الراوتر)؟ [Y/n] ",
+    shareNote1: "  أي شخص لديه العنوان يمكنه محاولة الدخول. الوضع الأونلاين يمنع الحسابات المقرصنة؛ وللأصدقاء فقط:",
+    shareNote2: "  شغّل السيرفر واكتب: whitelist on   ثم   whitelist add <الاسم>",
+    title: "سيرفر ماينكرافت",
+    folder: "المجلد  :", status: "الحالة  :", server: "السيرفر :", java: "Java    :", join: "الدخول  :", friends: "الأصدقاء:",
+    running: (pid) => `● يعمل (pid ${pid})`, stopped: "○ متوقف",
+    notInstalled: "غير مثبّت — اختر [5]", ram: "الذاكرة", port: "المنفذ",
+    needsJava: (n) => `  ✗ يحتاج Java ${n} — اختر [8]`,
+    lan: (a) => `   نفس الشبكة: ${a}`,
+    anywhere: "   من أي مكان في العالم (Multiplayer ← Add Server)",
+    tunnelWait: "           الأصدقاء من أي مكان: النفق يتصل…",
+    shareOff: "           الأصدقاء من أي مكان: فعّل المشاركة من [7] الإعدادات",
+    settingsBroken: "الإعدادات: ✗",
+    brokenFix: "           أصلحه من [7] الإعدادات، أو [R] لإرجاع كل الإعدادات إلى الافتراضي.",
+    m1: "تشغيل السيرفر", m2: "إيقاف السيرفر", m3: "إعادة تشغيل السيرفر", m4: "إرسال أمر",
+    m5: "تثبيت / تغيير الإصدار", m6: "نسخ احتياطي / استرجاع", m7: "الإعدادات (الذاكرة، المنفذ، النسخ، المشاركة)",
+    m8: "تنزيل Java تلقائياً", m9: "فتح مجلد السيرفر", mP: "اللاعبون (القائمة البيضاء، المشرفون)",
+    mU: "التحديث لأحدث ماينكرافت (مع نسخة احتياطية أولاً)", m0: "خروج", mL: "English",
+    mR: "إرجاع الإعدادات إلى الافتراضي (يُحفظ الملف القديم)",
+    eula: "  تشغيل السيرفر يعني موافقتك على اتفاقية ماينكرافت: https://aka.ms/MinecraftEULA",
+    choose: "اختر",
+    invalid: "  اختيار غير صحيح.",
+    resetDone: (f) => `  أُرجعت الإعدادات إلى الافتراضي. حُفظ الملف القديم باسم ${f}.`,
+    resetHint: "  اضبط الذاكرة والمنفذ والمشاركة من جديد في [7] إن كنت غيّرتها.",
+    already: "  السيرفر يعمل بالفعل — استخدم [4] لإرسال الأوامر أو [2] للإيقاف.",
+    notRunning: "  السيرفر لا يعمل.",
+    cmdAsk: "  الأمر (مثلاً op Steve أو whitelist add Alex أو say hi): ",
+    stopFirst: "  أوقف السيرفر أولاً ([2]).",
+    typeNote: { paper: "  (مُوصى به: سريع ويدعم الإضافات)", fabric: "  (مودات)", forge: "  (مودات — Forge)", neoforge: "  (مودات — NeoForge)" },
+    typeAsk: "\n  نوع السيرفر [1]: ",
+    typeBad: (n, names) => `  اختيار غير صحيح — اكتب رقماً من 1 إلى ${n} أو اسماً (${names}).`,
+    verAsk: "  إصدار ماينكرافت (Enter = الأحدث، أو مثلاً 1.21.11): ",
+    backupNow: "عمل نسخة احتياطية الآن", safeRunning: "  (آمن أثناء التشغيل)", restore: "استرجاع",
+    chooseOne: "\n  اختر [1]: ",
+    replaceAsk: (n) => `  استبدال العوالم الحالية بـ ${n}؟ (تُحفظ الحالية جانباً) [y/N] `,
+    ramAsk: (cur, has) => `  الذاكرة بالـ MB [${cur}] (في هذا الجهاز ${has} MB؛ المعتاد 2048–4096): `,
+    portAsk: (cur) => `  المنفذ [${cur}]: `,
+    everyAsk: (cur) => `  نسخة احتياطية تلقائية كل N دقيقة، 0 = إيقاف [${cur}]: `,
+    keepAsk: (cur) => `  عدد النسخ التلقائية التي تُحفظ [${cur}]: `,
+    shareAsk: (yn) => `  السماح للأصدقاء في أي مكان بالدخول عبر الإنترنت (نفق مجاني bore.pub)؟ [${yn}]: `,
+    restartApply: "  أعد تشغيل السيرفر ([3]) لتطبيق التغييرات.",
+    javaVerAsk: (n) => `  إصدار Java [${n}]: `,
+    updateAsk: (t, v) => `  تحديث ${t} ${v} إلى أحدث إصدار؟ تُؤخذ نسخة احتياطية من العوالم أولاً. [Y/n] `,
+    wl: "  القائمة البيضاء :", allowed: "  المسموح لهم     :", ops: "  المشرفون        :", nobody: "لا أحد بعد",
+    wlOn: "مفعّلة", wlOff: "متوقفة", wlOnNote: " — يدخل فقط اللاعبون أدناه", wlOffNote: " — أي شخص لديه العنوان يمكنه محاولة الدخول",
+    p1: "السماح للاعب (whitelist add)", p2: "إزالة لاعب من القائمة البيضاء",
+    p3: (on) => (on ? "إيقاف القائمة البيضاء" : "تفعيل القائمة البيضاء"), p4: "جعل لاعب مشرفاً (op)",
+    p5: "إزالة مشرف (deop)", back: "Enter = رجوع", choosePlain: "\n  اختر: ",
+    wlTurned: (on) => `  ${on ? "فُعّلت" : "أُوقفت"} القائمة البيضاء. يُطبّق ذلك عند تشغيل السيرفر.`,
+    addSelf: "  أضف اسمك أيضاً ([1])، وإلا فلن تستطيع الدخول أنت كذلك.",
+    startFirstPlayers: "  شغّل السيرفر أولاً ([1]) — ماينكرافت يتحقق من حساب اللاعب عند إضافته.",
+    nameAsk: "  اسم اللاعب: ",
+    nameBad: (n) => `  '${n}' ليس اسم لاعب ماينكرافت (من 3 إلى 16 حرفاً إنجليزياً أو رقماً أو _).`,
+    folderAt: (d) => `  المجلد: ${d}`,
+    langSet: "  لغة القائمة: العربية. (رسائل الأوامر نفسها تبقى بالإنجليزية.)",
+  },
+};
+/** Yes/no answers: y/n, or the first letter of نعم / لا. */
+const saidNo = (a) => /^(n|ل)/i.test(a);
+const saidYes = (a) => /^(y|ن)/i.test(a);
+
 async function menu(dir) {
   mkdirSync(dir, { recursive: true });
   if (!existsSync(join(dir, "mc-local.json"))) await init(dir, {}, { quiet: true });
   const input = lineInput();
   let childRunning = false;
   process.on("SIGINT", () => { if (!childRunning) { console.log(); process.exit(0); } }); // Ctrl+C in the server goes to the server
+  /** The menu's words in the saved language (read again each time: [L] changes it). */
+  const T = () => MENU_TEXT[loadConfigForMenu(dir).cfg.lang === "ar" ? "ar" : "en"];
 
   const run = (command, ...args) => new Promise((done) => {
     input.pause();
@@ -1749,7 +1896,7 @@ async function menu(dir) {
     child.on("error", (err) => { childRunning = false; console.error(red(err.message)); done(1); });
     child.on("exit", (code) => { childRunning = false; javaCache.clear(); done(code ?? 1); });
   });
-  const pauseForKey = async () => { if ((await input.ask(dim("\n  Press Enter to return to the menu… "))) === null) process.exit(0); };
+  const pauseForKey = async () => { if ((await input.ask(dim(T().pressEnter))) === null) process.exit(0); };
   const askLine = async (q) => { const a = await input.ask(q); if (a === null) process.exit(0); return a.trim(); };
 
   /** Makes sure the server has a Java that runs it. No Java chosen → installs the right one (Java 25 for the newest
@@ -1759,34 +1906,34 @@ async function menu(dir) {
     if (!problem) return true;
     const need = String(problem.need || LATEST_JAVA);
     if (cfg.java === "java") {
-      console.log(amber(`\n  Installing Java ${need} for this server automatically (one time, ~60 MB)…`));
+      console.log(amber(T().javaAuto(need)));
     } else {
       console.log("\n  " + red(problem.message));
-      const yes = await askLine(`\n  Download Java ${need} into this folder now (~60 MB)? [Y/n] `);
-      if (/^n/i.test(yes)) return false;
+      const yes = await askLine(T().javaAsk(need));
+      if (saidNo(yes)) return false;
     }
     return (await run("java", need)) === 0 && !javaProblem(dir, loadConfig(dir));
   };
 
   const startHere = async (args = ["start"]) => {
     const cfg = loadConfig(dir);
-    if (!serverInstalled(dir, cfg)) return console.log(red("\n  No server installed yet — choose [5] first."));
+    if (!serverInstalled(dir, cfg)) return console.log(red(T().noServer));
     if (!(await offerJava(cfg))) return;
-    console.log(amber("\n  Server console — type 'stop' to save and return to the menu.\n"));
+    console.log(amber(T().consoleHint));
     await run(...args);
   };
 
   // First run: one Enter sets up the newest Paper server and the Java it needs.
   if (!serverInstalled(dir, loadConfigForMenu(dir).cfg) && !isRunning(dir)) {
-    console.log(amber("\n  Welcome! There's no Minecraft server in this folder yet."));
-    const yes = await askLine(`  Set up the newest Minecraft server (Paper) and its Java now? [Y/n] `);
-    if (!/^n/i.test(yes) && (await run("install", "paper", "latest")) === 0) {
+    console.log(amber(T().welcome));
+    const yes = await askLine(T().setupAsk);
+    if (!saidNo(yes) && (await run("install", "paper", "latest")) === 0) {
       await offerJava(loadConfig(dir));
-      const share = await askLine(`\n  Let friends anywhere join over the internet (free tunnel, bore.pub — no router setup)? [Y/n] `);
-      if (!/^n/i.test(share)) {
+      const share = await askLine(T().shareAskFirst);
+      if (!saidNo(share)) {
         await run("init", "--share", "on");
-        console.log(dim("  Anyone with the address can try to join. Online mode keeps out cracked accounts; for friends only,"));
-        console.log(dim("  start the server and type: whitelist on   then   whitelist add <name>"));
+        console.log(dim(T().shareNote1));
+        console.log(dim(T().shareNote2));
       }
       await pauseForKey();
     }
@@ -1794,55 +1941,62 @@ async function menu(dir) {
 
   for (;;) {
     const { cfg, broken } = loadConfigForMenu(dir);
+    const t = MENU_TEXT[cfg.lang === "ar" ? "ar" : "en"];
     const running = isRunning(dir);
     const hasJar = serverInstalled(dir, cfg);
     const problem = hasJar ? javaProblem(dir, cfg) : null;
     const lan = lanAddress();
     if (COLOR) process.stdout.write("\x1b[2J\x1b[H");
     const line = amber("  " + "═".repeat(50));
-    console.log(`\n${line}\n  ${amber("MINECRAFT SERVER")}  ${dim("· mc-local")}\n${line}`);
-    console.log(`  Folder : ${dir}`);
-    console.log(`  Status : ${running ? green(`● RUNNING (pid ${readPid(dir)})`) : dim("○ stopped")}`);
-    console.log(`  Server : ${hasJar ? `${cfg.type} ${cfg.version}` : red("not installed — choose [5]")}   RAM ${cfg.ram_mb} MB   Port ${cfg.port}`);
-    console.log(`  Java   : ${cfg.java}${problem ? red(`  ✗ needs Java ${problem.need || "?"} — choose [8]`) : hasJar ? green("  ✓") : ""}`);
+    console.log(`\n${line}\n  ${amber(t.title)}  ${dim("· mc-local")}\n${line}`);
+    console.log(`  ${t.folder} ${dir}`);
+    console.log(`  ${t.status} ${running ? green(t.running(readPid(dir))) : dim(t.stopped)}`);
+    console.log(`  ${t.server} ${hasJar ? `${cfg.type} ${cfg.version}` : red(t.notInstalled)}   ${t.ram} ${cfg.ram_mb} MB   ${t.port} ${cfg.port}`);
+    console.log(`  ${t.java} ${cfg.java}${problem ? red(t.needsJava(problem.need || "?")) : hasJar ? green("  ✓") : ""}`);
     if (running) {
-      console.log(`  Join   : ${amber(`localhost:${cfg.port}`)}${lan ? dim(`   same Wi-Fi/LAN: ${lan}:${cfg.port}`) : ""}`);
+      console.log(`  ${t.join} ${amber(`localhost:${cfg.port}`)}${lan ? dim(t.lan(`${lan}:${cfg.port}`)) : ""}`);
       const shared = readShare(dir);
-      if (shared) console.log(`  Friends: ${amber(shared)}${dim("   anywhere in the world (Multiplayer → Add Server)")}`);
-      else console.log(dim(`           friends anywhere: ${cfg.share ? "tunnel connecting…" : "turn on sharing in [7] Settings"}`));
+      if (shared) console.log(`  ${t.friends} ${amber(shared)}${dim(t.anywhere)}`);
+      else console.log(dim(cfg.share ? t.tunnelWait : t.shareOff));
     }
     if (broken) {
-      console.log(red(`  Settings: ✗ ${broken}`));
-      console.log(dim("           Fix it in [7] Settings, or [R] to reset all settings to the defaults."));
+      console.log(red(`  ${t.settingsBroken} ${broken}`));
+      console.log(dim(t.brokenFix));
     }
     console.log(dim("  " + "─".repeat(50)));
-    console.log(`  ${amber("[1]")} Start server          ${amber("[5]")} Install / change version`);
-    console.log(`  ${amber("[2]")} Stop server           ${amber("[6]")} Back up / restore`);
-    console.log(`  ${amber("[3]")} Restart server        ${amber("[7]")} Settings (RAM, port, backups, sharing)`);
-    console.log(`  ${amber("[4]")} Send a command        ${amber("[8]")} Get Java automatically`);
-    console.log(`  ${amber("[9]")} Open server folder    ${amber("[P]")} Players (whitelist, operators)`);
-    console.log(`  ${amber("[U]")} Update to the newest Minecraft (backs up first)   ${amber("[0]")} Exit`);
-    if (broken) console.log(`  ${amber("[R]")} Reset settings to the defaults (the old file is kept)`);
-    console.log(dim("  Running a server means you accept the Minecraft EULA: https://aka.ms/MinecraftEULA"));
-    const choice = (await askLine(`\n  Choose ${amber("0-9")}: `)).toLowerCase();
+    const item = (k, text, width = 0) => `${amber(`[${k}]`)} ${width ? text.padEnd(width) : text}`;
+    console.log(`  ${item(1, t.m1, 22)}${item(5, t.m5)}`);
+    console.log(`  ${item(2, t.m2, 22)}${item(6, t.m6)}`);
+    console.log(`  ${item(3, t.m3, 22)}${item(7, t.m7)}`);
+    console.log(`  ${item(4, t.m4, 22)}${item(8, t.m8)}`);
+    console.log(`  ${item(9, t.m9, 22)}${item("P", t.mP)}`);
+    console.log(`  ${item("U", t.mU)}   ${item("L", t.mL)}   ${item(0, t.m0)}`);
+    if (broken) console.log(`  ${item("R", t.mR)}`);
+    console.log(dim(t.eula));
+    const choice = (await askLine(`\n  ${t.choose} ${amber("0-9")}: `)).toLowerCase();
     console.log();
 
     // A setting that goes bad (the file is edited by hand, even while the menu is open) is explained here and
     // the menu stays: it used to end the menu with the error.
     try {
     switch (choice) {
+      case "l": { // the menu's language; the file may be broken, so only this setting is replaced
+        const next = cfg.lang === "ar" ? "en" : "ar";
+        applyFlags(dir, loadConfig(dir, ["lang"]), { lang: next });
+        continue;
+      }
       case "r": {
-        if (!broken) { console.log(red("  Not a valid choice.")); break; }
+        if (!broken) { console.log(red(t.invalid)); break; }
         const p = join(dir, "mc-local.json");
         const kept = `${p}.bad-${new Date().toISOString().replace(/[:.]/g, "-")}`;
         renameSync(p, kept);
         await init(dir, {}, { quiet: true });
-        console.log(green(`  Settings reset to the defaults. The old file is kept as ${basename(kept)}.`));
-        console.log(dim("  Set RAM, port and sharing again in [7] if you had changed them."));
+        console.log(green(t.resetDone(basename(kept))));
+        console.log(dim(t.resetHint));
         break;
       }
       case "1":
-        if (running) console.log("  Already running — use [4] to send commands or [2] to stop.");
+        if (running) console.log(t.already);
         else await startHere();
         break;
       case "2":
@@ -1853,108 +2007,108 @@ async function menu(dir) {
         await startHere();
         break;
       case "4": {
-        if (!running) { console.log("  Server is not running."); break; }
-        const cmd = await askLine("  Command (e.g. op Steve, whitelist add Alex, say hi): ");
+        if (!running) { console.log(t.notRunning); break; }
+        const cmd = await askLine(t.cmdAsk);
         if (cmd) await run("command", "--", cmd); // "--": a command may start with a dash
         break;
       }
       case "5": {
-        if (running) { console.log("  Stop the server first ([2])."); break; }
-        SERVER_TYPES.forEach((t, i) => console.log(`  ${amber(`[${i + 1}]`)} ${t}${dim({ paper: "  (recommended: fast, supports plugins)", fabric: "  (mods)", forge: "  (mods — Forge)", neoforge: "  (mods — NeoForge)" }[t] || "")}`));
-        const t = (await askLine(`\n  Server type [1]: `)).toLowerCase();
+        if (running) { console.log(t.stopFirst); break; }
+        SERVER_TYPES.forEach((x, i) => console.log(`  ${amber(`[${i + 1}]`)} ${x}${dim(t.typeNote[x] || "")}`));
+        const typed = (await askLine(t.typeAsk)).toLowerCase();
         // Enter = paper; else its number or its name. Anything else used to fall back to paper, so typing
         // "fabric" quietly installed Paper.
-        const type = !t ? SERVER_TYPES[0] : /^\d+$/.test(t) ? SERVER_TYPES[Number(t) - 1] : SERVER_TYPES.find((x) => x === t);
-        if (!type) { console.log(red(`  Not a valid choice — type 1-${SERVER_TYPES.length} or a name (${SERVER_TYPES.join(", ")}).`)); break; }
-        const ver = (await askLine("  Minecraft version (Enter = the newest, or e.g. 1.21.11): ")) || "latest";
+        const type = !typed ? SERVER_TYPES[0] : /^\d+$/.test(typed) ? SERVER_TYPES[Number(typed) - 1] : SERVER_TYPES.find((x) => x === typed);
+        if (!type) { console.log(red(t.typeBad(SERVER_TYPES.length, SERVER_TYPES.join(", ")))); break; }
+        const ver = (await askLine(t.verAsk)) || "latest";
         if ((await run("install", type, ver)) === 0) await offerJava(loadConfig(dir));
         break;
       }
       case "6": {
         const backups = listBackups(dir);
-        console.log(`  ${amber("[1]")} Make a backup now${running ? dim("  (safe while running)") : ""}`);
+        console.log(`  ${amber("[1]")} ${t.backupNow}${running ? dim(t.safeRunning) : ""}`);
         backups.slice(0, 8).forEach((b, i) =>
-          console.log(`  ${amber(`[${i + 2}]`)} Restore ${b.name}  ${dim(`${(b.size / 1048576).toFixed(1)} MB`)}`));
-        const pick = Number((await askLine(`\n  Choose [1]: `)) || 1);
+          console.log(`  ${amber(`[${i + 2}]`)} ${t.restore} ${b.name}  ${dim(`${(b.size / 1048576).toFixed(1)} MB`)}`));
+        const pick = Number((await askLine(t.chooseOne)) || 1);
         if (pick === 1) await run("backup");
         else if (backups[pick - 2] && pick >= 2 && pick <= 9) {
-          if (running) { console.log("  Stop the server first ([2])."); break; }
-          const ok = await askLine(`  Replace the current worlds with ${backups[pick - 2].name}? (they are kept aside) [y/N] `);
-          if (/^y/i.test(ok)) await run("restore", "--", backups[pick - 2].path);
-        } else console.log(red("  Not a valid choice."));
+          if (running) { console.log(t.stopFirst); break; }
+          const ok = await askLine(t.replaceAsk(backups[pick - 2].name));
+          if (saidYes(ok)) await run("restore", "--", backups[pick - 2].path);
+        } else console.log(red(t.invalid));
         break;
       }
       case "7": {
         const ramHint = Math.floor(totalmem() / 1048576);
-        const ram = await askLine(`  RAM in MB [${cfg.ram_mb}] (this computer has ${ramHint} MB; 2048–4096 is typical): `);
-        const port = await askLine(`  Port [${cfg.port}]: `);
-        const every = await askLine(`  Automatic backup every N minutes, 0 = off [${cfg.backup_every_min}]: `);
-        const keep = Number(every) > 0 ? await askLine(`  Keep how many automatic backups [${cfg.backup_keep}]: `) : "";
-        const share = await askLine(`  Let friends anywhere join over the internet (free tunnel, bore.pub)? [${cfg.share ? "Y/n" : "y/N"}]: `);
+        const ram = await askLine(t.ramAsk(cfg.ram_mb, ramHint));
+        const port = await askLine(t.portAsk(cfg.port));
+        const every = await askLine(t.everyAsk(cfg.backup_every_min));
+        const keep = Number(every) > 0 ? await askLine(t.keepAsk(cfg.backup_keep)) : "";
+        const share = await askLine(t.shareAsk(cfg.share ? "Y/n" : "y/N"));
         const args = ["init"];
-        if (share) args.push("--share", /^y/i.test(share) ? "on" : "off");
+        if (share) args.push("--share", saidYes(share) ? "on" : "off");
         if (ram) args.push("--ram", ram);
         if (port) args.push("--port", port);
         if (every) args.push("--backup-every", every);
         if (keep) args.push("--keep", keep);
         if (args.length > 1) await run(...args);
-        if (running && args.length > 1) console.log(amber("  Restart the server ([3]) to apply."));
+        if (running && args.length > 1) console.log(amber(t.restartApply));
         break;
       }
       case "8": {
         const need = requiredJava(cfg.version) || 21;
-        const v = await askLine(`  Java version [${need}]: `);
+        const v = await askLine(t.javaVerAsk(need));
         await run("java", v || String(need));
         break;
       }
       case "u": {
-        if (isRunning(dir)) { console.log("  Stop the server first ([2])."); break; }
-        if (!serverInstalled(dir, cfg)) { console.log(red("  No server installed yet — choose [5] first.")); break; }
-        const ok = await askLine(`  Update ${cfg.type} ${cfg.version} to the newest version? The worlds are backed up first. [Y/n] `);
-        if (!/^n/i.test(ok)) await run("update");
+        if (isRunning(dir)) { console.log(t.stopFirst); break; }
+        if (!serverInstalled(dir, cfg)) { console.log(red(t.noServerShort)); break; }
+        const ok = await askLine(t.updateAsk(cfg.type, cfg.version));
+        if (!saidNo(ok)) await run("update");
         break;
       }
       case "p": {
         const on = readProperty(dir, "white-list") === "true";
-        const list = (names) => (names.length ? names.join(", ") : dim("nobody yet"));
-        console.log(`  Whitelist : ${on ? green("on") + dim(" — only the players below can join") : "off" + dim(" — anyone with the address can try to join")}`);
-        console.log(`  Allowed   : ${list(playerNames(dir, "whitelist.json"))}`);
-        console.log(`  Operators : ${list(playerNames(dir, "ops.json"))}`);
+        const list = (names) => (names.length ? names.join(", ") : dim(t.nobody));
+        console.log(`${t.wl} ${on ? green(t.wlOn) + dim(t.wlOnNote) : t.wlOff + dim(t.wlOffNote)}`);
+        console.log(`${t.allowed} ${list(playerNames(dir, "whitelist.json"))}`);
+        console.log(`${t.ops} ${list(playerNames(dir, "ops.json"))}`);
         console.log();
-        console.log(`  ${amber("[1]")} Allow a player (whitelist add)     ${amber("[2]")} Remove a player from the whitelist`);
-        console.log(`  ${amber("[3]")} Turn the whitelist ${on ? "off" : "on"}                ${amber("[4]")} Make a player an operator (op)`);
-        console.log(`  ${amber("[5]")} Remove an operator (deop)          ${dim("Enter = back")}`);
-        const pick = await askLine(`\n  Choose: `);
+        console.log(`  ${item(1, t.p1, 35)}${item(2, t.p2)}`);
+        console.log(`  ${item(3, t.p3(on), 35)}${item(4, t.p4)}`);
+        console.log(`  ${item(5, t.p5, 35)}${dim(t.back)}`);
+        const pick = await askLine(t.choosePlain);
         if (!pick) continue;
         const up = isRunning(dir); // asked now: the server may have started or stopped since the menu was drawn
         if (pick === "3") {
           if (up) await run("command", "--", `whitelist ${on ? "off" : "on"}`);
           else {
             writeProperty(dir, "white-list", on ? "false" : "true");
-            console.log(`  Whitelist turned ${on ? "off" : "on"}. It applies when the server starts.`);
+            console.log(t.wlTurned(!on));
           }
-          if (!on) console.log(dim("  Add your own name too ([1]), or you can't join either."));
+          if (!on) console.log(dim(t.addSelf));
           break;
         }
         const action = { 1: "whitelist add", 2: "whitelist remove", 4: "op", 5: "deop" }[pick];
-        if (!action) { console.log(red("  Not a valid choice.")); break; }
+        if (!action) { console.log(red(t.invalid)); break; }
         // Minecraft looks the account up itself; with the server stopped there is nothing to ask.
-        if (!up) { console.log("  Start the server first ([1]) — Minecraft checks the player's account when you add them."); break; }
-        const name = await askLine("  Player name: ");
-        if (!PLAYER_NAME.test(name)) { console.log(red(`  '${name}' is not a Minecraft player name (3-16 letters, numbers or _).`)); break; }
+        if (!up) { console.log(t.startFirstPlayers); break; }
+        const name = await askLine(t.nameAsk);
+        if (!PLAYER_NAME.test(name)) { console.log(red(t.nameBad(name))); break; }
         await run("command", "--", `${action} ${name}`);
         break;
       }
       case "9": {
         const [cmd, ...args] = IS_WIN ? ["explorer", dir] : process.platform === "darwin" ? ["open", dir] : ["xdg-open", dir];
-        spawn(cmd, args, { detached: true, stdio: "ignore" }).on("error", () => console.log(`  Folder: ${dir}`)).unref();
+        spawn(cmd, args, { detached: true, stdio: "ignore" }).on("error", () => console.log(t.folderAt(dir))).unref();
         continue;
       }
       case "0":
       case "q":
         process.exit(0);
       default:
-        console.log(red("  Not a valid choice."));
+        console.log(red(t.invalid));
     }
     } catch (err) {
       console.log(red(`  ${err.message}`));
@@ -1972,7 +2126,7 @@ try {
     options: {
       dir: { type: "string" }, java: { type: "string" }, ram: { type: "string" }, port: { type: "string" },
       "print-url": { type: "boolean" }, force: { type: "boolean" }, help: { type: "boolean", short: "h" },
-      "backup-every": { type: "string" }, keep: { type: "string" }, auto: { type: "boolean" }, share: { type: "string" },
+      "backup-every": { type: "string" }, keep: { type: "string" }, auto: { type: "boolean" }, share: { type: "string" }, lang: { type: "string" },
     },
   });
 } catch (err) {

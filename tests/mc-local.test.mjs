@@ -1053,6 +1053,54 @@ test("menu [P]: whitelist and operators — lists, on/off while stopped, add/op/
   }
 });
 
+test("menu [L]: Arabic menu — saved, shown in Arabic, answers نعم/لا, back to English", async () => {
+  const dir = join(tmp(), "server");
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /\[Y\/n\]/);
+    menu.stdin.write("n\n");
+    await waitFor(() => out, /\[L\] العربية/);
+    out = "";
+    menu.stdin.write("L\n");
+    await waitFor(() => out, /اختر/);
+    assert.match(out, /سيرفر ماينكرافت/);
+    assert.match(out, /\[1\] تشغيل السيرفر/);
+    assert.match(out, /\[L\] English/);
+    assert.match(out, /غير مثبّت — اختر \[5\]/);
+    assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).lang, "ar");
+    out = "";
+    menu.stdin.write("7\n\n\n\nنعم\n"); // [7]: keep RAM, port, backups; sharing: نعم = yes
+    await waitFor(() => out, /اضغط Enter للرجوع/);
+    assert.match(out, /الذاكرة بالـ MB/);
+    assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).share, true);
+    out = "";
+    menu.stdin.write("\nx\n");
+    await waitFor(() => out, /اختيار غير صحيح/);
+    out = "";
+    menu.stdin.write("\nl\n");
+    await waitFor(() => out, /\[L\] العربية/);
+    assert.match(out, /MINECRAFT SERVER/);
+    menu.stdin.write("0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
+  assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).lang, "en");
+});
+
+test("--lang: saved by init, a wrong value is an error", async () => {
+  const dir = tmp();
+  assert.equal((await run(["init", dir, "--lang", "AR"])).code, 0);
+  assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).lang, "ar");
+  const r = await run(["init", dir, "--lang", "fr"]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /--lang must be en or ar/);
+  writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ lang: "fr" }));
+  assert.match((await run(["status", dir])).err, /"lang" must be "en" or "ar".*mc-local init --lang en\|ar/);
+});
+
 test("menu exits cleanly when its input closes", async () => {
   const menu = spawn(process.execPath, [CLI, "menu", "--dir", join(tmp(), "s")], { stdio: ["pipe", "pipe", "pipe"] });
   const exited = new Promise((ok) => menu.on("exit", ok));
