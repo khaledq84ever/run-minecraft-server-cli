@@ -403,6 +403,157 @@ test("menu [U] with mods: warns, Enter = no; y moves the mods aside and updates"
   assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).version, "26.3");
 });
 
+/** A stopped fake server of <type> with the given files in mods/. */
+async function moddedServer(type, files) {
+  const srv = await fakeServer("1.21.1");
+  const p = join(srv.dir, "mc-local.json");
+  writeFileSync(p, JSON.stringify({ ...JSON.parse(readFileSync(p, "utf-8")), type }));
+  mkdirSync(join(srv.dir, "mods"));
+  for (const f of files) writeFileSync(join(srv.dir, "mods", f), "PK");
+  return srv;
+}
+
+test("mods: list, off/on by number or name, remove; only files in mods/ can be named", async () => {
+  const { dir } = await moddedServer("fabric", ["Sodium-0.6.jar", "lithium.jar", "readme.txt"]);
+  const mods = (...a) => run(["mods", ...a, "--dir", dir]);
+  const files = () => readdirSync(join(dir, "mods")).sort();
+  let r = await mods();
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /must be fabric mods for Minecraft 1\.21\.1/);
+  assert.match(r.out, /\[1\] lithium\.jar\n  \[2\] Sodium-0\.6\.jar\n/);
+  assert.doesNotMatch(r.out, /readme/);
+  r = await mods("off", "2");
+  assert.match(r.out, /Turned Sodium-0\.6\.jar off/);
+  assert.deepEqual(files(), ["Sodium-0.6.jar.disabled", "lithium.jar", "readme.txt"]);
+  assert.match((await mods("list")).out, /\[2\] Sodium-0\.6\.jar  \(off\)/);
+  assert.match((await mods("off", "sodium-0.6")).out, /already off/); // the name without .jar, any case
+  r = await mods("on", "Sodium-0.6.jar.disabled");
+  assert.match(r.out, /Turned Sodium-0\.6\.jar on/);
+  assert.deepEqual(files(), ["Sodium-0.6.jar", "lithium.jar", "readme.txt"]);
+  for (const bad of ["../mc-local.json", "readme.txt", "9", "0"]) {
+    r = await mods("remove", bad);
+    assert.equal(r.code, 1, bad);
+    assert.match(r.err, /No mod '.*' in mods\/\. See the list with: mc-local mods list/);
+  }
+  assert.equal(existsSync(join(dir, "mc-local.json")), true);
+  r = await mods("remove", "lithium");
+  assert.match(r.out, /Removed lithium\.jar\./);
+  assert.deepEqual(files(), ["Sodium-0.6.jar", "readme.txt"]);
+  r = await mods("off");
+  assert.equal(r.code, 1);
+  assert.match(r.err, /Which mod\?/);
+  r = await mods("delete", "1");
+  assert.match(r.err, /'mods delete' is not an action/);
+});
+
+test("mods: a mod both on and off is named, not guessed; turning one on never overwrites its twin", async () => {
+  const { dir } = await moddedServer("neoforge", ["a.jar", "a.jar.disabled"]);
+  let r = await run(["mods", "on", "a", "--dir", dir]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /'a' is both on and off \(a\.jar and a\.jar\.disabled\)/);
+  r = await run(["mods", "on", "a.jar.disabled", "--dir", dir]); // its file name picks one, but a.jar is in the way
+  assert.equal(r.code, 1);
+  assert.match(r.err, /already has a\.jar/);
+  assert.deepEqual(readdirSync(join(dir, "mods")).sort(), ["a.jar", "a.jar.disabled"]);
+});
+
+test("mods: Paper says it uses plugins; no server says install one", async () => {
+  const { dir } = await fakeServer();
+  let r = await run(["mods", "--dir", dir]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /A paper server doesn't load mods — mods work on Fabric, Forge and NeoForge\. Install one with: mc-local install fabric latest \(paper uses plugins/);
+  const empty = tmp();
+  await run(["init", empty]);
+  r = await run(["mods", "--dir", empty]);
+  assert.match(r.err, /No server installed yet/);
+  assert.doesNotMatch(r.err, /plugins/);
+});
+
+test("mods: changes are refused while the server runs (it loads them at start); the list still works", async () => {
+  const { dir } = await moddedServer("fabric", ["a.jar"]);
+  const server = startBg(["start", "--dir", dir]);
+  try {
+    await waitFor(() => server.out, /Done \(/);
+    for (const a of [["off", "1"], ["remove", "a"]]) {
+      const r = await run(["mods", ...a, "--dir", dir]);
+      assert.equal(r.code, 1);
+      assert.match(r.err, /Stop the server first \(mc-local stop\) — mods are loaded when it starts/);
+    }
+    assert.match((await run(["mods", "--dir", dir])).out, /\[1\] a\.jar/);
+    assert.deepEqual(readdirSync(join(dir, "mods")), ["a.jar"]);
+  } finally { await run(["stop", "--dir", dir]); server.proc.kill(); }
+});
+
+test("menu [M]: only for modded servers; lists, turns off/on, remove asks first (Enter = no); refuses while running", async () => {
+  const paper = await fakeServer();
+  const { dir } = await moddedServer("fabric", ["b.jar", "a.jar"]);
+  const open = (d) => {
+    const menu = spawn(process.execPath, [CLI, "menu", "--dir", d], { stdio: ["pipe", "pipe", "pipe"] });
+    const s = { menu, out: "" };
+    menu.stdout.on("data", (x) => (s.out += x));
+    menu.stderr.on("data", (x) => (s.out += x));
+    s.exited = new Promise((ok) => menu.on("exit", ok));
+    return s;
+  };
+  const p = open(paper.dir);
+  try {
+    await waitFor(() => p.out, /Choose/);
+    assert.doesNotMatch(p.out, /\[M\]/);
+    p.out = "";
+    p.menu.stdin.write("m\n");
+    await waitFor(() => p.out, /Press Enter/);
+    assert.match(p.out, /Not a valid choice/);
+    p.menu.stdin.write("\n0\n");
+    assert.equal(await p.exited, 0);
+  } finally { p.menu.kill(); }
+  const m = open(dir);
+  const files = () => readdirSync(join(dir, "mods")).sort();
+  let server;
+  try {
+    await waitFor(() => m.out, /\[M\] Mods/);
+    m.out = "";
+    m.menu.stdin.write("m\n1\n1\n"); // a.jar → off
+    await waitFor(() => m.out, /Press Enter/);
+    assert.match(m.out, /\[1\] a\.jar  on/);
+    assert.match(m.out, /Turned a\.jar off/);
+    assert.deepEqual(files(), ["a.jar.disabled", "b.jar"]);
+    m.out = "";
+    m.menu.stdin.write("\nm\n1\n1\n"); // and on again
+    await waitFor(() => m.out, /Press Enter/);
+    assert.match(m.out, /\[1\] a\.jar  off/);
+    assert.match(m.out, /Turned a\.jar on/);
+    m.out = "";
+    m.menu.stdin.write("\nm\n2\n2\n\n"); // remove b.jar: Enter = no
+    await waitFor(() => m.out, /Press Enter/);
+    assert.match(m.out, /Delete b\.jar\? .*\[y\/N\]/);
+    assert.deepEqual(files(), ["a.jar", "b.jar"]);
+    m.out = "";
+    m.menu.stdin.write("\nm\n2\n2\ny\n");
+    await waitFor(() => m.out, /Press Enter/);
+    assert.match(m.out, /Removed b\.jar/);
+    assert.deepEqual(files(), ["a.jar"]);
+    m.out = "";
+    m.menu.stdin.write("\nm\n7\n"); // no mod 7
+    await waitFor(() => m.out, /Press Enter/);
+    assert.match(m.out, /Not a valid choice/);
+    m.menu.stdin.write("\n");
+    await waitFor(() => m.out, /Choose/);
+    server = startBg(["start", "--dir", dir]);
+    await waitFor(() => server.out, /Done \(/);
+    m.out = "";
+    m.menu.stdin.write("m\n");
+    await waitFor(() => m.out, /Press Enter/);
+    assert.match(m.out, /\[1\] a\.jar  on/);
+    assert.match(m.out, /Stop the server first \(\[2\]\) to change mods/);
+    assert.doesNotMatch(m.out, /Mod number/);
+    m.menu.stdin.write("\n0\n");
+    assert.equal(await m.exited, 0, m.out);
+  } finally {
+    m.menu.kill();
+    if (server) { await run(["stop", "--dir", dir]); server.proc.kill(); }
+  }
+});
+
 test("install: a different Minecraft or loader with mods in mods/ says they must match; same version or a fresh folder says nothing", async () => {
   const dir = tmp();
   await run(["init", dir, "--java", fakeJava(dir)]);

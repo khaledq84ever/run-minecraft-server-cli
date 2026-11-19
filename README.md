@@ -90,6 +90,7 @@ Works the same on **Windows, macOS and Linux**. Download this repo (Code → Dow
   [3] Restart server        [7] Settings (RAM, port, backups, sharing)
   [4] Send a command        [8] Get Java automatically
   [9] Open server folder    [P] Players (whitelist, operators)
+  [M] Mods (turn on/off, remove)         ← only on a Fabric, Forge or NeoForge server
   [U] Update to the newest Minecraft (backs up first)   [L] العربية   [0] Exit
 ```
 
@@ -105,6 +106,9 @@ text (macOS Terminal and most Linux terminals do; the Windows console and Window
 wrong order).
 **[P] Players** shows who is allowed and who is an operator, turns the whitelist on or off, and adds or removes
 players and operators (adding needs the server running, because Minecraft checks the account).
+**[M] Mods** (Fabric, Forge and NeoForge servers) lists the mods in `server/mods`, turns one off or back on, or
+deletes it after asking. A mod that is off is kept as `<name>.jar.disabled`, which the loader skips, so you can try
+the server without it and turn it back on later. Change mods while the server is stopped; they load when it starts.
 Everything lives in the `server/` folder next to the launcher. The only thing you need first is
 [Node.js 22+](https://nodejs.org) — on Windows the `.bat` offers to install it with `winget`.
 
@@ -120,6 +124,9 @@ node mc-local.mjs command op Steve      # from ANY other terminal: type into the
 node mc-local.mjs backup                # .zip of every world — safe while running (flushes first)
 node mc-local.mjs restore               # put the newest backup back (or: restore backup-….zip)
 node mc-local.mjs update                # back up the worlds, then move to the newest Minecraft (+ its Java)
+node mc-local.mjs mods                  # Fabric/Forge/NeoForge: list mods/ (on and off)
+node mc-local.mjs mods off 2            # turn mod 2 off (kept as .jar.disabled); `mods on 2` turns it back on
+node mc-local.mjs mods remove sodium    # delete a mod file (by its number or name, with or without .jar)
 node mc-local.mjs init --backup-every 60 --keep 24   # automatic hourly backups while running, keep a day's worth
 node mc-local.mjs init --share on       # friends anywhere can join: start prints a bore.pub address (--share off to stop)
 node mc-local.mjs status                # running? version, port, join addresses, last backup
