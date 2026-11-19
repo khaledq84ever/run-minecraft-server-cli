@@ -90,7 +90,7 @@ Works the same on **Windows, macOS and Linux**. Download this repo (Code → Dow
   [3] Restart server        [7] Settings (RAM, port, backups, sharing)
   [4] Send a command        [8] Get Java automatically
   [9] Open server folder    [P] Players (whitelist, operators)
-  [0] Exit
+  [U] Update to the newest Minecraft (backs up first)   [0] Exit
 ```
 
 First run: press **Enter** and it sets up the newest Paper server and the Java it needs (Temurin from adoptium.net,
@@ -114,6 +114,7 @@ node mc-local.mjs start --ram 2048      # boot it (2 GB heap); this terminal is 
 node mc-local.mjs command op Steve      # from ANY other terminal: type into the server console
 node mc-local.mjs backup                # .zip of every world — safe while running (flushes first)
 node mc-local.mjs restore               # put the newest backup back (or: restore backup-….zip)
+node mc-local.mjs update                # back up the worlds, then move to the newest Minecraft (+ its Java)
 node mc-local.mjs init --backup-every 60 --keep 24   # automatic hourly backups while running, keep a day's worth
 node mc-local.mjs init --share on       # friends anywhere can join: start prints a bore.pub address (--share off to stop)
 node mc-local.mjs status                # running? version, port, join addresses, last backup
