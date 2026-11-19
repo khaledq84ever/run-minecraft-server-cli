@@ -1,5 +1,5 @@
 // Preload (node --import) that replaces fetch with stand-ins for every host mc-local downloads from — Paper,
-// Mojang, Fabric, Purpur and Adoptium — so install/java can be exercised thousands of times without touching
+// Mojang, Fabric, Purpur, NeoForge, Forge and Adoptium — so install/java can be exercised thousands of times without touching
 // the real ones. MOCK_FAULT makes them misbehave the way real hosts and connections do:
 //   drop-once / drop-always        the jar download breaks off after 100 KB
 //   corrupt-once / corrupt-always  the jar arrives complete but with the wrong bytes
@@ -18,6 +18,10 @@ import { readFileSync } from "node:fs";
 const fault = process.env.MOCK_FAULT || "";
 export const LATEST = "26.3";
 export const VERSIONS = ["1.21.1", "1.21.11", LATEST];
+/** NeoForge releases (with a beta and a snapshot alpha that must be skipped): 1.21.1, 1.21.11 and 26.3. */
+export const NEOFORGE = ["21.1.208", "21.1.209", "21.11.48", "26.3.0.0-alpha.1+snapshot-1", "26.3.0.112", "26.3.0.113", "26.3.0.114-beta"];
+/** Forge promotions: 1.16.5 is too old for mc-local; 1.21.1 has a recommended build older than its latest. */
+export const FORGE = { "1.16.5-recommended": "36.2.34", "1.21.1-latest": "52.1.5", "1.21.1-recommended": "52.1.0", "1.21.11-latest": "61.2.5", "26.3-latest": "66.1.9" };
 const hash = (algo, buf) => createHash(algo).update(buf).digest("hex");
 
 /** The jar a type+version serves: a real zip signature, then bytes that differ per type and version. */
@@ -95,6 +99,19 @@ globalThis.fetch = async (input) => {
       return json(empty ? {} : { build: "2501", md5: hash("md5", jarFor("purpur", v)) });
     }
     if ((m = /^\/v2\/purpur\/([^/]+)\/2501\/download$/.exec(path))) return fileResponse(jarFor("purpur", decodeURIComponent(m[1])), "");
+  }
+  if (u.hostname === "maven.neoforged.net") {
+    if (path === "/api/maven/versions/releases/net/neoforged/neoforge") return json(empty ? {} : { versions: NEOFORGE });
+    if ((m = /^\/releases\/net\/neoforged\/neoforge\/([^/]+)\/neoforge-\1-installer\.jar(\.sha1)?$/.exec(path))) {
+      if (!NEOFORGE.includes(m[1])) return notFound();
+      const jar = jarFor("neoforge", m[1]);
+      return m[2] ? new Response(fault === "api-garbage" ? "<html>oops</html>" : hash("sha1", jar)) : fileResponse(jar, "");
+    }
+  }
+  if (u.hostname === "files.minecraftforge.net" && path === "/net/minecraftforge/forge/promotions_slim.json") return json(empty ? {} : { promos: FORGE });
+  if (u.hostname === "maven.minecraftforge.net" && (m = /^\/net\/minecraftforge\/forge\/([^/]+)\/forge-\1-installer\.jar(\.sha1)?$/.exec(path))) {
+    const jar = jarFor("forge", m[1]);
+    return m[2] ? new Response(fault === "api-garbage" ? "<html>oops</html>" : hash("sha1", jar)) : fileResponse(jar, "");
   }
   if (u.hostname === "jars.invalid" && (m = /^\/(paper|vanilla)\/(.+)$/.exec(path))) return fileResponse(jarFor(m[1], m[2]), "");
 

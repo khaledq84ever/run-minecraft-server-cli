@@ -19,7 +19,7 @@ const VERSION = process.env.MC_TEST_VERSION || "1.21.1";
 const run = (args, opts = {}) => new Promise((ok) => execFile(process.execPath, [CLI, ...args], { timeout: 600000, ...opts },
   (e, out, err) => ok({ code: e ? e.code : 0, out, err })));
 
-for (const type of ["paper", "vanilla", "fabric", "purpur"]) {
+for (const type of ["paper", "vanilla", "fabric", "purpur", "forge", "neoforge"]) {
   test(`${type} ${VERSION}: download URL resolves and is reachable`, { skip: !NET && "set RUN_NETWORK_TESTS=1" }, async () => {
     const r = await run(["install", type, VERSION, "--print-url"]);
     assert.equal(r.code, 0, r.err);
@@ -35,7 +35,7 @@ for (const type of ["paper", "vanilla", "fabric", "purpur"]) {
   });
 }
 
-for (const type of ["paper", "vanilla", "fabric", "purpur"]) {
+for (const type of ["paper", "vanilla", "fabric", "purpur", "forge", "neoforge"]) {
   test(`${type} latest: resolves to a concrete stable version`, { skip: !NET && "set RUN_NETWORK_TESTS=1" }, async () => {
     const r = await run(["install", type, "latest", "--print-url"]);
     assert.equal(r.code, 0, r.err);

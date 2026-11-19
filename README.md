@@ -108,6 +108,7 @@ Everything lives in the `server/` folder next to the launcher. The only thing yo
 
 ```bash
 node mc-local.mjs install paper latest  # the newest server jar (Minecraft 26.3 today; or a version: 1.21.1)
+node mc-local.mjs install neoforge latest   # mods: NeoForge (or forge) for the newest Minecraft
 node mc-local.mjs java                  # download the Java this Minecraft version needs into ./java
 node mc-local.mjs init                  # create config + accept EULA
 node mc-local.mjs start --ram 2048      # boot it (2 GB heap); this terminal is the server console
@@ -127,7 +128,9 @@ offers to install it — newest Paper plus **Java 25** — with one Enter. `star
 needs by itself (into `<folder>/java`) when none is set up; a Java you chose with `--java` is never swapped.
 The server jar is always downloaded from its official source, never bundled (Mojang's EULA forbids redistributing it).
 
-Supported engines: **paper · vanilla · fabric · purpur**. Config lives in `mc-local.json`, created on `init`.
+Supported engines: **paper · vanilla · fabric · purpur · forge · neoforge**. Forge and NeoForge (for mods) are set
+up by running their official installer (checksum-verified) inside the server folder — it fetches Minecraft and its
+libraries — and start from the argument file it writes; put mods in `server/mods`. Forge runs for Minecraft 1.17 and newer. Config lives in `mc-local.json`, created on `init`.
 `--ram`, `--port`, `--java`, `--share`, `--backup-every` and `--keep` are saved there, so you only pass them once.
 If you edit the file by hand and a value is wrong, mc-local names the setting and the command that sets it again. Use `--dir <path>` (or `MC_LOCAL_DIR`)
 to manage a server in another folder, and `install <type> <ver> --print-url` to see the download link without downloading.
