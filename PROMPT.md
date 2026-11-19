@@ -8,13 +8,16 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
 
 ## What it is
 - mc-local.mjs — a single-file Node 22+ CLI with NO npm dependencies that runs a Minecraft server on your own PC
-  (Windows, macOS, Linux). Commands: menu, init, install <paper|vanilla|fabric|purpur> <version|latest>,
-  java [version], start, stop, restart, status, command <cmd>, backup, restore [zip].
-  Options: --dir, --java, --ram, --port, --share on|off, --backup-every <min>, --keep <n>, --force, --print-url.
+  (Windows, macOS, Linux). Commands: menu, init, install <paper|vanilla|fabric|purpur|forge|neoforge> <version|latest>,
+  java [version], start, stop, restart, status, command <cmd>, backup, restore [zip], update.
+  Options: --dir, --java, --ram, --port, --share on|off, --backup-every <min>, --keep <n>, --lang en|ar, --force,
+  --print-url.
 - Double-click launchers that open the interactive menu: Minecraft-Server.bat (Windows),
   Minecraft-Server.command (macOS), minecraft-server.sh (Linux); the server lives in ./server.
   Menu: [1] Start [2] Stop [3] Restart [4] Send command [5] Install/change version [6] Backup/restore
-  [7] Settings (RAM, port, backups, sharing) [8] Get Java [9] Open folder [0] Exit.
+  [7] Settings (RAM, port, backups, sharing) [8] Get Java [9] Open folder [P] Players (whitelist, ops)
+  [U] Update to the newest (backs up first) [L] Arabic/English [0] Exit; [R] Reset settings appears only when
+  mc-local.json is broken (the menu shows the problem and stays open; it used to close).
 - ch-cli.mjs — CLI for the CraftHost web panel (login, list, status, start/stop/restart, logs over WebSocket,
   create, delete with typed-name confirmation).
 - launcher-template.bat — one-click Windows launcher for a CraftHost-hosted server (/api/launcher/<token>/…).
@@ -52,6 +55,18 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   ("echo !var!| clip" re-parses it in a second cmd): write it to a file and redirect. A literal ! is written ^^!.
 - ch-cli: options a command does not have, or without a value, are errors; ids copied from `list` with their …
   work; non-JSON error replies are reported by HTTP status.
+
+- Forge/NeoForge: installer from maven (sha1), run with --installServer inside the folder (relative names only),
+  output in logs/mc-local-<type>-install.log; settings switch only once libraries/…/unix_args.txt (win_args.txt on
+  Windows) exists, so a failed install leaves the working server. start runs `java <flags> @<args file> nogui`.
+  NeoForge = newest stable build for that Minecraft (21.1.x → 1.21.1, 26.3.0.x → 26.3); Forge = recommended, else
+  latest, from promotions_slim.json, Minecraft 1.17+. The loader version is saved as "loader".
+- update: refuses while running; no-op when already newest; backs the worlds up FIRST (a failed backup stops it);
+  then the newest jar of the same type; then the Java it needs when mc-local manages Java (none chosen or <dir>/java).
+- [P] Players: whitelist on/off (server.properties while stopped, console command while running); add/remove/op/deop
+  only while running; names must be 3-16 of [A-Za-z0-9_] so typed text can't add a second command.
+- Arabic menu: every menu word is in MENU_TEXT (en, ar); yes/no also accepts نعم/لا; commands' own messages stay
+  English. Opt-in because the Windows console / Windows Terminal don't lay out right-to-left text (unverified there).
 
 ## Tests (all must stay green)
 - npm test — offline: fake Java (fake-java.cjs), mock CraftHost API, a --import fetch preload (flaky-fetch.mjs)
