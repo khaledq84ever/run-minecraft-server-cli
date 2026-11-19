@@ -89,7 +89,8 @@ Works the same on **Windows, macOS and Linux**. Download this repo (Code → Dow
   [2] Stop server           [6] Back up / restore
   [3] Restart server        [7] Settings (RAM, port, backups, sharing)
   [4] Send a command        [8] Get Java automatically
-  [9] Open server folder    [0] Exit
+  [9] Open server folder    [P] Players (whitelist, operators)
+  [0] Exit
 ```
 
 First run: press **Enter** and it sets up the newest Paper server and the Java it needs (Temurin from adoptium.net,
@@ -98,6 +99,8 @@ anywhere may join. Then **[1]** starts it; that window is the server console —
 the menu. With sharing on, the console shows **`Friends anywhere can join: bore.pub:NNNNN`** — your friends add
 that address in Minecraft (Multiplayer → Add Server). No account, no router settings; the address changes each
 start. Friends on the same Wi-Fi can always use your PC's local address (shown in the menu).
+**[P] Players** shows who is allowed and who is an operator, turns the whitelist on or off, and adds or removes
+players and operators (adding needs the server running, because Minecraft checks the account).
 Everything lives in the `server/` folder next to the launcher. The only thing you need first is
 [Node.js 22+](https://nodejs.org) — on Windows the `.bat` offers to install it with `winget`.
 

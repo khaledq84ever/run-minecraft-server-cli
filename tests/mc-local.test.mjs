@@ -833,6 +833,56 @@ test("menu: broken settings are shown in the menu (it used to close); [7] fixes 
   } finally { menu.kill(); }
 });
 
+test("menu [P]: whitelist and operators — lists, on/off while stopped, add/op/deop sent to the running server", async () => {
+  const { dir } = await fakeServer();
+  writeFileSync(join(dir, "whitelist.json"), JSON.stringify([{ uuid: "u1", name: "Alex" }]));
+  writeFileSync(join(dir, "ops.json"), JSON.stringify([{ uuid: "u2", name: "Steve", level: 4 }]));
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  let server;
+  try {
+    await waitFor(() => out, /\[P\] Players/);
+    out = "";
+    menu.stdin.write("p\n3\n"); // stopped: whitelist on is written to server.properties
+    await waitFor(() => out, /Press Enter/);
+    assert.match(out, /Whitelist : off/);
+    assert.match(out, /Allowed   : Alex/);
+    assert.match(out, /Operators : Steve/);
+    assert.match(readFileSync(join(dir, "server.properties"), "utf-8"), /^white-list=true$/m);
+    out = "";
+    menu.stdin.write("\np\n1\n"); // adding needs the running server (no name is asked)
+    await waitFor(() => out, /Press Enter/);
+    assert.match(out, /Start the server first/);
+    menu.stdin.write("\n");
+    await waitFor(() => out, /Choose/);
+    server = startBg(["start", "--dir", dir]);
+    await waitFor(() => server.out, /Done \(/);
+    for (const [pick, name, sent] of [["1", "Notch", "whitelist add Notch"], ["4", "Jeb_", "op Jeb_"], ["5", "Steve", "deop Steve"], ["2", "Alex", "whitelist remove Alex"]]) {
+      out = "";
+      menu.stdin.write(`p\n${pick}\n${name}\n`);
+      await waitFor(() => out, /Press Enter/);
+      await waitFor(() => server.out, new RegExp(`got: ${sent}`));
+      menu.stdin.write("\n");
+    }
+    out = "";
+    menu.stdin.write("p\n1\nbad name; stop\n"); // not a Minecraft name: nothing is sent
+    await waitFor(() => out, /Press Enter/);
+    assert.match(out, /not a Minecraft player name/);
+    assert.doesNotMatch(server.out, /got: whitelist add bad/);
+    out = "";
+    menu.stdin.write("\np\n3\n"); // running: the whitelist command
+    await waitFor(() => server.out, /got: whitelist off/); // the file says on now, so [3] turns it off
+    menu.stdin.write("\n0\n");
+    assert.equal(await exited, 0, out);
+  } finally {
+    menu.kill();
+    if (server) { await run(["stop", "--dir", dir]); server.proc.kill(); }
+  }
+});
+
 test("menu exits cleanly when its input closes", async () => {
   const menu = spawn(process.execPath, [CLI, "menu", "--dir", join(tmp(), "s")], { stdio: ["pipe", "pipe", "pipe"] });
   const exited = new Promise((ok) => menu.on("exit", ok));

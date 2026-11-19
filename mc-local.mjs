@@ -57,7 +57,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.6.13 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.7.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -664,6 +664,34 @@ function syncProperties(dir, port) {
     : text + `${text.endsWith("\n") || !text ? "" : "\n"}server-port=${port}\n`);
   return false;
 }
+
+/** One server.properties value (or undefined). */
+function readProperty(dir, key) {
+  try {
+    const m = readFileSync(join(dir, "server.properties"), "utf-8").match(new RegExp(`^${key}=(.*)$`, "m"));
+    return m ? m[1].trim() : undefined;
+  } catch { return undefined; }
+}
+
+/** Sets one server.properties value, adding it when missing. Only while the server is stopped: a running
+ *  server writes the file itself. */
+function writeProperty(dir, key, value) {
+  const p = join(dir, "server.properties");
+  const text = existsSync(p) ? readFileSync(p, "utf-8") : "";
+  const re = new RegExp(`^${key}=.*$`, "m");
+  writeFileSync(p, re.test(text) ? text.replace(re, `${key}=${value}`) : text + `${text.endsWith("\n") || !text ? "" : "\n"}${key}=${value}\n`);
+}
+
+/** The player names in whitelist.json / ops.json ([] when missing or unreadable). */
+function playerNames(dir, file) {
+  try {
+    const list = JSON.parse(readFileSync(join(dir, file), "utf-8"));
+    return Array.isArray(list) ? list.map((e) => e?.name).filter((n) => typeof n === "string") : [];
+  } catch { return []; }
+}
+
+/** A Java Edition player name: 3–16 letters, digits or _. Anything else is never put into a command. */
+const PLAYER_NAME = /^[A-Za-z0-9_]{3,16}$/;
 
 /** Resolves true if nothing is listening on the port (Minecraft binds every interface). */
 function portFree(port) {
@@ -1608,7 +1636,8 @@ async function menu(dir) {
     console.log(`  ${amber("[2]")} Stop server           ${amber("[6]")} Back up / restore`);
     console.log(`  ${amber("[3]")} Restart server        ${amber("[7]")} Settings (RAM, port, backups, sharing)`);
     console.log(`  ${amber("[4]")} Send a command        ${amber("[8]")} Get Java automatically`);
-    console.log(`  ${amber("[9]")} Open server folder    ${amber("[0]")} Exit`);
+    console.log(`  ${amber("[9]")} Open server folder    ${amber("[P]")} Players (whitelist, operators)`);
+    console.log(`  ${amber("[0]")} Exit`);
     if (broken) console.log(`  ${amber("[R]")} Reset settings to the defaults (the old file is kept)`);
     console.log(dim("  Running a server means you accept the Minecraft EULA: https://aka.ms/MinecraftEULA"));
     const choice = (await askLine(`\n  Choose ${amber("0-9")}: `)).toLowerCase();
@@ -1692,6 +1721,37 @@ async function menu(dir) {
         const need = requiredJava(cfg.version) || 21;
         const v = await askLine(`  Java version [${need}]: `);
         await run("java", v || String(need));
+        break;
+      }
+      case "p": {
+        const on = readProperty(dir, "white-list") === "true";
+        const list = (names) => (names.length ? names.join(", ") : dim("nobody yet"));
+        console.log(`  Whitelist : ${on ? green("on") + dim(" — only the players below can join") : "off" + dim(" — anyone with the address can try to join")}`);
+        console.log(`  Allowed   : ${list(playerNames(dir, "whitelist.json"))}`);
+        console.log(`  Operators : ${list(playerNames(dir, "ops.json"))}`);
+        console.log();
+        console.log(`  ${amber("[1]")} Allow a player (whitelist add)     ${amber("[2]")} Remove a player from the whitelist`);
+        console.log(`  ${amber("[3]")} Turn the whitelist ${on ? "off" : "on"}                ${amber("[4]")} Make a player an operator (op)`);
+        console.log(`  ${amber("[5]")} Remove an operator (deop)          ${dim("Enter = back")}`);
+        const pick = await askLine(`\n  Choose: `);
+        if (!pick) continue;
+        const up = isRunning(dir); // asked now: the server may have started or stopped since the menu was drawn
+        if (pick === "3") {
+          if (up) await run("command", "--", `whitelist ${on ? "off" : "on"}`);
+          else {
+            writeProperty(dir, "white-list", on ? "false" : "true");
+            console.log(`  Whitelist turned ${on ? "off" : "on"}. It applies when the server starts.`);
+          }
+          if (!on) console.log(dim("  Add your own name too ([1]), or you can't join either."));
+          break;
+        }
+        const action = { 1: "whitelist add", 2: "whitelist remove", 4: "op", 5: "deop" }[pick];
+        if (!action) { console.log(red("  Not a valid choice.")); break; }
+        // Minecraft looks the account up itself; with the server stopped there is nothing to ask.
+        if (!up) { console.log("  Start the server first ([1]) — Minecraft checks the player's account when you add them."); break; }
+        const name = await askLine("  Player name: ");
+        if (!PLAYER_NAME.test(name)) { console.log(red(`  '${name}' is not a Minecraft player name (3-16 letters, numbers or _).`)); break; }
+        await run("command", "--", `${action} ${name}`);
         break;
       }
       case "9": {
