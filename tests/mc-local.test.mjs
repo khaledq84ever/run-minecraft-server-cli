@@ -240,6 +240,88 @@ test("install: a stray extra word is an error, not silently ignored (it used to 
   assert.deepEqual(readdirSync(dir), []);
 });
 
+test("update: backs the worlds up, moves to the newest Minecraft of the same type, then says it is up to date", async () => {
+  const dir = tmp();
+  await run(["init", dir, "--java", fakeJava(dir)]); // the fake is Java 25: enough for 26.3
+  let r = await mocked(["install", "paper", "1.21.1", "--dir", dir]);
+  assert.equal(r.code, 0, r.out + r.err);
+  mkdirSync(join(dir, "world"));
+  writeFileSync(join(dir, "world", "level.dat"), "data");
+  r = await mocked(["update", "--dir", dir]);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /Backup saved: .*backup-.*\.zip/);
+  assert.ok(r.out.indexOf("Backup saved") < r.out.indexOf("Downloading paper 26.3"), "backup first, then the download");
+  assert.match(r.out, /Updated paper 1\.21\.1 → 26\.3/);
+  assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).version, "26.3");
+  const backups = readdirSync(dir).filter((f) => /^backup-.*\.zip$/.test(f));
+  assert.equal(backups.length, 1);
+  r = await mocked(["update", "--dir", dir]);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /already the newest \(paper 26\.3\)/);
+  assert.equal(readdirSync(dir).filter((f) => /^backup-.*\.zip$/.test(f)).length, 1, "no backup when nothing changes");
+});
+
+test("update: a Java mc-local manages (in <dir>/java) that is too old for the new version is replaced", { skip: WIN && "the stand-in Java is a shell script" }, async () => {
+  const base = tmp();
+  const mkJava = (name, ver) => {
+    const bin = join(base, name, "jdk-x", "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, "java"), `#!/bin/sh\necho 'openjdk version "${ver}"' >&2\n`);
+    chmodSync(join(bin, "java"), 0o755);
+    execFileSync("tar", ["-czf", join(base, `${name}.tgz`), "-C", join(base, name), "jdk-x"]);
+    return join(base, `${name}.tgz`);
+  };
+  const dir = join(base, "server");
+  assert.equal((await mocked(["java", "21", "--dir", dir], "", { env: { MOCK_JAVA_TGZ: mkJava("j21", "21.0.5") } })).code, 0);
+  assert.equal((await mocked(["install", "paper", "1.21.1", "--dir", dir])).code, 0);
+  const r = await mocked(["update", "--dir", dir], "", { env: { MOCK_JAVA_TGZ: mkJava("j25", "25.0.1") } });
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /needs Java 25 — getting it/);
+  assert.match(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).java, /^java\/jre-25\//);
+});
+
+test("menu [U]: asks, then updates to the newest", async () => {
+  const dir = tmp();
+  await run(["init", dir, "--java", fakeJava(dir)]);
+  assert.equal((await mocked(["install", "vanilla", "1.21.1", "--dir", dir])).code, 0);
+  const env = { ...process.env, MOCK_FAULT: "", MC_LOCAL_RETRY_MS: "5", NODE_OPTIONS: `--import=${pathToFileURL(MOCK).href}` };
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"], env });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /\[U\] Update/);
+    menu.stdin.write("u\n");
+    await waitFor(() => out, /Update vanilla 1\.21\.1 to the newest version\?/);
+    menu.stdin.write("\n");
+    await waitFor(() => out, /Press Enter/, 30000);
+    assert.match(out, /Updated vanilla 1\.21\.1 → 26\.3/);
+    menu.stdin.write("\n0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
+});
+
+test("update: refused while the server runs, and with nothing installed; a failed backup stops it", async () => {
+  const dir = tmp();
+  await run(["init", dir]);
+  let r = await mocked(["update", "--dir", dir]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /No server installed yet/);
+  writeFileSync(join(dir, "server.jar"), "x");
+  writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")), version: "1.21.1" }));
+  writeFileSync(join(dir, ".mc-local.pid"), String(process.pid)); // a live pid: this test runner
+  r = await mocked(["update", "--dir", dir]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /Stop the server first/);
+  unlinkSync(join(dir, ".mc-local.pid"));
+  writeFileSync(join(dir, "world"), "a file where the world folder belongs"); // backup can't read it
+  r = await mocked(["update", "--dir", dir]);
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.err, /nothing was updated/i);
+  assert.equal(readFileSync(join(dir, "server.jar"), "utf-8"), "x", "the old jar stays");
+});
+
 test("install accepts the type and 'latest' in any case (Paper LATEST)", async () => {
   const dir = tmp();
   const r = await mocked(["install", "Paper", "LATEST", "--dir", dir]);

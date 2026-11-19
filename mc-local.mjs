@@ -36,13 +36,14 @@ Commands:
   command <cmd>           Send one console command to the running server (e.g. command op Steve)
   backup [dir]            Zip world/, world_nether/, world_the_end/ (safe while running)
   restore [backup.zip]    Put a backup's worlds back (default: the newest); the current ones are kept aside
+  update [dir]            Back up the worlds, then move to the newest Minecraft of the same type (and its Java)
 
 Options:
   --dir   <path>          Server directory (default: $MC_LOCAL_DIR or current dir)
   --java  <path>          Java executable (default: java)
   --ram   <MB>            Max heap MB (default: 1024)
   --port  <port>          Server port (default: 25565)
-  --print-url             install/java: print the resolved download URL, don't download
+  --print-url             install/java/update: print the resolved download URL, don't download
   --force                 stop: kill the server if its console can't be reached (unsaved changes are lost)
                           install/java: download again even if already up to date
   --share on|off          Let friends anywhere join through a free tunnel (bore.pub): start prints the address
@@ -57,7 +58,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.7.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.8.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -1124,6 +1125,41 @@ async function install(dir, type, version, flags) {
   return withInstallLock(dir, () => fetchJar(dir, type, target, flags, versionHint));
 }
 
+/**
+ * Moves the server to the newest Minecraft of its type: backs the worlds up first (Minecraft upgrades a world
+ * when it loads it, and an upgraded world can't be opened by the old version again), installs the new jar,
+ * then fetches the Java it needs when mc-local manages Java (none chosen, or the one in <dir>/java).
+ */
+async function update(dir, flags) {
+  if (!existsSync(join(dir, "server.jar"))) throw new Error(hint("No server installed yet — choose [5].", "No server installed yet. Run: mc-local install paper latest"));
+  if (!flags["print-url"] && isRunning(dir)) throw new Error(`Stop the server first (${hint("[2]", "mc-local stop")}) — then update.`);
+  const cfg = loadConfig(dir);
+  const target = await resolveDownload(cfg.type, "latest");
+  if (flags["print-url"]) return console.log(target.url);
+  if (cfg.version === target.version && !flags.force) {
+    return console.log(`This server is already the newest (${cfg.type} ${target.version}); nothing to do.`);
+  }
+  if (WORLDS.some((w) => existsSync(join(dir, w)))) {
+    console.log(`Backing up the worlds before updating ${cfg.type} ${cfg.version} → ${target.version}…`);
+    try {
+      await backup(dir);
+    } catch (err) {
+      throw new Error(`Could not back up the worlds (${err.message}) — nothing was updated.`);
+    }
+  }
+  await withInstallLock(dir, () => fetchJar(dir, cfg.type, target, { ...flags, force: true }, (err) => err));
+  const now = loadConfig(dir);
+  const problem = javaProblem(dir, now);
+  const managed = now.java === "java" || !relative(join(dir, "java"), javaPath(dir, now.java)).startsWith("..");
+  if (problem && managed) {
+    console.log(`Minecraft ${target.version} needs Java ${problem.need || LATEST_JAVA} — getting it into ${join(dir, "java")}…`);
+    await installJava(dir, String(problem.need || LATEST_JAVA), {});
+  } else if (problem) console.log(`Note: ${problem.message}`);
+  console.log(green(`Updated ${cfg.type} ${cfg.version} → ${target.version}.`) +
+    (WORLDS.some((w) => existsSync(join(dir, w))) ? " If anything is wrong, the backup above puts the old worlds back (restore)." : "") +
+    ` Start it: ${hint("[1]", "mc-local start")}`);
+}
+
 async function fetchJar(dir, type, target, flags, versionHint) {
   const cfg = loadConfig(dir, ["type", "version"]);
   const jarPath = join(dir, "server.jar");
@@ -1637,7 +1673,7 @@ async function menu(dir) {
     console.log(`  ${amber("[3]")} Restart server        ${amber("[7]")} Settings (RAM, port, backups, sharing)`);
     console.log(`  ${amber("[4]")} Send a command        ${amber("[8]")} Get Java automatically`);
     console.log(`  ${amber("[9]")} Open server folder    ${amber("[P]")} Players (whitelist, operators)`);
-    console.log(`  ${amber("[0]")} Exit`);
+    console.log(`  ${amber("[U]")} Update to the newest Minecraft (backs up first)   ${amber("[0]")} Exit`);
     if (broken) console.log(`  ${amber("[R]")} Reset settings to the defaults (the old file is kept)`);
     console.log(dim("  Running a server means you accept the Minecraft EULA: https://aka.ms/MinecraftEULA"));
     const choice = (await askLine(`\n  Choose ${amber("0-9")}: `)).toLowerCase();
@@ -1723,6 +1759,13 @@ async function menu(dir) {
         await run("java", v || String(need));
         break;
       }
+      case "u": {
+        if (isRunning(dir)) { console.log("  Stop the server first ([2])."); break; }
+        if (!existsSync(join(dir, "server.jar"))) { console.log(red("  No server installed yet — choose [5] first.")); break; }
+        const ok = await askLine(`  Update ${cfg.type} ${cfg.version} to the newest version? The worlds are backed up first. [Y/n] `);
+        if (!/^n/i.test(ok)) await run("update");
+        break;
+      }
       case "p": {
         const on = readProperty(dir, "white-list") === "true";
         const list = (names) => (names.length ? names.join(", ") : dim("nobody yet"));
@@ -1792,14 +1835,14 @@ try {
 const { values: flags, positionals } = parsed;
 const cmd = flags.help ? "help" : positionals[0] || "help";
 /** How many words each command takes after its name; one more is a mistake, not something to ignore. */
-const MAX_ARGS = { menu: 1, init: 1, start: 1, console: 1, stop: 1, restart: 1, status: 1, backup: 1, restore: 1, install: 2, java: 1, help: Infinity, command: Infinity };
+const MAX_ARGS = { menu: 1, init: 1, start: 1, console: 1, stop: 1, restart: 1, status: 1, backup: 1, restore: 1, install: 2, java: 1, update: 1, help: Infinity, command: Infinity };
 if (positionals.length - 1 > (MAX_ARGS[cmd] ?? Infinity)) {
   const extra = positionals[MAX_ARGS[cmd] + 1];
   console.error(`Error: unexpected '${extra}' after 'mc-local ${positionals.slice(0, MAX_ARGS[cmd] + 1).join(" ")}'.` +
     (cmd === "install" || cmd === "java" ? ` To choose the server folder, use --dir ${extra}` : " Put a path with spaces in quotes."));
   process.exit(2);
 }
-const DIR_COMMANDS = ["init", "start", "stop", "restart", "status", "console", "backup", "menu"]; // restore's argument is a file
+const DIR_COMMANDS = ["init", "start", "stop", "restart", "status", "console", "backup", "menu", "update"]; // restore's argument is a file
 const dir = resolve(flags.dir || (DIR_COMMANDS.includes(cmd) && positionals[1]) || process.env.MC_LOCAL_DIR || process.cwd());
 
 try {
@@ -1832,6 +1875,9 @@ try {
       break;
     case "java":
       await installJava(dir, positionals[1], flags);
+      break;
+    case "update":
+      await update(dir, flags);
       break;
     case "backup":
       await backup(dir, { auto: !!flags.auto });
