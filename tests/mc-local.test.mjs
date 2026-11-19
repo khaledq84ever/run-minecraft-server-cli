@@ -796,6 +796,43 @@ test("menu [5]: the server type can be typed by name; a wrong answer installs no
   assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).type, "fabric");
 });
 
+test("menu: broken settings are shown in the menu (it used to close); [7] fixes a value, [R] resets the file", async () => {
+  const dir = tmp();
+  await run(["init", dir]);
+  writeFileSync(join(dir, "server.jar"), "jar"); // installed: no first-run question
+  writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ ram_mb: 100 }));
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /Choose/);
+    assert.match(out, /"ram_mb" must be a whole number of MB/);
+    assert.match(out, /\[R\] Reset settings/);
+    out = "";
+    menu.stdin.write("1\n"); // start with a bad setting: explained, the menu stays
+    await waitFor(() => out, /Press Enter/);
+    assert.match(out, /"ram_mb" must be/);
+    menu.stdin.write("\n7\n2048\n\n\n\n");
+    await waitFor(() => out, /Press Enter[\s\S]*Press Enter/);
+    assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).ram_mb, 2048);
+    writeFileSync(join(dir, "mc-local.json"), "{ not json"); // broken while the menu is open
+    out = "";
+    menu.stdin.write("\n");
+    await waitFor(() => out, /Choose/);
+    assert.match(out, /is not valid JSON/);
+    out = "";
+    menu.stdin.write("r\n");
+    await waitFor(() => out, /Press Enter/);
+    assert.match(out, /Settings reset/);
+    assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).ram_mb, 1024);
+    assert.ok(readdirSync(dir).some((f) => /^mc-local\.json\.bad-/.test(f)), "the old file is kept");
+    menu.stdin.write("\n0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
+});
+
 test("menu exits cleanly when its input closes", async () => {
   const menu = spawn(process.execPath, [CLI, "menu", "--dir", join(tmp(), "s")], { stdio: ["pipe", "pipe", "pipe"] });
   const exited = new Promise((ok) => menu.on("exit", ok));

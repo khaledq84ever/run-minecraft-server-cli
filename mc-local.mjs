@@ -57,7 +57,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.6.12 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.6.13 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -146,6 +146,18 @@ function saveConfig(dir, cfg) {
     try { unlinkSync(tmp); } catch {}
     if (!["EPERM", "EACCES", "EBUSY"].includes(err.code)) throw err;
     writeFileSync(p, text); // Windows: the file is held open (antivirus, an editor) — write it in place
+  }
+}
+
+/** For the menu: the settings with every wrong value replaced by its default, plus what was wrong (or null).
+ *  The menu stays open with this, so the user can fix the value in [7] or reset the file with [R]. */
+function loadConfigForMenu(dir) {
+  try { return { cfg: loadConfig(dir), broken: null }; } catch (err) {
+    let saved = {};
+    try { const s = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")); if (s && typeof s === "object" && !Array.isArray(s)) saved = s; } catch {}
+    const cfg = { ...DEFAULT_CONFIG, ...saved };
+    for (const [key, [ok]] of Object.entries(CONFIG_RULES)) if (!ok(cfg[key])) cfg[key] = DEFAULT_CONFIG[key];
+    return { cfg, broken: err.message };
   }
 }
 
@@ -1569,7 +1581,7 @@ async function menu(dir) {
   }
 
   for (;;) {
-    const cfg = loadConfig(dir);
+    const { cfg, broken } = loadConfigForMenu(dir);
     const running = isRunning(dir);
     const hasJar = existsSync(join(dir, "server.jar"));
     const problem = hasJar ? javaProblem(dir, cfg) : null;
@@ -1587,17 +1599,35 @@ async function menu(dir) {
       if (shared) console.log(`  Friends: ${amber(shared)}${dim("   anywhere in the world (Multiplayer → Add Server)")}`);
       else console.log(dim(`           friends anywhere: ${cfg.share ? "tunnel connecting…" : "turn on sharing in [7] Settings"}`));
     }
+    if (broken) {
+      console.log(red(`  Settings: ✗ ${broken}`));
+      console.log(dim("           Fix it in [7] Settings, or [R] to reset all settings to the defaults."));
+    }
     console.log(dim("  " + "─".repeat(50)));
     console.log(`  ${amber("[1]")} Start server          ${amber("[5]")} Install / change version`);
     console.log(`  ${amber("[2]")} Stop server           ${amber("[6]")} Back up / restore`);
     console.log(`  ${amber("[3]")} Restart server        ${amber("[7]")} Settings (RAM, port, backups, sharing)`);
     console.log(`  ${amber("[4]")} Send a command        ${amber("[8]")} Get Java automatically`);
     console.log(`  ${amber("[9]")} Open server folder    ${amber("[0]")} Exit`);
+    if (broken) console.log(`  ${amber("[R]")} Reset settings to the defaults (the old file is kept)`);
     console.log(dim("  Running a server means you accept the Minecraft EULA: https://aka.ms/MinecraftEULA"));
-    const choice = await askLine(`\n  Choose ${amber("0-9")}: `);
+    const choice = (await askLine(`\n  Choose ${amber("0-9")}: `)).toLowerCase();
     console.log();
 
+    // A setting that goes bad (the file is edited by hand, even while the menu is open) is explained here and
+    // the menu stays: it used to end the menu with the error.
+    try {
     switch (choice) {
+      case "r": {
+        if (!broken) { console.log(red("  Not a valid choice.")); break; }
+        const p = join(dir, "mc-local.json");
+        const kept = `${p}.bad-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+        renameSync(p, kept);
+        await init(dir, {}, { quiet: true });
+        console.log(green(`  Settings reset to the defaults. The old file is kept as ${basename(kept)}.`));
+        console.log(dim("  Set RAM, port and sharing again in [7] if you had changed them."));
+        break;
+      }
       case "1":
         if (running) console.log("  Already running — use [4] to send commands or [2] to stop.");
         else await startHere();
@@ -1674,6 +1704,9 @@ async function menu(dir) {
         process.exit(0);
       default:
         console.log(red("  Not a valid choice."));
+    }
+    } catch (err) {
+      console.log(red(`  ${err.message}`));
     }
     await pauseForKey();
   }
