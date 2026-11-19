@@ -36,7 +36,8 @@ Commands:
   command <cmd>           Send one console command to the running server (e.g. command op Steve)
   backup [dir]            Zip world/, world_nether/, world_the_end/ (safe while running)
   restore [backup.zip]    Put a backup's worlds back (default: the newest); the current ones are kept aside
-  update [dir]            Back up the worlds, then move to the newest Minecraft of the same type (and its Java)
+  update [dir]            Back up the worlds, then move to the newest Minecraft of the same type (and its Java);
+                          with mods for the old version it stops — --force moves them to mods-before-<version>/
 
 Options:
   --dir   <path>          Server directory (default: $MC_LOCAL_DIR or current dir)
@@ -59,7 +60,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.10.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.10.2 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -1283,6 +1284,12 @@ async function install(dir, type, version, flags) {
  * when it loads it, and an upgraded world can't be opened by the old version again), installs the new jar,
  * then fetches the Java it needs when mc-local manages Java (none chosen, or the one in <dir>/java).
  */
+/** The mod files a Fabric/Forge/NeoForge server loads from <dir>/mods. */
+function modFiles(dir, cfg) {
+  if (!["fabric", ...MODDED].includes(cfg.type)) return [];
+  try { return readdirSync(join(dir, "mods")).filter((f) => f.toLowerCase().endsWith(".jar")); } catch { return []; }
+}
+
 async function update(dir, flags) {
   if (!serverInstalled(dir, loadConfigForMenu(dir).cfg)) throw new Error(hint("No server installed yet — choose [5].", "No server installed yet. Run: mc-local install paper latest"));
   if (!flags["print-url"] && isRunning(dir)) throw new Error(`Stop the server first (${hint("[2]", "mc-local stop")}) — then update.`);
@@ -1291,6 +1298,13 @@ async function update(dir, flags) {
   if (flags["print-url"]) return console.log(target.url);
   if (cfg.version === target.version && cfg.loader === target.loader && !flags.force) {
     return console.log(`This server is already the newest (${cfg.type} ${target.version}); nothing to do.`);
+  }
+  // Mods are made for one Minecraft version: old ones in mods/ stop the new server from starting.
+  const mods = cfg.version !== target.version ? modFiles(dir, cfg) : [];
+  if (mods.length && !flags.force) {
+    throw new Error(`${mods.length} mod${mods.length > 1 ? "s" : ""} in mods/ (${mods.slice(0, 3).join(", ")}${mods.length > 3 ? ", …" : ""}) ` +
+      `${mods.length > 1 ? "are" : "is"} made for Minecraft ${cfg.version}, so the server would not start on ${target.version}. ` +
+      `Nothing was changed. Get versions of them for ${target.version}, or update anyway with ${hint("[U] and y", "mc-local update --force")} — the old mods are then moved to mods-before-${cfg.version}/.`);
   }
   if (WORLDS.some((w) => existsSync(join(dir, w)))) {
     console.log(`Backing up the worlds before updating ${cfg.type} ${cfg.version} → ${target.version}…`);
@@ -1301,6 +1315,16 @@ async function update(dir, flags) {
     }
   }
   await withInstallLock(dir, () => fetchJar(dir, cfg.type, target, { ...flags, force: true }, (err) => err));
+  if (mods.length) { // only once the new server is in: a failed update leaves everything as it was
+    let aside = join(dir, `mods-before-${cfg.version}`);
+    for (let n = 2; existsSync(aside); n++) aside = join(dir, `mods-before-${cfg.version}-${n}`);
+    try {
+      renameSync(join(dir, "mods"), aside);
+      console.log(`Moved the ${mods.length} old mod${mods.length > 1 ? "s" : ""} to ${basename(aside)}/ — put versions for ${target.version} in mods/.`);
+    } catch (err) {
+      console.warn(`Warning: could not move mods/ aside (${err.message}). Remove the old mods before starting, or the server won't start.`);
+    }
+  }
   const now = loadConfig(dir);
   const problem = javaProblem(dir, now);
   if (problem && javaIsManaged(dir, now.java)) {
@@ -1798,6 +1822,7 @@ const MENU_TEXT = {
     shareUnchanged: "  Sharing not changed — answer y or n.",
     javaVerAsk: (n) => `  Java version [${n}]: `,
     updateAsk: (t, v) => `  Update ${t} ${v} to the newest version? The worlds are backed up first. [Y/n] `,
+    updateModsAsk: (t, v, n) => `  Update ${t} ${v} to the newest version? Your ${n} mod(s) are made for ${v}: if Minecraft changes, they are moved to\n  mods-before-${v}/ and you put new versions in mods/. The worlds are backed up first. [y/N] `,
     wl: "  Whitelist :", allowed: "  Allowed   :", ops: "  Operators :", nobody: "nobody yet",
     wlOn: "on", wlOff: "off", wlOnNote: " — only the players below can join", wlOffNote: " — anyone with the address can try to join",
     p1: "Allow a player (whitelist add)", p2: "Remove a player from the whitelist",
@@ -1864,6 +1889,7 @@ const MENU_TEXT = {
     shareUnchanged: "  لم تتغير المشاركة — أجب بـ y أو n (أو نعم / لا).",
     javaVerAsk: (n) => `  إصدار Java [${n}]: `,
     updateAsk: (t, v) => `  تحديث ${t} ${v} إلى أحدث إصدار؟ تُؤخذ نسخة احتياطية من العوالم أولاً. [Y/n] `,
+    updateModsAsk: (t, v, n) => `  تحديث ${t} ${v} إلى أحدث إصدار؟ المودات (${n}) مصنوعة لـ ${v}: إن تغيّر إصدار ماينكرافت تُنقل إلى\n  mods-before-${v}/ وتضع نسخاً جديدة منها في mods/. تُؤخذ نسخة احتياطية من العوالم أولاً. [y/N] `,
     wl: "  القائمة البيضاء :", allowed: "  المسموح لهم     :", ops: "  المشرفون        :", nobody: "لا أحد بعد",
     wlOn: "مفعّلة", wlOff: "متوقفة", wlOnNote: " — يدخل فقط اللاعبون أدناه", wlOffNote: " — أي شخص لديه العنوان يمكنه محاولة الدخول",
     p1: "السماح للاعب (whitelist add)", p2: "إزالة لاعب من القائمة البيضاء",
@@ -2068,6 +2094,12 @@ async function menu(dir) {
       case "u": {
         if (isRunning(dir)) { console.log(t.stopFirst); break; }
         if (!serverInstalled(dir, cfg)) { console.log(red(t.noServerShort)); break; }
+        const mods = modFiles(dir, cfg);
+        if (mods.length) { // they are for this Minecraft version; the update moves them aside (only if the version changes)
+          const ok = await askLine(t.updateModsAsk(cfg.type, cfg.version, mods.length));
+          if (saidYes(ok)) await run("update", "--force");
+          break;
+        }
         const ok = await askLine(t.updateAsk(cfg.type, cfg.version));
         if (!saidNo(ok)) await run("update");
         break;

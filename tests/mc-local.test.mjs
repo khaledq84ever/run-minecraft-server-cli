@@ -351,6 +351,71 @@ test("neoforge: installs the newest stable build through its installer, starts f
   assert.match(r.out, /JAR:\s+neoforge 26\.3\.0\.113/);
 });
 
+test("update: mods made for the old Minecraft stop it (the server would not start); --force moves them aside", async () => {
+  const dir = tmp();
+  await run(["init", dir, "--java", fakeJava(dir)]);
+  assert.equal((await mocked(["install", "neoforge", "1.21.1", "--dir", dir], "", { env: { FAKE_INSTALL_OUT: neoArgs("21.1.209") } })).code, 0);
+  mkdirSync(join(dir, "mods"));
+  writeFileSync(join(dir, "mods", "ferritecore-7.0.3-neoforge.jar"), "PK");
+  writeFileSync(join(dir, "mods", "notes.txt"), "not a mod");
+  mkdirSync(join(dir, "world"));
+  writeFileSync(join(dir, "world", "level.dat"), "data");
+  const env = { env: { FAKE_INSTALL_OUT: neoArgs("26.3.0.113") } };
+  let r = await mocked(["update", "--dir", dir], "", env);
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.err, /1 mod in mods\/ \(ferritecore-7\.0\.3-neoforge\.jar\) is made for Minecraft 1\.21\.1.*Nothing was changed.*mc-local update --force/);
+  assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).version, "1.21.1");
+  assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith("backup-")), [], "no backup for an update that didn't happen");
+  r = await mocked(["update", "--dir", dir, "--force"], "", env);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /Moved the 1 old mod to mods-before-1\.21\.1\//);
+  assert.equal(existsSync(join(dir, "mods")), false);
+  assert.deepEqual(readdirSync(join(dir, "mods-before-1.21.1")).sort(), ["ferritecore-7.0.3-neoforge.jar", "notes.txt"]);
+  assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).version, "26.3");
+});
+
+test("menu [U] with mods: warns, Enter = no; y moves the mods aside and updates", async () => {
+  const dir = tmp();
+  await run(["init", dir, "--java", fakeJava(dir)]);
+  const menuEnv = { ...process.env, MOCK_FAULT: "", MC_LOCAL_RETRY_MS: "5", NODE_OPTIONS: `--import=${pathToFileURL(MOCK).href}`, FAKE_INSTALL_OUT: neoArgs("21.1.209") + ";" + neoArgs("26.3.0.113") };
+  assert.equal((await mocked(["install", "neoforge", "1.21.1", "--dir", dir], "", { env: { FAKE_INSTALL_OUT: neoArgs("21.1.209") } })).code, 0);
+  mkdirSync(join(dir, "mods"));
+  writeFileSync(join(dir, "mods", "a.jar"), "PK");
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"], env: menuEnv });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /Choose/);
+    out = "";
+    menu.stdin.write("u\n\n"); // Enter = no
+    await waitFor(() => out, /Press Enter/);
+    assert.match(out, /Your 1 mod\(s\) are made for 1\.21\.1.*\[y\/N\]/s);
+    assert.equal(existsSync(join(dir, "mods", "a.jar")), true);
+    out = "";
+    menu.stdin.write("\nu\ny\n");
+    await waitFor(() => out, /Press Enter/, 30000);
+    assert.match(out, /Moved the 1 old mod to mods-before-1\.21\.1/);
+    menu.stdin.write("\n0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
+  assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).version, "26.3");
+});
+
+test("update: Paper plugins don't stop it (plugins usually keep working)", async () => {
+  const dir = tmp();
+  await run(["init", dir, "--java", fakeJava(dir)]);
+  assert.equal((await mocked(["install", "paper", "1.21.1", "--dir", dir])).code, 0);
+  mkdirSync(join(dir, "plugins"));
+  writeFileSync(join(dir, "plugins", "x.jar"), "PK");
+  mkdirSync(join(dir, "mods")); // a leftover mods/ folder means nothing to Paper
+  writeFileSync(join(dir, "mods", "y.jar"), "PK");
+  const r = await mocked(["update", "--dir", dir]);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(existsSync(join(dir, "mods", "y.jar")), true);
+});
+
 test("forge: prefers the recommended build; too old or unknown versions are named; a failed installer changes nothing", async () => {
   const dir = tmp();
   await run(["init", dir, "--java", fakeJava(dir)]);
