@@ -25,7 +25,7 @@ Usage: mc-local <command> [args] [options]
 Commands:
   menu                    Interactive menu (what the double-click launchers open)
   init [dir]              Create server directory with default files
-  install <type> <ver>    Download server JAR (paper, vanilla, fabric, purpur); <ver> may be 'latest'
+  install <type> <ver>    Install a server: paper, vanilla, fabric, purpur, forge, neoforge; <ver> may be 'latest'
   java [version]          Download a private Java into <dir>/java (default: what the server needs;
                           start does this by itself when no suitable Java is found)
   start [dir]             Start the server; this terminal becomes its console
@@ -58,7 +58,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.8.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.9.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -86,7 +86,9 @@ function jvmFlags(ramMb) {
 /** The Java the newest Minecraft needs (26.x: 25, the current LTS). Used while the version is still "latest". */
 const LATEST_JAVA = 25;
 const DEFAULT_CONFIG = { java: "java", ram_mb: 1024, port: 25565, type: "paper", version: "latest", backup_every_min: 0, backup_keep: 10, share: false };
-const SERVER_TYPES = ["paper", "vanilla", "fabric", "purpur"];
+const SERVER_TYPES = ["paper", "vanilla", "fabric", "purpur", "forge", "neoforge"];
+/** Installed by their own installer (a Java program) and started through the argument file it writes. */
+const MODDED = ["forge", "neoforge"];
 const WORLDS = ["world", "world_nether", "world_the_end"];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /** Pause before a retry; the tests shorten it. */
@@ -102,7 +104,9 @@ const CONFIG_RULES = {
   backup_keep: [(v) => Number.isInteger(v) && v >= 1 && v <= 1000, "a whole number between 1 and 1000", "mc-local init --keep <n>"],
   share: [(v) => typeof v === "boolean", "true or false", "mc-local init --share on|off"],
   java: [(v) => typeof v === "string" && v !== "" && !/["\r\n]/.test(v), "the path of the java program", "mc-local java"],
-  type: [(v) => SERVER_TYPES.includes(v), "one of paper, vanilla, fabric, purpur", "mc-local install <type> <version>"],
+  type: [(v) => SERVER_TYPES.includes(v), `one of ${SERVER_TYPES.join(", ")}`, "mc-local install <type> <version>"],
+  // Part of a path under libraries/: digits first, no slashes.
+  loader: [(v) => v === undefined || (typeof v === "string" && /^\d[\w.+-]*$/.test(v)), 'a Forge/NeoForge version like "26.3.0.113"', "mc-local install <type> <version>"],
   version: [(v) => typeof v === "string" && v !== "", 'a version in quotes, like "1.21.1"', "mc-local install <type> <version>"],
 };
 const FLAG_KEYS = { ram: "ram_mb", port: "port", "backup-every": "backup_every_min", keep: "backup_keep", share: "share", java: "java" };
@@ -721,7 +725,7 @@ async function init(dir, flags, { quiet = false } = {}) {
       (cfg.backup_every_min > 0 ? `backup every ${cfg.backup_every_min} min (keep ${cfg.backup_keep})` : "automatic backups off") +
       `, sharing with friends anywhere ${cfg.share ? "on" : "off"}.`);
   }
-  if (!existsSync(join(dir, "server.jar"))) console.log(hint("No server installed yet.", "No server.jar found. Run: mc-local install paper latest"));
+  if (!serverInstalled(dir, cfg)) console.log(hint("No server installed yet.", "No server.jar found. Run: mc-local install paper latest"));
   console.log("Initialized server at", dir);
 }
 
@@ -752,8 +756,9 @@ async function startServer(dir, flags) {
     return;
   }
   const cfg = applyFlags(dir, loadConfig(dir, replacedBy(flags)), flags);
-  if (!existsSync(join(dir, "server.jar"))) {
-    throw new Error("No server.jar found. Run: mc-local install <type> <version>");
+  if (!serverInstalled(dir, cfg)) {
+    throw new Error(MODDED.includes(cfg.type) ? `${cfg.type} is not installed here. Run: mc-local install ${cfg.type} ${cfg.version}`
+      : "No server.jar found. Run: mc-local install <type> <version>");
   }
   let problem = javaProblem(dir, cfg);
   if (problem && cfg.java === "java") {
@@ -780,7 +785,8 @@ async function startServer(dir, flags) {
   if (cfg.ram_mb > totalMb * 0.75) {
     console.warn(`Warning: ${cfg.ram_mb} MB is most of this computer's ${totalMb} MB; the server reserves it all at start, so other programs may slow down.`);
   }
-  const javaArgs = [`-Xmx${cfg.ram_mb}M`, `-Xms${cfg.ram_mb}M`, ...jvmFlags(cfg.ram_mb), "-jar", "server.jar", "nogui"];
+  const javaArgs = [`-Xmx${cfg.ram_mb}M`, `-Xms${cfg.ram_mb}M`, ...jvmFlags(cfg.ram_mb),
+    ...(MODDED.includes(cfg.type) ? [`@${argsFile(cfg)}`] : ["-jar", "server.jar"]), "nogui"];
   console.log(`Starting Minecraft server (${cfg.type} ${cfg.version}, ${cfg.ram_mb} MB, port ${cfg.port})…`);
   console.log("Type server commands here (e.g. 'op <name>'). Type 'stop' to shut it down.");
   const proc = spawnJava(java, javaArgs, { cwd: dir, stdio: ["pipe", "pipe", "inherit"] });
@@ -905,7 +911,8 @@ function lanAddress() {
 function serverStatus(dir) {
   const running = isRunning(dir);
   const cfg = loadConfig(dir);
-  const jarSize = existsSync(join(dir, "server.jar"))
+  const jarSize = MODDED.includes(cfg.type) ? (serverInstalled(dir, cfg) ? `${cfg.type} ${cfg.loader}` : "not installed")
+    : existsSync(join(dir, "server.jar"))
     ? (statSync(join(dir, "server.jar")).size / 1024 / 1024).toFixed(1) + " MB"
     : "N/A";
   console.log(`Directory: ${dir}`);
@@ -1052,6 +1059,43 @@ function removeDeadParts(dest) {
 }
 
 /** Resolves "latest" to the newest stable Minecraft version the given server type supports. */
+/** Compares dotted version numbers: 1.21.11 is newer than 1.21.9. */
+function compareVersions(a, b) {
+  const x = a.split(".").map(Number), y = b.split(".").map(Number);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0);
+  return 0;
+}
+const newestOf = (list) => list.reduce((a, b) => (compareVersions(a, b) >= 0 ? a : b));
+
+/** NeoForge's own version → the Minecraft it is for: 21.1.209 → 1.21.1, 21.0.5 → 1.21, 26.3.0.113 → 26.3,
+ *  26.1.2.127 → 26.1.2. */
+function neoforgeMinecraft(v) {
+  const p = v.split(".");
+  if (Number(p[0]) >= 26) return p[2] === "0" ? `${p[0]}.${p[1]}` : `${p[0]}.${p[1]}.${p[2]}`;
+  return p[1] === "0" ? `1.${p[0]}` : `1.${p[0]}.${p[1]}`;
+}
+const NEOFORGE_MAVEN = "https://maven.neoforged.net/releases/net/neoforged/neoforge";
+const FORGE_MAVEN = "https://maven.minecraftforge.net/net/minecraftforge/forge";
+/** Forge before 1.17 starts differently (no argument file); mc-local runs 1.17 and newer. */
+const FORGE_OLDEST = "1.17";
+/** Stable NeoForge releases (betas and snapshot alphas left out). */
+const neoforgeReleases = () => getFrom("https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge",
+  (d) => (Array.isArray(d.versions) ? d.versions.filter((v) => typeof v === "string" && /^\d+(\.\d+){2,3}$/.test(v)) : null));
+/** Forge's "<minecraft>-recommended" / "<minecraft>-latest" → Forge version. */
+const forgePromos = () => getFrom("https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json",
+  (d) => (d.promos && typeof d.promos === "object" && !Array.isArray(d.promos) ? d.promos : null));
+/** The Minecraft versions Forge has a promoted build for, from 1.17 on. */
+const forgeMinecrafts = (promos) => [...new Set(Object.keys(promos).map((k) => /^(\d+\.\d+(?:\.\d+)?)-(?:recommended|latest)$/.exec(k)?.[1]).filter(Boolean))]
+  .filter((v) => compareVersions(v, FORGE_OLDEST) >= 0);
+/** A maven .sha1 file: 40 hex digits. */
+async function getSha1(url) {
+  const res = await fetchRetry(url);
+  if (!res.ok) throw new Error(`${url} → HTTP ${res.status}`);
+  const text = (await res.text()).trim().split(/\s/)[0].toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(text)) throw unexpectedAnswer(url);
+  return text;
+}
+
 async function latestVersion(type) {
   switch (type) {
     case "paper": {
@@ -1062,6 +1106,16 @@ async function latestVersion(type) {
       return getFrom("https://meta.fabricmc.net/v2/versions/game", (d) => d.find((v) => v.stable).version);
     case "purpur":
       return getFrom("https://api.purpurmc.org/v2/purpur", (d) => d.versions.at(-1)); // oldest first
+    case "neoforge": {
+      const all = await neoforgeReleases();
+      if (!all.length) throw unexpectedAnswer("https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge");
+      return neoforgeMinecraft(newestOf(all));
+    }
+    case "forge": {
+      const all = forgeMinecrafts(await forgePromos());
+      if (!all.length) throw unexpectedAnswer("https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json");
+      return newestOf(all);
+    }
     default:
       return "latest"; // vanilla resolves it from its own manifest
   }
@@ -1106,9 +1160,101 @@ async function resolveExact(type, version) {
       const b = await getFrom(`https://api.purpurmc.org/v2/purpur/${encodeURIComponent(version)}/latest`, (d) => (d.build ? d : null));
       return { url: `https://api.purpurmc.org/v2/purpur/${encodeURIComponent(version)}/${encodeURIComponent(b.build)}/download`, md5: b.md5 };
     }
+    case "neoforge": {
+      const builds = (await neoforgeReleases()).filter((v) => neoforgeMinecraft(v) === version);
+      if (!builds.length) throw new Error(`No NeoForge for Minecraft ${version} (NeoForge starts at 1.20.2)`);
+      const loader = newestOf(builds);
+      const url = `${NEOFORGE_MAVEN}/${loader}/neoforge-${loader}-installer.jar`;
+      return { url, sha1: await getSha1(`${url}.sha1`), loader };
+    }
+    case "forge": {
+      if (!/^\d+\.\d+(\.\d+)?$/.test(version) || compareVersions(version, FORGE_OLDEST) < 0) {
+        throw new Error(`mc-local runs Forge for Minecraft ${FORGE_OLDEST} and newer, not ${version}`);
+      }
+      const promos = await forgePromos();
+      const loader = promos[`${version}-recommended`] || promos[`${version}-latest`];
+      if (typeof loader !== "string" || !/^\d[\w.+-]*$/.test(loader)) throw new Error(`No Forge for Minecraft ${version}`);
+      const full = `${version}-${loader}`;
+      const url = `${FORGE_MAVEN}/${full}/forge-${full}-installer.jar`;
+      return { url, sha1: await getSha1(`${url}.sha1`), loader };
+    }
     default:
       throw new Error(`Unknown type: ${type} (use ${SERVER_TYPES.join(", ")})`);
   }
+}
+
+/** Where a Forge/NeoForge install keeps the Java argument file that starts it (named per OS). */
+function argsFile(cfg) {
+  const name = IS_WIN ? "win_args.txt" : "unix_args.txt";
+  return cfg.type === "neoforge" ? `libraries/net/neoforged/neoforge/${cfg.loader}/${name}`
+    : `libraries/net/minecraftforge/forge/${cfg.version}-${cfg.loader}/${name}`;
+}
+
+/** Is a server of the saved type installed here (server.jar, or Forge/NeoForge's argument file)? */
+function serverInstalled(dir, cfg) {
+  return MODDED.includes(cfg.type) ? !!cfg.loader && existsSync(join(dir, argsFile(cfg))) : existsSync(join(dir, "server.jar"));
+}
+
+/** mc-local looks after this Java: none chosen ("java" from PATH), or the one it put in <dir>/java. */
+function javaIsManaged(dir, java) {
+  return java === "java" || !relative(join(dir, "java"), javaPath(dir, java)).startsWith("..");
+}
+
+/**
+ * Forge/NeoForge: downloads the installer (sha1-checked), gets the Java it needs, runs it with --installServer
+ * in the server folder, and switches the settings over only when the argument file it writes is there. A
+ * failed install leaves the settings, and so the server that worked, as they were.
+ */
+async function installModded(dir, type, target, flags) {
+  const cfg = loadConfig(dir, ["type", "version"]);
+  const next = { ...cfg, type, version: target.version, loader: target.loader };
+  const name = type === "neoforge" ? "NeoForge" : "Forge";
+  if (!flags.force && cfg.type === type && cfg.version === target.version && cfg.loader === target.loader && serverInstalled(dir, next)) {
+    return console.log(`${type} ${target.version} (${name} ${target.loader}) is already installed and up to date; nothing downloaded.`);
+  }
+  let problem = javaProblem(dir, next);
+  if (problem && javaIsManaged(dir, next.java)) {
+    const need = problem.need || LATEST_JAVA;
+    console.log(`${name}'s installer needs Java ${need} — getting it into ${join(dir, "java")} (one time)…`);
+    await fetchJava(dir, need, {});
+    next.java = loadConfig(dir, ["type", "version"]).java;
+    problem = javaProblem(dir, next);
+  }
+  if (problem) throw new Error(problem.message);
+
+  const installerName = `.mc-local-${type}-installer.jar`;
+  const installer = join(dir, installerName);
+  const logPath = join(dir, "logs", `mc-local-${type}-install.log`);
+  console.log(`Downloading the ${name} ${target.loader} installer (Minecraft ${target.version})…`);
+  console.log("From:", target.url);
+  try {
+    await download(target.url, installer, { sha1: target.sha1, jar: true }, `${name} installer download`);
+    console.log(`Installing ${name} — it downloads Minecraft and its libraries (a minute or two)…`);
+    mkdirSync(join(dir, "logs"), { recursive: true });
+    // Relative names only, from inside the folder: a .cmd Java runs through the shell, where a path with
+    // spaces would split. --installServer with no folder installs into the current one.
+    const result = await new Promise((done) => {
+      const log = createWriteStream(logPath);
+      const proc = spawnJava(javaPath(dir, next.java), ["-jar", installerName, "--installServer"], { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
+      const dots = setInterval(() => process.stdout.write("."), 3000);
+      proc.stdout.pipe(log, { end: false });
+      proc.stderr.pipe(log, { end: false });
+      const finish = (r) => { clearInterval(dots); process.stdout.write("\n"); log.end(() => done(r)); };
+      proc.on("error", (err) => finish({ error: err }));
+      proc.on("close", (code) => finish({ code }));
+    });
+    if (result.error || result.code !== 0 || !existsSync(join(dir, argsFile(next)))) {
+      let tail = "";
+      try { tail = readFileSync(logPath, "utf-8").trim().split(/\r?\n/).slice(-6).map((l) => "  " + l).join("\n"); } catch {}
+      const why = result.error ? result.error.message : result.code !== 0 ? `it stopped with exit code ${result.code}` : `it did not write ${argsFile(next)}`;
+      throw new Error(`The ${name} installer failed (${why}); the server was not changed.` + (tail ? `\nLast lines:\n${tail}` : "") + `\nFull log: ${logPath}`);
+    }
+  } finally {
+    for (const f of [installer, `${installer}.log`]) try { unlinkSync(f); } catch {}
+  }
+  const saved = loadConfig(dir, ["type", "version"]);
+  saveConfig(dir, { ...saved, type, version: target.version, loader: target.loader });
+  console.log(`Installed ${name} ${target.loader} for Minecraft ${target.version}. Put mods (.jar) in ${join(dir, "mods")}.`);
 }
 
 async function install(dir, type, version, flags) {
@@ -1131,12 +1277,12 @@ async function install(dir, type, version, flags) {
  * then fetches the Java it needs when mc-local manages Java (none chosen, or the one in <dir>/java).
  */
 async function update(dir, flags) {
-  if (!existsSync(join(dir, "server.jar"))) throw new Error(hint("No server installed yet — choose [5].", "No server installed yet. Run: mc-local install paper latest"));
+  if (!serverInstalled(dir, loadConfigForMenu(dir).cfg)) throw new Error(hint("No server installed yet — choose [5].", "No server installed yet. Run: mc-local install paper latest"));
   if (!flags["print-url"] && isRunning(dir)) throw new Error(`Stop the server first (${hint("[2]", "mc-local stop")}) — then update.`);
   const cfg = loadConfig(dir);
   const target = await resolveDownload(cfg.type, "latest");
   if (flags["print-url"]) return console.log(target.url);
-  if (cfg.version === target.version && !flags.force) {
+  if (cfg.version === target.version && cfg.loader === target.loader && !flags.force) {
     return console.log(`This server is already the newest (${cfg.type} ${target.version}); nothing to do.`);
   }
   if (WORLDS.some((w) => existsSync(join(dir, w)))) {
@@ -1150,8 +1296,7 @@ async function update(dir, flags) {
   await withInstallLock(dir, () => fetchJar(dir, cfg.type, target, { ...flags, force: true }, (err) => err));
   const now = loadConfig(dir);
   const problem = javaProblem(dir, now);
-  const managed = now.java === "java" || !relative(join(dir, "java"), javaPath(dir, now.java)).startsWith("..");
-  if (problem && managed) {
+  if (problem && javaIsManaged(dir, now.java)) {
     console.log(`Minecraft ${target.version} needs Java ${problem.need || LATEST_JAVA} — getting it into ${join(dir, "java")}…`);
     await installJava(dir, String(problem.need || LATEST_JAVA), {});
   } else if (problem) console.log(`Note: ${problem.message}`);
@@ -1161,6 +1306,7 @@ async function update(dir, flags) {
 }
 
 async function fetchJar(dir, type, target, flags, versionHint) {
+  if (MODDED.includes(type)) return installModded(dir, type, target, flags);
   const cfg = loadConfig(dir, ["type", "version"]);
   const jarPath = join(dir, "server.jar");
   removeDeadParts(jarPath);
@@ -1169,6 +1315,7 @@ async function fetchJar(dir, type, target, flags, versionHint) {
       createHash(algo).update(readFileSync(jarPath)).digest("hex") === target[algo].toLowerCase()) {
     cfg.type = type;
     cfg.version = target.version;
+    delete cfg.loader;
     saveConfig(dir, cfg);
     return console.log(`${type} ${target.version} is already installed and up to date (${algo} matches); nothing downloaded.`);
   }
@@ -1182,6 +1329,7 @@ async function fetchJar(dir, type, target, flags, versionHint) {
   }
   cfg.type = type;
   cfg.version = target.version;
+  delete cfg.loader;
   saveConfig(dir, cfg);
   console.log(`Downloaded ${(bytes / 1024 / 1024).toFixed(1)} MB to ${jarPath}`);
   const problem = javaProblem(dir, cfg);
@@ -1622,14 +1770,14 @@ async function menu(dir) {
 
   const startHere = async (args = ["start"]) => {
     const cfg = loadConfig(dir);
-    if (!existsSync(join(dir, "server.jar"))) return console.log(red("\n  No server installed yet — choose [5] first."));
+    if (!serverInstalled(dir, cfg)) return console.log(red("\n  No server installed yet — choose [5] first."));
     if (!(await offerJava(cfg))) return;
     console.log(amber("\n  Server console — type 'stop' to save and return to the menu.\n"));
     await run(...args);
   };
 
   // First run: one Enter sets up the newest Paper server and the Java it needs.
-  if (!existsSync(join(dir, "server.jar")) && !isRunning(dir)) {
+  if (!serverInstalled(dir, loadConfigForMenu(dir).cfg) && !isRunning(dir)) {
     console.log(amber("\n  Welcome! There's no Minecraft server in this folder yet."));
     const yes = await askLine(`  Set up the newest Minecraft server (Paper) and its Java now? [Y/n] `);
     if (!/^n/i.test(yes) && (await run("install", "paper", "latest")) === 0) {
@@ -1647,7 +1795,7 @@ async function menu(dir) {
   for (;;) {
     const { cfg, broken } = loadConfigForMenu(dir);
     const running = isRunning(dir);
-    const hasJar = existsSync(join(dir, "server.jar"));
+    const hasJar = serverInstalled(dir, cfg);
     const problem = hasJar ? javaProblem(dir, cfg) : null;
     const lan = lanAddress();
     if (COLOR) process.stdout.write("\x1b[2J\x1b[H");
@@ -1712,7 +1860,7 @@ async function menu(dir) {
       }
       case "5": {
         if (running) { console.log("  Stop the server first ([2])."); break; }
-        SERVER_TYPES.forEach((t, i) => console.log(`  ${amber(`[${i + 1}]`)} ${t}${t === "paper" ? dim("  (recommended: fast, supports plugins)") : t === "fabric" ? dim("  (mods)") : ""}`));
+        SERVER_TYPES.forEach((t, i) => console.log(`  ${amber(`[${i + 1}]`)} ${t}${dim({ paper: "  (recommended: fast, supports plugins)", fabric: "  (mods)", forge: "  (mods — Forge)", neoforge: "  (mods — NeoForge)" }[t] || "")}`));
         const t = (await askLine(`\n  Server type [1]: `)).toLowerCase();
         // Enter = paper; else its number or its name. Anything else used to fall back to paper, so typing
         // "fabric" quietly installed Paper.
@@ -1761,7 +1909,7 @@ async function menu(dir) {
       }
       case "u": {
         if (isRunning(dir)) { console.log("  Stop the server first ([2])."); break; }
-        if (!existsSync(join(dir, "server.jar"))) { console.log(red("  No server installed yet — choose [5] first.")); break; }
+        if (!serverInstalled(dir, cfg)) { console.log(red("  No server installed yet — choose [5] first.")); break; }
         const ok = await askLine(`  Update ${cfg.type} ${cfg.version} to the newest version? The worlds are backed up first. [Y/n] `);
         if (!/^n/i.test(ok)) await run("update");
         break;

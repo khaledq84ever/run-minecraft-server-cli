@@ -47,6 +47,16 @@ if (process.argv.includes("-version")) {
   console.error('openjdk version "' + (process.env.FAKE_JAVA_VERSION || "25.0.1") + '" 2026-10-20');
   process.exit(0);
 }
+if (process.argv.includes("--installServer")) { // a Forge/NeoForge installer: writes FAKE_INSTALL_OUT's argument files
+  console.log("Installing libraries… (fake)");
+  if (process.env.FAKE_INSTALL_FAIL) { console.log("There was an error during installation"); process.exit(1); }
+  const fs = require("fs"), path = require("path");
+  for (const f of (process.env.FAKE_INSTALL_OUT || "").split(";").filter(Boolean)) {
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, "-cp fake.jar fake.Main\\n");
+  }
+  process.exit(0);
+}
 require("fs").writeFileSync(${JSON.stringify(join(dir, "argv.json"))}, JSON.stringify(process.argv.slice(2)));
 if (process.env.FAKE_JAVA_CRASH) { console.log("**** FAILED TO BIND TO PORT!"); process.exit(0); }
 if (process.env.FAKE_JAVA_NOISY) process.stdout.write("x".repeat(4000) + "\\n[Server] Done (0.1s)! For help\\n" + "y".repeat(4000) + "\\n");
@@ -300,6 +310,84 @@ test("menu [U]: asks, then updates to the newest", async () => {
     menu.stdin.write("\n0\n");
     assert.equal(await exited, 0, out);
   } finally { menu.kill(); }
+});
+
+const neoArgs = (v) => ["unix", "win"].map((os) => `libraries/net/neoforged/neoforge/${v}/${os}_args.txt`).join(";");
+const forgeArgs = (v) => ["unix", "win"].map((os) => `libraries/net/minecraftforge/forge/${v}/${os}_args.txt`).join(";");
+
+test("neoforge: installs the newest stable build through its installer, starts from its argument file, updates", async () => {
+  const dir = tmp();
+  await run(["init", dir, "--java", fakeJava(dir)]);
+  let r = await mocked(["install", "neoforge", "1.21.1", "--dir", dir], "", { env: { FAKE_INSTALL_OUT: neoArgs("21.1.209") } });
+  assert.equal(r.code, 0, r.out + r.err);
+  let cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  assert.deepEqual([cfg.type, cfg.version, cfg.loader], ["neoforge", "1.21.1", "21.1.209"]);
+  assert.deepEqual(readdirSync(dir).filter((f) => /installer/.test(f)), [], "the installer is removed");
+  assert.match(readFileSync(join(dir, "logs", "mc-local-neoforge-install.log"), "utf-8"), /Installing libraries/);
+  r = await mocked(["install", "neoforge", "1.21.1", "--dir", dir], "", { env: { FAKE_INSTALL_OUT: neoArgs("21.1.209") } });
+  assert.match(r.out, /already installed and up to date/);
+  r = await mocked(["install", "neoforge", "latest", "--print-url", "--dir", dir]);
+  assert.equal(r.out.trim(), "https://maven.neoforged.net/releases/net/neoforged/neoforge/26.3.0.113/neoforge-26.3.0.113-installer.jar", "betas and alphas are skipped");
+
+  const port = await freePort();
+  await run(["init", dir, "--port", String(port)]);
+  const s = startBg(["start", "--dir", dir]);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    const argv = JSON.parse(readFileSync(join(dir, "argv.json"), "utf-8"));
+    assert.ok(argv.includes(`@libraries/net/neoforged/neoforge/21.1.209/${WIN ? "win" : "unix"}_args.txt`), argv.join(" "));
+    assert.ok(!argv.includes("-jar"));
+    assert.equal(argv.at(-1), "nogui");
+  } finally {
+    await run(["stop", "--dir", dir]);
+    s.proc.kill();
+  }
+  r = await mocked(["update", "--dir", dir], "", { env: { FAKE_INSTALL_OUT: neoArgs("26.3.0.113") } });
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /Updated neoforge 1\.21\.1 → 26\.3/);
+  cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  assert.equal(cfg.loader, "26.3.0.113");
+  r = await run(["status", dir]);
+  assert.match(r.out, /JAR:\s+neoforge 26\.3\.0\.113/);
+});
+
+test("forge: prefers the recommended build; too old or unknown versions are named; a failed installer changes nothing", async () => {
+  const dir = tmp();
+  await run(["init", dir, "--java", fakeJava(dir)]);
+  assert.equal((await mocked(["install", "paper", "1.21.1", "--dir", dir])).code, 0);
+  let r = await mocked(["install", "forge", "1.21.1", "--dir", dir], "", { env: { FAKE_INSTALL_FAIL: "1" } });
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.err, /The Forge installer failed \(it stopped with exit code 1\); the server was not changed/);
+  assert.match(r.err, /There was an error during installation/);
+  assert.match(r.err, /Full log: .*mc-local-forge-install\.log/);
+  let cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  assert.deepEqual([cfg.type, cfg.version], ["paper", "1.21.1"], "the working server stays");
+  assert.deepEqual(readdirSync(dir).filter((f) => /installer/.test(f)), []);
+
+  r = await mocked(["install", "forge", "1.21.1", "--dir", dir], "", { env: { FAKE_INSTALL_OUT: forgeArgs("1.21.1-52.1.0") } });
+  assert.equal(r.code, 0, r.out + r.err);
+  cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  assert.deepEqual([cfg.type, cfg.version, cfg.loader], ["forge", "1.21.1", "52.1.0"]);
+  r = await mocked(["install", "forge", "latest", "--print-url", "--dir", dir]);
+  assert.equal(r.out.trim(), "https://maven.minecraftforge.net/net/minecraftforge/forge/26.3-66.1.9/forge-26.3-66.1.9-installer.jar");
+
+  r = await mocked(["install", "forge", "1.16.5", "--dir", dir]);
+  assert.match(r.err, /Forge for Minecraft 1\.17 and newer, not 1\.16\.5/);
+  r = await mocked(["install", "forge", "1.20.9", "--dir", dir]);
+  assert.match(r.err, /No Forge for Minecraft 1\.20\.9/);
+  r = await mocked(["install", "neoforge", "1.19.2", "--dir", dir]);
+  assert.match(r.err, /No NeoForge for Minecraft 1\.19\.2/);
+  r = await mocked(["install", "neoforge", "latest", "--dir", dir], "corrupt-always");
+  assert.equal(r.code, 1);
+  assert.match(r.err, /failed its sha1 check; nothing was installed/);
+  assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).type, "forge", "still the Forge that worked");
+  for (const fault of ["api-empty", "api-garbage"]) {
+    for (const type of ["forge", "neoforge"]) {
+      r = await mocked(["install", type, "latest", "--dir", dir], fault);
+      assert.equal(r.code, 1, `${type} ${fault}`);
+      assert.match(r.err, /sent an answer mc-local doesn't understand/, `${type} ${fault}: ${r.err}`);
+    }
+  }
 });
 
 test("update: refused while the server runs, and with nothing installed; a failed backup stops it", async () => {
@@ -863,7 +951,7 @@ test("menu [5]: the server type can be typed by name; a wrong answer installs no
     await waitFor(() => out, /Choose/);
     out = "";
     menu.stdin.write(`5\n${wrong}\n`);
-    await waitFor(() => out, /Not a valid choice — type 1-4 or a name/);
+    await waitFor(() => out, /Not a valid choice — type 1-6 or a name/);
     assert.equal(existsSync(join(dir, "server.jar")), false, `'${wrong}' installed something`);
     menu.stdin.write("\n");
   }
