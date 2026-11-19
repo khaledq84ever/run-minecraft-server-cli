@@ -9,14 +9,16 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
 ## What it is
 - mc-local.mjs — a single-file Node 22+ CLI with NO npm dependencies that runs a Minecraft server on your own PC
   (Windows, macOS, Linux). Commands: menu, init, install <paper|vanilla|fabric|purpur|forge|neoforge> <version|latest>,
-  java [version], start, stop, restart, status, command <cmd>, backup, restore [zip], update.
+  java [version], start, stop, restart, status, command <cmd>, backup, restore [zip], update,
+  mods [list | off|on|remove <number or name>].
   Options: --dir, --java, --ram, --port, --share on|off, --backup-every <min>, --keep <n>, --lang en|ar, --force,
   --print-url.
 - Double-click launchers that open the interactive menu: Minecraft-Server.bat (Windows),
   Minecraft-Server.command (macOS), minecraft-server.sh (Linux); the server lives in ./server.
   Menu: [1] Start [2] Stop [3] Restart [4] Send command [5] Install/change version [6] Backup/restore
   [7] Settings (RAM, port, backups, sharing) [8] Get Java [9] Open folder [P] Players (whitelist, ops)
-  [U] Update to the newest (backs up first) [L] Arabic/English [0] Exit; [R] Reset settings appears only when
+  [U] Update to the newest (backs up first) [L] Arabic/English [0] Exit; [M] Mods appears only on a
+  Fabric/Forge/NeoForge server; [R] Reset settings appears only when
   mc-local.json is broken (the menu shows the problem and stays open; it used to close).
 - ch-cli.mjs — CLI for the CraftHost web panel (login, list, status, start/stop/restart, logs over WebSocket,
   create, delete with typed-name confirmation).
@@ -65,6 +67,10 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   then the newest jar of the same type; then the Java it needs when mc-local manages Java (none chosen or <dir>/java).
 - [P] Players: whitelist on/off (server.properties while stopped, console command while running); add/remove/op/deop
   only while running; names must be 3-16 of [A-Za-z0-9_] so typed text can't add a second command.
+- mods / [M]: lists mods/ (*.jar = on, *.jar.disabled = off — loaders skip it; checked on a real Fabric 26.3 server
+  with Fabric API: 42 mods loaded on, 4 off); off/on renames, remove deletes (the menu asks [y/N] first). A mod is
+  picked by its list number or a name that is in mods/, so a typed path can't reach another file. Changes are refused
+  while the server runs (it loads mods at start; Windows locks the files). Paper/Purpur/vanilla get "use plugins/".
 - Arabic menu: every menu word is in MENU_TEXT (en, ar); yes/no also accepts نعم/لا; commands' own messages stay
   English. Opt-in because the Windows console / Windows Terminal don't lay out right-to-left text (unverified there).
 

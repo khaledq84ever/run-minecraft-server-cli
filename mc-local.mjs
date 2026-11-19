@@ -38,6 +38,9 @@ Commands:
   restore [backup.zip]    Put a backup's worlds back (default: the newest); the current ones are kept aside
   update [dir]            Back up the worlds, then move to the newest Minecraft of the same type (and its Java);
                           with mods for the old version it stops — --force moves them to mods-before-<version>/
+  mods [list]             Fabric/Forge/NeoForge: list the mods in mods/ (on and off)
+  mods off|on <mod>       Turn a mod off (kept as <mod>.jar.disabled) or back on; <mod> = its number or name
+  mods remove <mod>       Delete a mod file (the server must be stopped to change mods)
 
 Options:
   --dir   <path>          Server directory (default: $MC_LOCAL_DIR or current dir)
@@ -60,7 +63,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.10.3 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.11.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -1299,6 +1302,62 @@ function modFiles(dir, cfg) {
   try { return readdirSync(join(dir, "mods")).filter((f) => f.toLowerCase().endsWith(".jar")); } catch { return []; }
 }
 
+const MOD_OFF = ".disabled"; // a mod turned off is <name>.jar.disabled: Fabric, Forge and NeoForge load only .jar files
+
+/** Every mod file in <dir>/mods, on (.jar) and off (.jar.disabled), sorted by name. */
+function modList(dir) {
+  let entries;
+  try { entries = readdirSync(join(dir, "mods"), { withFileTypes: true }); } catch { return []; }
+  return entries.filter((e) => e.isFile()).flatMap(({ name: file }) => {
+    const lower = file.toLowerCase();
+    if (lower.endsWith(".jar")) return [{ file, name: file, on: true }];
+    if (lower.endsWith(".jar" + MOD_OFF)) return [{ file, name: file.slice(0, -MOD_OFF.length), on: false }];
+    return [];
+  }).sort((a, b) => a.name.localeCompare(b.name) || Number(b.on) - Number(a.on));
+}
+
+/**
+ * mc-local mods [list | off <mod> | on <mod> | remove <mod>]. <mod> is its number in the list, its file name, or
+ * the name without .jar. Only names found in mods/ are used, so a typed path can't reach another file.
+ */
+function mods(dir, action = "list", which) {
+  const cfg = loadConfig(dir);
+  if (!["fabric", ...MODDED].includes(cfg.type)) {
+    const installed = serverInstalled(dir, cfg);
+    throw new Error(`${installed ? `A ${cfg.type} server doesn't load mods` : "No server installed yet"} — mods work on Fabric, Forge and NeoForge. ` +
+      hint("Install one with [5].", "Install one with: mc-local install fabric latest") +
+      (installed && ["paper", "purpur"].includes(cfg.type) ? ` (${cfg.type} uses plugins: put them in plugins/.)` : ""));
+  }
+  const folder = join(dir, "mods");
+  const list = modList(dir);
+  if (action === "list") {
+    if (!list.length) return console.log(`No mods yet. Put mod files (.jar) made for ${cfg.type} ${cfg.version} in ${folder}`);
+    console.log(`Mods in ${folder} (they must be ${cfg.type} mods for Minecraft ${cfg.version}):`);
+    list.forEach((m, i) => console.log(`  [${i + 1}] ${m.name}${m.on ? "" : "  (off)"}`));
+    return console.log(`Turn one off, on or remove it with: mc-local mods off|on|remove <number or name>`);
+  }
+  if (!["off", "on", "remove"].includes(action)) throw new Error(`'mods ${action}' is not an action — use: mods list, mods off <mod>, mods on <mod>, mods remove <mod>.`);
+  if (!which) throw new Error(`Which mod? Give its number or name from: mc-local mods list`);
+  const want = which.toLowerCase();
+  const found = /^\d+$/.test(which) ? [list[Number(which) - 1]].filter(Boolean)
+    : list.filter((m) => [m.file, m.name, m.name.replace(/\.jar$/i, "")].some((n) => n.toLowerCase() === want));
+  if (!found.length) throw new Error(`No mod '${which}' in mods/. See the list with: ${hint("[M]", "mc-local mods list")}`);
+  if (found.length > 1) throw new Error(`'${which}' is both on and off (${found.map((m) => m.file).join(" and ")}) — remove one of them.`);
+  const [m] = found;
+  // The server loads mods when it starts and keeps the files open (Windows won't let them be moved then).
+  if (isRunning(dir)) throw new Error(`Stop the server first (${hint("[2]", "mc-local stop")}) — mods are loaded when it starts.`);
+  if (action === "remove") {
+    unlinkSync(join(folder, m.file));
+    return console.log(`Removed ${m.name}.`);
+  }
+  if (m.on === (action === "on")) return console.log(`${m.name} is already ${action}.`);
+  const to = m.on ? m.file + MOD_OFF : m.name;
+  if (existsSync(join(folder, to))) throw new Error(`mods/ already has ${to} — remove one of the two first.`);
+  renameSync(join(folder, m.file), join(folder, to));
+  console.log(m.on ? `Turned ${m.name} off — the server skips it from the next start (the file is now ${to}).`
+    : `Turned ${m.name} on — the server loads it from the next start.`);
+}
+
 async function update(dir, flags) {
   if (!serverInstalled(dir, loadConfigForMenu(dir).cfg)) throw new Error(hint("No server installed yet — choose [5].", "No server installed yet. Run: mc-local install paper latest"));
   if (!flags["print-url"] && isRunning(dir)) throw new Error(`Stop the server first (${hint("[2]", "mc-local stop")}) — then update.`);
@@ -1844,6 +1903,14 @@ const MENU_TEXT = {
     nameBad: (n) => `  '${n}' is not a Minecraft player name (3-16 letters, numbers or _).`,
     folderAt: (d) => `  Folder: ${d}`,
     langSet: "  Menu language: English.",
+    mM: "Mods (turn on/off, remove)",
+    modsIn: (ty, v, d) => `  Mods in ${d} — they must be ${ty} mods for Minecraft ${v}:`,
+    modsNone: "  No mods yet. Put mod files (.jar) in that folder ([9] opens the server folder), then restart.",
+    modOn: "on", modOff: "off",
+    modsStopFirst: "  Stop the server first ([2]) to change mods — they are loaded when it starts.",
+    modPick: "\n  Mod number (Enter = back): ",
+    modTurnOff: "Turn it off", modTurnOn: "Turn it on", modRemove: "Remove it",
+    modRemoveAsk: (n) => `  Delete ${n}? (to keep the file, turn it off instead) [y/N] `,
   },
   ar: {
     pressEnter: "\n  اضغط Enter للرجوع إلى القائمة… ",
@@ -1910,6 +1977,14 @@ const MENU_TEXT = {
     nameAsk: "  اسم اللاعب: ",
     nameBad: (n) => `  '${n}' ليس اسم لاعب ماينكرافت (من 3 إلى 16 حرفاً إنجليزياً أو رقماً أو _).`,
     folderAt: (d) => `  المجلد: ${d}`,
+    mM: "المودات (تفعيل/إيقاف، حذف)",
+    modsIn: (ty, v, d) => `  المودات في ${d} — يجب أن تكون مودات ${ty} لماينكرافت ${v}:`,
+    modsNone: "  لا توجد مودات بعد. ضع ملفات المودات (.jar) في ذلك المجلد ([9] يفتح مجلد السيرفر)، ثم أعد التشغيل.",
+    modOn: "مفعّل", modOff: "متوقف",
+    modsStopFirst: "  أوقف السيرفر أولاً ([2]) لتغيير المودات — تُحمَّل عند تشغيله.",
+    modPick: "\n  رقم المود (Enter = رجوع): ",
+    modTurnOff: "إيقافه", modTurnOn: "تفعيله", modRemove: "حذفه",
+    modRemoveAsk: (n) => `  حذف ${n}؟ (للاحتفاظ بالملف أوقفه بدلاً من ذلك) [y/N] `,
     langSet: "  لغة القائمة: العربية. (رسائل الأوامر نفسها تبقى بالإنجليزية.)",
   },
 };
@@ -2007,6 +2082,8 @@ async function menu(dir) {
     console.log(`  ${item(3, t.m3, 22)}${item(7, t.m7)}`);
     console.log(`  ${item(4, t.m4, 22)}${item(8, t.m8)}`);
     console.log(`  ${item(9, t.m9, 22)}${item("P", t.mP)}`);
+    const modded = hasJar && ["fabric", ...MODDED].includes(cfg.type);
+    if (modded) console.log(`  ${item("M", t.mM)}`);
     console.log(`  ${item("U", t.mU)}   ${item("L", t.mL)}   ${item(0, t.m0)}`);
     if (broken) console.log(`  ${item("R", t.mR)}`);
     console.log(dim(t.eula));
@@ -2113,6 +2190,26 @@ async function menu(dir) {
         if (!saidNo(ok)) await run("update");
         break;
       }
+      case "m": {
+        if (!modded) { console.log(red(t.invalid)); break; }
+        const list = modList(dir);
+        console.log(t.modsIn(cfg.type, cfg.version, join(dir, "mods")));
+        if (!list.length) { console.log(dim(t.modsNone)); break; }
+        list.forEach((m, i) => console.log(`  ${amber(`[${i + 1}]`)} ${m.name}  ${m.on ? green(t.modOn) : dim(t.modOff)}`));
+        if (isRunning(dir)) { console.log(amber(t.modsStopFirst)); break; } // asked now: it may have started since
+        const pick = await askLine(t.modPick);
+        if (!pick) continue;
+        const m = /^\d+$/.test(pick) ? list[Number(pick) - 1] : null;
+        if (!m) { console.log(red(t.invalid)); break; }
+        console.log(`  ${item(1, m.on ? t.modTurnOff : t.modTurnOn)}   ${item(2, t.modRemove)}   ${dim(t.back)}`);
+        const act = await askLine(t.choosePlain);
+        if (!act) continue;
+        // The file's own name, after "--": the list is not read again, and a name may start with a dash.
+        if (act === "1") await run("mods", m.on ? "off" : "on", "--", m.file);
+        else if (act === "2") { if (saidYes(await askLine(t.modRemoveAsk(m.name)))) await run("mods", "remove", "--", m.file); }
+        else console.log(red(t.invalid));
+        break;
+      }
       case "p": {
         const on = readProperty(dir, "white-list") === "true";
         const list = (names) => (names.length ? names.join(", ") : dim(t.nobody));
@@ -2182,7 +2279,7 @@ try {
 const { values: flags, positionals } = parsed;
 const cmd = flags.help ? "help" : positionals[0] || "help";
 /** How many words each command takes after its name; one more is a mistake, not something to ignore. */
-const MAX_ARGS = { menu: 1, init: 1, start: 1, console: 1, stop: 1, restart: 1, status: 1, backup: 1, restore: 1, install: 2, java: 1, update: 1, help: Infinity, command: Infinity };
+const MAX_ARGS = { menu: 1, init: 1, start: 1, console: 1, stop: 1, restart: 1, status: 1, backup: 1, restore: 1, install: 2, java: 1, update: 1, mods: 2, help: Infinity, command: Infinity };
 if (positionals.length - 1 > (MAX_ARGS[cmd] ?? Infinity)) {
   const extra = positionals[MAX_ARGS[cmd] + 1];
   console.error(`Error: unexpected '${extra}' after 'mc-local ${positionals.slice(0, MAX_ARGS[cmd] + 1).join(" ")}'.` +
@@ -2225,6 +2322,9 @@ try {
       break;
     case "update":
       await update(dir, flags);
+      break;
+    case "mods":
+      mods(dir, positionals[1], positionals[2]);
       break;
     case "backup":
       await backup(dir, { auto: !!flags.auto });
