@@ -1,5 +1,5 @@
-// Runs every way a server gets installed N times each and reports pass/fail per scenario: the four server
-// types, "latest" and exact versions, re-installs, the Java download, the menu's first-run setup, start's
+// Runs every way a server gets installed N times each and reports pass/fail per scenario: the four jar server
+// types and Forge/NeoForge (through their installer), "latest" and exact versions, re-installs, the Java download, the menu's first-run setup, start's
 // automatic Java — and each of them over connections and hosts that misbehave.
 //   npm run stress:install                         # every scenario x100, offline (tests/helpers/mock-hosts.mjs)
 //   node tests/stress/install-stress.mjs 10 drop   # 10 runs of the scenarios whose name contains "drop"
@@ -20,6 +20,12 @@ const N = Number(process.argv[2] || 100);
 const ONLY = process.argv[3];
 const ROOT = mkdtempSync(join(tmpdir(), "installstress-"));
 const TYPES = ["paper", "vanilla", "fabric", "purpur"];
+const MODDED = ["forge", "neoforge"];
+/** What the stand-in hosts (mock-hosts.mjs) serve: Minecraft version → Forge/NeoForge build. */
+const LOADER = {
+  neoforge: { "1.21.1": "21.1.209", "1.21.11": "21.11.48", [LATEST]: "26.3.0.113" },
+  forge: { "1.21.1": "52.1.0", "1.21.11": "61.2.5", [LATEST]: "66.1.9" },
+};
 const CHECKED = ["paper", "vanilla", "purpur"]; // these publish a checksum; fabric does not
 const sha = (buf) => createHash("sha256").update(buf).digest("hex");
 
@@ -30,11 +36,25 @@ mkdirSync(stage, { recursive: true });
 writeFileSync(join(stage, "java.cjs"), `
 const v = (/jre-(\\d+)/.exec(__dirname) || [0, "25"])[1];
 if (process.argv.includes("-version")) { console.error('openjdk version "' + v + '.0.1"'); process.exit(0); }
+if (process.argv.includes("--installServer")) { // a Forge/NeoForge installer: the stand-in installer jar says which
+  const fs = require("fs"), path = require("path");
+  const jar = process.argv[process.argv.indexOf("-jar") + 1];
+  const [, type, ver] = /;(forge|neoforge)-([^;]+);/.exec(fs.readFileSync(jar, "latin1")) || [];
+  if (!type || process.env.STRESS_INSTALLER_FAIL) { console.log("There was an error during installation"); process.exit(1); }
+  const libs = type === "neoforge" ? "libraries/net/neoforged/neoforge/" + ver : "libraries/net/minecraftforge/forge/" + ver;
+  fs.mkdirSync(libs, { recursive: true });
+  if (process.env.STRESS_INSTALLER_SLOW) require("child_process").execSync("sleep 30"); // to be killed half-way
+  for (const os of ["unix", "win"]) fs.writeFileSync(path.join(libs, os + "_args.txt"), "-cp " + type + ".jar Main\\n");
+  console.log("The server installed successfully");
+  process.exit(0);
+}
 console.log('[Server] Done (0.1s)! For help, type "help"');
 require("readline").createInterface({ input: process.stdin }).on("line", (l) => { if (l === "stop") process.exit(0); });`);
 writeFileSync(join(stage, "java"), `#!/bin/sh\nexec "${process.execPath}" "$(dirname "$0")/java.cjs" "$@"\n`);
 chmodSync(join(stage, "java"), 0o755);
 const JAVA_TGZ = join(ROOT, "jre-fake.tar.gz");
+/** The stand-in used directly (--java): it reports Java 25. */
+const JAVA_OK = join(stage, "java");
 execFileSync("tar", ["-czf", JAVA_TGZ, "-C", join(ROOT, "java-stage"), "jdk-fake-jre"]);
 /** A PATH with tar and friends but no java: what a computer without Java looks like. */
 const NO_JAVA_PATH = join(ROOT, "bin-no-java");
@@ -70,6 +90,7 @@ function invariants(dir, r, { allowPart = false } = {}) {
   const names = readdirSync(dir);
   if (!allowPart) check(!names.some((f) => f.endsWith(".part")), `left a .part file: ${names}`);
   check(!names.some((f) => /\.(tar\.gz|zip)$/.test(f) && !f.startsWith("backup-")), `left the Java archive: ${names}`);
+  if (!allowPart) check(!names.some((f) => /^\.mc-local-.*-installer\.jar/.test(f)), `left the installer: ${names}`);
   if (names.includes("mc-local.json")) cfgOf(dir); // must parse
   const jar = jarOf(dir);
   if (jar) check(jar.subarray(0, 2).toString() === "PK", `server.jar is not a jar (starts with ${JSON.stringify(jar.subarray(0, 20).toString())})`);
@@ -90,6 +111,24 @@ async function withOldServer(type = "paper") {
   check(r.code === 0, "setup install failed: " + r.all);
   const before = [sha(jarOf(dir)), readFileSync(join(dir, "mc-local.json"), "utf-8")];
   return { dir, untouched: () => check(sha(jarOf(dir)) === before[0] && readFileSync(join(dir, "mc-local.json"), "utf-8") === before[1], "a failed install changed the existing server") };
+}
+
+/** The Forge/NeoForge argument file and mc-local.json describe the same server. */
+function moddedInstalled(dir, type, version) {
+  const cfg = cfgOf(dir);
+  const loader = LOADER[type][version];
+  check(cfg.type === type && cfg.version === version && cfg.loader === loader, `config says ${cfg.type} ${cfg.version} ${cfg.loader}, expected ${type} ${version} ${loader}`);
+  const libs = type === "neoforge" ? `libraries/net/neoforged/neoforge/${loader}` : `libraries/net/minecraftforge/forge/${version}-${loader}`;
+  check(existsSync(join(dir, libs, "unix_args.txt")), `no ${libs}/unix_args.txt`);
+}
+/** A folder holding a working Forge/NeoForge 1.21.1; returns a check that its settings did not change. */
+async function withOldModded(type) {
+  const dir = newDir();
+  await run(["init", dir, "--java", JAVA_OK]); // install itself takes no --java
+  const r = await run(["install", type, "1.21.1", "--dir", dir]);
+  check(r.code === 0, "setup install failed: " + r.all);
+  const before = readFileSync(join(dir, "mc-local.json"), "utf-8");
+  return { dir, untouched: () => { check(readFileSync(join(dir, "mc-local.json"), "utf-8") === before, "a failed install changed the settings"); moddedInstalled(dir, type, "1.21.1"); } };
 }
 
 const scenarios = {};
@@ -456,6 +495,110 @@ scenarios["menu: [5] install each type by number"] = async () => {
   } finally { s.m.kill("SIGKILL"); }
   javaOk(s.dir, 25);
 };
+
+for (const type of MODDED) {
+  const fresh = async (name) => { const dir = newDir(name); await run(["init", dir, "--java", JAVA_OK]); return dir; };
+  scenarios[`${type}: latest`] = async () => {
+    const dir = await fresh("my server (ü) & co"); // the installer runs inside it: spaces and & must not matter
+    const r = await run(["install", type, "latest", "--dir", dir]);
+    invariants(dir, r);
+    check(r.code === 0 && /Installed .* for Minecraft/.test(r.out), r.all);
+    moddedInstalled(dir, type, LATEST);
+  };
+  scenarios[`${type}: again → up to date, --force → installs`] = async () => {
+    const dir = await fresh();
+    await run(["install", type, "1.21.11", "--dir", dir]);
+    const again = await run(["install", type, "1.21.11", "--dir", dir]);
+    invariants(dir, again);
+    check(again.code === 0 && /already installed and up to date/.test(again.out), again.all);
+    const forced = await run(["install", type, "1.21.11", "--dir", dir, "--force"]);
+    invariants(dir, forced);
+    check(forced.code === 0 && /Installed/.test(forced.out), forced.all);
+    moddedInstalled(dir, type, "1.21.11");
+  };
+  scenarios[`${type}: update an older one (backup first)`] = async () => {
+    const { dir } = await withOldModded(type);
+    mkdirSync(join(dir, "world"));
+    writeFileSync(join(dir, "world", "level.dat"), "data");
+    const r = await run(["update", "--dir", dir]);
+    invariants(dir, r);
+    check(r.code === 0 && /Backup saved/.test(r.out) && /Updated/.test(r.out), r.all);
+    moddedInstalled(dir, type, LATEST);
+  };
+  scenarios[`${type}: no Java on this computer → fetched, then installed`] = async () => {
+    const dir = newDir();
+    const r = await run(["install", type, "latest", "--dir", dir], { extra: { PATH: NO_JAVA_PATH } });
+    invariants(dir, r);
+    check(r.code === 0 && /installer needs Java 25/.test(r.out), r.all);
+    moddedInstalled(dir, type, LATEST);
+    check(/^java\/jre-25\//.test(cfgOf(dir).java), `java is ${cfgOf(dir).java}`);
+  };
+  for (const fault of ["drop-once", "http500-once", "corrupt-once"]) {
+    scenarios[`${type}: ${fault} → retried`] = async () => {
+      const dir = await fresh();
+      const r = await run(["install", type, "latest", "--dir", dir], { fault });
+      invariants(dir, r);
+      check(r.code === 0, r.all);
+      moddedInstalled(dir, type, LATEST);
+    };
+  }
+  for (const fault of ["drop-always", "corrupt-always", "http500-always", "offline", "api-garbage", "api-empty", "html-jar", "empty-jar"]) {
+    scenarios[`${type}: ${fault} → clear error, old one kept`] = async () => {
+      const { dir, untouched } = await withOldModded(type);
+      const r = await run(["install", type, "latest", "--dir", dir, "--force"], { fault });
+      invariants(dir, r);
+      check(r.code === 1, `exit ${r.code}, expected an error:\n${r.all}`);
+      untouched();
+    };
+  }
+  scenarios[`${type}: the installer fails → named, old one kept`] = async () => {
+    const { dir, untouched } = await withOldModded(type);
+    const r = await run(["install", type, "latest", "--dir", dir], { extra: { STRESS_INSTALLER_FAIL: "1" } });
+    invariants(dir, r);
+    check(r.code === 1 && /installer failed .*the server was not changed/.test(r.err) && /Full log:/.test(r.err), r.all);
+    untouched();
+  };
+  scenarios[`${type}: killed while the installer runs, then installed again`] = async () => {
+    const { dir, untouched } = await withOldModded(type);
+    const p = spawn(process.execPath, [CLI, "install", type, "latest", "--dir", dir], { env: env("", { STRESS_INSTALLER_SLOW: "1" }), stdio: ["ignore", "pipe", "pipe"], detached: true });
+    const exited = new Promise((ok) => p.on("exit", ok));
+    const libs = type === "neoforge" ? `libraries/net/neoforged/neoforge/${LOADER[type][LATEST]}` : `libraries/net/minecraftforge/forge/${LATEST}-${LOADER[type][LATEST]}`;
+    await waitFor(() => (existsSync(join(dir, libs)) ? "half" : ""), /half/);
+    process.kill(-p.pid, "SIGKILL"); // mc-local, the installer and its sleep: like closing the window
+    await exited;
+    untouched();
+    const r = await run(["install", type, "latest", "--dir", dir]);
+    invariants(dir, r);
+    check(r.code === 0, r.all);
+    moddedInstalled(dir, type, LATEST);
+  };
+  scenarios[`${type}: two installs at once in one folder`] = async () => {
+    const dir = await fresh();
+    const rs = await Promise.all([0, 1, 2].map(() => run(["install", type, "latest", "--dir", dir])));
+    for (const r of rs) {
+      invariants(dir, r, { allowPart: true });
+      check(r.code === 0 || /Another install is already running/.test(r.err), r.all);
+    }
+    check(rs.some((r) => r.code === 0), "no install succeeded:\n" + rs.map((r) => r.all).join("---\n"));
+    invariants(dir, rs[0]);
+    moddedInstalled(dir, type, LATEST);
+  };
+  scenarios[`${type}: installed, then start boots from the argument file`] = async () => {
+    const dir = await fresh();
+    await run(["install", type, "latest", "--dir", dir]);
+    const port = await freePort();
+    const s = spawn(process.execPath, [CLI, "start", "--dir", dir, "--port", String(port)], { env: env(""), stdio: ["pipe", "pipe", "pipe"] });
+    let out = "";
+    s.stdout.on("data", (d) => (out += d));
+    s.stderr.on("data", (d) => (out += d));
+    const exited = new Promise((ok) => s.on("exit", ok));
+    try {
+      await waitFor(() => out, /Done \(/);
+      s.stdin.write("stop\n");
+      check((await exited) === 0, "start exit code\n" + out);
+    } finally { s.kill("SIGKILL"); }
+  };
+}
 
 // ---- run
 const names = Object.keys(scenarios).filter((n) => !ONLY || n.includes(ONLY));
