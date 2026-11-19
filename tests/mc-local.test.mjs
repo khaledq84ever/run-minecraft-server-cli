@@ -1101,6 +1101,38 @@ test("--lang: saved by init, a wrong value is an error", async () => {
   assert.match((await run(["status", dir])).err, /"lang" must be "en" or "ar".*mc-local init --lang en\|ar/);
 });
 
+test("menu [6]/[7]: a wrong answer changes nothing (in [7] it used to turn sharing off); 'on' means on", async () => {
+  const dir = join(tmp(), "server");
+  mkdirSync(join(dir, "world"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), "data");
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /\[Y\/n\]/);
+    menu.stdin.write("n\n");
+    await waitFor(() => out, /Choose/);
+    out = "";
+    menu.stdin.write("6\nx\n");
+    await waitFor(() => out, /Press Enter/);
+    assert.match(out, /Not a valid choice/);
+    assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith("backup-")), [], "a typo made a backup");
+    out = "";
+    menu.stdin.write("\n7\n\n\n\non\n");
+    await waitFor(() => out, /Press Enter/);
+    assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).share, true, "'on' turned sharing off");
+    out = "";
+    menu.stdin.write("\n7\n\n\n\nmaybe\n");
+    await waitFor(() => out, /Press Enter/);
+    assert.match(out, /Sharing not changed/);
+    assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).share, true, "'maybe' changed sharing");
+    menu.stdin.write("\n0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
+});
+
 test("menu exits cleanly when its input closes", async () => {
   const menu = spawn(process.execPath, [CLI, "menu", "--dir", join(tmp(), "s")], { stdio: ["pipe", "pipe", "pipe"] });
   const exited = new Promise((ok) => menu.on("exit", ok));

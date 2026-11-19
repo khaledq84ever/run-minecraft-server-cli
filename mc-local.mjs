@@ -59,7 +59,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.10.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.10.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -1795,6 +1795,7 @@ const MENU_TEXT = {
     keepAsk: (cur) => `  Keep how many automatic backups [${cur}]: `,
     shareAsk: (yn) => `  Let friends anywhere join over the internet (free tunnel, bore.pub)? [${yn}]: `,
     restartApply: "  Restart the server ([3]) to apply.",
+    shareUnchanged: "  Sharing not changed — answer y or n.",
     javaVerAsk: (n) => `  Java version [${n}]: `,
     updateAsk: (t, v) => `  Update ${t} ${v} to the newest version? The worlds are backed up first. [Y/n] `,
     wl: "  Whitelist :", allowed: "  Allowed   :", ops: "  Operators :", nobody: "nobody yet",
@@ -1860,6 +1861,7 @@ const MENU_TEXT = {
     keepAsk: (cur) => `  عدد النسخ التلقائية التي تُحفظ [${cur}]: `,
     shareAsk: (yn) => `  السماح للأصدقاء في أي مكان بالدخول عبر الإنترنت (نفق مجاني bore.pub)؟ [${yn}]: `,
     restartApply: "  أعد تشغيل السيرفر ([3]) لتطبيق التغييرات.",
+    shareUnchanged: "  لم تتغير المشاركة — أجب بـ y أو n (أو نعم / لا).",
     javaVerAsk: (n) => `  إصدار Java [${n}]: `,
     updateAsk: (t, v) => `  تحديث ${t} ${v} إلى أحدث إصدار؟ تُؤخذ نسخة احتياطية من العوالم أولاً. [Y/n] `,
     wl: "  القائمة البيضاء :", allowed: "  المسموح لهم     :", ops: "  المشرفون        :", nobody: "لا أحد بعد",
@@ -1876,9 +1878,9 @@ const MENU_TEXT = {
     langSet: "  لغة القائمة: العربية. (رسائل الأوامر نفسها تبقى بالإنجليزية.)",
   },
 };
-/** Yes/no answers: y/n, or the first letter of نعم / لا. */
-const saidNo = (a) => /^(n|ل)/i.test(a);
-const saidYes = (a) => /^(y|ن)/i.test(a);
+/** Yes/no answers: y/n (yes/no, on/off), or the first letter of نعم / لا. */
+const saidNo = (a) => /^(n|off$|ل)/i.test(a);
+const saidYes = (a) => /^(y|on$|ن)/i.test(a);
 
 async function menu(dir) {
   mkdirSync(dir, { recursive: true });
@@ -2046,7 +2048,9 @@ async function menu(dir) {
         const keep = Number(every) > 0 ? await askLine(t.keepAsk(cfg.backup_keep)) : "";
         const share = await askLine(t.shareAsk(cfg.share ? "Y/n" : "y/N"));
         const args = ["init"];
-        if (share) args.push("--share", saidYes(share) ? "on" : "off");
+        // Anything but a yes or a no leaves sharing as it is: "on" used to turn it off.
+        if (saidYes(share) || saidNo(share)) args.push("--share", saidYes(share) ? "on" : "off");
+        else if (share) console.log(red(t.shareUnchanged));
         if (ram) args.push("--ram", ram);
         if (port) args.push("--port", port);
         if (every) args.push("--backup-every", every);
