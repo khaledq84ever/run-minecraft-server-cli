@@ -38,7 +38,8 @@ function freePort() {
  * A stand-in for `java`: answers -version with FAKE_JAVA_VERSION (default 25), records argv,
  * prints Minecraft's ready line, echoes console input, says "Saved the game" on a flush, and
  * exits on "stop" or SIGTERM. FAKE_JAVA_CRASH=1 exits 0 before it is ready (like a bind failure);
- * FAKE_JAVA_SPLIT=1 prints the ready line in two pieces.
+ * FAKE_JAVA_SPLIT=1 prints the ready line in two pieces; FAKE_JAVA_SLOW_MS waits that long before it.
+ * Like Minecraft 26.x, a line typed before the ready line fails ("An unexpected error…") and is forgotten.
  */
 function fakeJava(dir) {
   const js = join(dir, "fake-java.cjs");
@@ -59,13 +60,18 @@ if (process.argv.includes("--installServer")) { // a Forge/NeoForge installer: w
 }
 require("fs").writeFileSync(${JSON.stringify(join(dir, "argv.json"))}, JSON.stringify(process.argv.slice(2)));
 if (process.env.FAKE_JAVA_CRASH) { console.log("**** FAILED TO BIND TO PORT!"); process.exit(0); }
-if (process.env.FAKE_JAVA_NOISY) process.stdout.write("x".repeat(4000) + "\\n[Server] Done (0.1s)! For help\\n" + "y".repeat(4000) + "\\n");
+let up = false;
+const ready = () => { up = true; };
+const slow = Number(process.env.FAKE_JAVA_SLOW_MS || 0);
+if (slow) setTimeout(() => { console.log("[Server] Done (9.9s)! For help, type \\"help\\""); ready(); }, slow);
+else if (process.env.FAKE_JAVA_NOISY) { ready(); process.stdout.write("x".repeat(4000) + "\\n[Server] Done (0.1s)! For help\\n" + "y".repeat(4000) + "\\n"); }
 else if (process.env.FAKE_JAVA_SPLIT) { // the ready line arrives in two pieces, as it can through a pipe
   process.stdout.write("[Server] Do");
-  setTimeout(() => console.log("ne (0.1s)! For help, type \\"help\\""), 300);
-} else console.log("[Server] Done (0.1s)! For help, type \\"help\\"");
+  setTimeout(() => { console.log("ne (0.1s)! For help, type \\"help\\""); ready(); }, 300);
+} else { console.log("[Server] Done (0.1s)! For help, type \\"help\\""); ready(); }
 process.on("SIGTERM", () => { console.log("[Server] Saving worlds"); process.exit(143); });
 require("readline").createInterface({ input: process.stdin }).on("line", (l) => {
+  if (!up) return console.log("[Server] System chat: An unexpected error occurred while trying to execute that command");
   console.log("got: " + l);
   if (l === "save-all flush") console.log("[Server] Saved the game");
   if (l === "stop") process.exit(0);
@@ -1017,6 +1023,27 @@ test("backup writes a standard .zip of every dimension on every OS", async () =>
   assert.equal(readFileSync(join(out, "world", "région-é.txt"), "utf-8"), "utf8 name");
   assert.ok(existsSync(join(out, "world", "empty")), "empty folders are kept");
   assert.equal(existsSync(join(out, "world", "session.lock")), false, "session.lock is left out");
+});
+
+test("stop and command sent while the server is still starting wait for it (Minecraft fails them before it is ready)", async () => {
+  const { dir } = await fakeServer();
+  const server = startBg(["start", "--dir", dir], { FAKE_JAVA_SLOW_MS: "3000" });
+  try {
+    await waitFor(() => (existsSync(join(dir, ".mc-local.ctl")) ? "up" : ""), /up/);
+    const cmd = await run(["command", "--dir", dir, "say", "early"]);
+    assert.equal(cmd.code, 0, cmd.err);
+    assert.match(cmd.out, /still starting: say early runs as soon as it is ready/);
+    const t0 = Date.now();
+    const stop = await run(["stop", "--dir", dir]);
+    assert.equal(stop.code, 0, stop.out + stop.err);
+    assert.match(stop.out, /still starting — it stops as soon as it is ready…\nServer stopped\./);
+    assert.ok(Date.now() - t0 < 30_000, "stopped once ready, not after the 120 s limit");
+    // A server that never got the stop keeps running: time out here instead of hanging the whole run.
+    const code = await Promise.race([server.exited, new Promise((ok) => setTimeout(() => ok("still running"), 10_000))]);
+    assert.equal(code, 0, server.out);
+    assert.doesNotMatch(server.out, /unexpected error/);
+    assert.match(server.out, /Done \(9\.9s\)[\s\S]*got: say early\n[\s\S]*got: stop/, "sent after the ready line, in order");
+  } finally { server.proc.kill("SIGKILL"); }
 });
 
 test("backup without a world fails clearly", async () => {

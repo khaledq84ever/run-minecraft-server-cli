@@ -63,7 +63,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.11.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.11.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -267,7 +267,11 @@ async function waitUntilStopped(dir, timeoutMs) {
 /** Longest request line the console link reads; anything longer is cut off. */
 const CONTROL_MAX = 16_384;
 
-function openControl(dir, proc, saved) {
+/**
+ * send(line) types into the server console (held until it is ready, see startServer); isReady() says whether
+ * it is. A command that arrives while it starts is answered "OK starting": it runs as soon as it is ready.
+ */
+function openControl(dir, proc, saved, { send, isReady }) {
   const token = randomBytes(24).toString("hex");
   let holds = 0; // backups in progress: autosave stays off until the last one disconnects
   const server = createServer((sock) => {
@@ -291,20 +295,21 @@ function openControl(dir, proc, saved) {
         // backup closes this connection — also when it crashes or is killed, so it can't stay off.
         sock.setTimeout(0); // zipping a big world can take a while
         const limit = setTimeout(() => sock.destroy(), 6 * 3600_000); // …but not forever
-        if (holds++ === 0) proc.stdin.write("save-off\n");
+        if (holds++ === 0) send("save-off\n");
         sock.on("close", () => {
           clearTimeout(limit);
-          if (--holds === 0 && proc.exitCode === null) proc.stdin.write("save-on\n");
+          if (--holds === 0 && proc.exitCode === null) send("save-on\n");
         });
         const done = saved.next();
-        proc.stdin.write("save-all flush\n");
+        send("save-all flush\n");
         if (!(await done)) return sock.end("ERR the server did not confirm the save in time\n");
         return sock.write("OK\n");
       }
       const line = String(msg.line ?? "").replace(/[\r\n]+/g, " ").trim();
       if (!line) return sock.end("ERR empty command\n");
-      proc.stdin.write(line + "\n");
-      sock.end("OK\n");
+      const starting = !isReady();
+      send(line + "\n");
+      sock.end(starting ? "OK starting\n" : "OK\n");
     });
   });
   server.on("error", (err) => console.error(`(console remote control unavailable: ${err.message})`));
@@ -812,6 +817,15 @@ async function startServer(dir, flags) {
 
   const saved = saveWatcher();
   let ready = false; // saw Minecraft's "Done (…)! For help" line
+  // Minecraft fails every console command typed before it is ready ("An unexpected error occurred while trying
+  // to execute that command") and forgets it: a `stop` sent while it was starting left it running, and `stop`
+  // gave up after 120 s. So every line for the console waits here until the "Done (" line, then goes in order.
+  const early = [];
+  const toServer = (text) => {
+    if (proc.exitCode !== null) return;
+    if (ready) proc.stdin.write(text);
+    else early.push(text);
+  };
   let stopShare = null;
   let head = ""; // a line can arrive split over two chunks
   proc.stdout.on("data", (d) => {
@@ -822,6 +836,7 @@ async function startServer(dir, flags) {
       if (/Done \(/.test(seen)) {
         ready = true;
         head = "";
+        for (const text of early.splice(0)) proc.stdin.write(text);
         if (cfg.share) stopShare = startShare(dir, cfg.port, () => proc.exitCode === null);
         else console.log(`[mc-local] Friends on your Wi-Fi/LAN join ${lanAddress() || "<this PC's IP>"}:${cfg.port}. For friends anywhere: ${hint("[7] Settings → share", "--share on")}.`);
       }
@@ -829,14 +844,14 @@ async function startServer(dir, flags) {
     }
     saved.feed(text);
   });
-  const control = openControl(dir, proc, saved);
+  const control = openControl(dir, proc, saved, { send: toServer, isReady: () => ready });
 
   // This terminal is the server console.
-  process.stdin.on("data", (chunk) => { if (proc.exitCode === null) proc.stdin.write(chunk); });
+  process.stdin.on("data", toServer);
   process.stdin.on("end", () => {}); // keep running when stdin closes (e.g. started from a script)
 
   const saveTimer = setInterval(() => {
-    if (proc.exitCode === null) proc.stdin.write("save-all\n");
+    if (ready) toServer("save-all\n"); // not queued up while it starts: the next round comes anyway
   }, 300_000);
   // Scheduled backups run in a child process: zipping a big world here would stall reading the server's
   // output, and a server whose output pipe is full freezes. The child uses the console link like `backup`.
@@ -853,7 +868,7 @@ async function startServer(dir, flags) {
   }, cfg.backup_every_min * 60_000);
   if (backupTimer) console.log(`Automatic backups every ${cfg.backup_every_min} min (keeping the newest ${cfg.backup_keep}).`);
   const gracefulStop = () => {
-    if (proc.exitCode === null) proc.stdin.write("stop\n");
+    toServer("stop\n");
   };
   for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, gracefulStop); // SIGHUP: terminal window closed
   proc.on("exit", (code, signal) => {
@@ -889,7 +904,12 @@ async function stopServer(dir, flags = {}) {
   }
   // Typing 'stop' into the console saves every world, the same on every OS.
   const reply = await sendControl(dir, { line: "stop" });
-  if (reply === "OK") {
+  let limit = 120_000;
+  if (reply === "OK starting") {
+    // It stops as soon as it is ready; a first start (a new world, Forge setting up) can take minutes.
+    console.log(`The server (pid ${pid}) is still starting — it stops as soon as it is ready…`);
+    limit = 600_000;
+  } else if (reply === "OK") {
     console.log("Stopping server (pid " + pid + ")…");
   } else if (!IS_WIN) {
     // No console link (e.g. started by an older mc-local): SIGTERM runs Minecraft's save-and-exit hook.
@@ -902,8 +922,8 @@ async function stopServer(dir, flags = {}) {
     throw new Error(`Can't reach the console of the server (pid ${pid}) to stop it safely. ` +
       "Type 'stop' in its window, or run 'mc-local stop --force' (changes since its last save are lost).");
   }
-  if (await waitUntilStopped(dir, 120_000)) console.log("Server stopped.");
-  else throw new Error("Server did not stop within 120 s (pid " + pid + ").");
+  if (await waitUntilStopped(dir, limit)) console.log("Server stopped.");
+  else throw new Error(`Server did not stop within ${limit / 1000} s (pid ${pid}).`);
 }
 
 /** "5 min ago", "3 h ago", "2 days ago". */
@@ -957,6 +977,7 @@ async function sendCommand(dir, cmd) {
   }
   const reply = await sendControl(dir, { line: cmd });
   if (reply === "OK") return console.log(`Sent: ${cmd.trim()}  (the reply shows in the server console)`);
+  if (reply === "OK starting") return console.log(`The server is still starting: ${cmd.trim()} runs as soon as it is ready (the reply shows in the server console).`);
   throw new Error(reply?.startsWith("ERR ") ? reply.slice(4)
     : "Can't reach the server console (was it started by an older mc-local?). Type the command in its window instead.");
 }
