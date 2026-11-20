@@ -1075,6 +1075,27 @@ test("stop and command sent while the server is still starting wait for it (Mine
   } finally { server.proc.kill("SIGKILL"); }
 });
 
+test("a full disk is named before anything is written: backup, restore, download", async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "world"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), Buffer.alloc(3 * 1048576, 7)); // 3 MB
+  assert.equal((await run(["backup", dir])).code, 0);
+  const tight = { env: { ...process.env, MC_LOCAL_TEST_FREE_DISK_MB: "40" } }; // < 3 MB + 50 MB headroom
+  const b = await run(["backup", dir], tight);
+  assert.equal(b.code, 1, b.out);
+  assert.match(b.err, /Not enough disk space for the backup: it needs about 53 MB, and only 40 MB is free on that drive\. Free some space/);
+  assert.equal(readdirSync(dir).filter((f) => f.startsWith("backup-")).length, 1, "the refused backup left no file");
+  const r = await run(["restore", "--dir", dir], tight);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /Can't restore backup-.*\.zip: Not enough disk space for the restore: .* then try again\. Nothing was changed\./);
+  assert.equal(readdirSync(dir).some((f) => f.startsWith(".restore-") || f.startsWith("world.before-restore")), false);
+  const fresh = tmp();
+  const d = await mocked(["install", "paper", "latest", "--dir", fresh], "", { env: { MC_LOCAL_TEST_FREE_DISK_MB: "1" } });
+  assert.equal(d.code, 1, d.out);
+  assert.match(d.err, /Not enough disk space for the .*: it needs about \d+ MB, and only 1 MB is free/);
+  assert.equal(readdirSync(fresh).some((f) => f.endsWith(".part") || f === "server.jar"), false);
+});
+
 test("backup without a world fails clearly", async () => {
   const r = await run(["backup", tmp()]);
   assert.equal(r.code, 1);
