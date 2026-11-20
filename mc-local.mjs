@@ -56,10 +56,12 @@ Options:
   --backup-every <min>    While running, back up every <min> minutes (0 = off) as backup-auto-*.zip
   --keep <n>              Keep the newest <n> automatic backups (default 10); manual ones are never deleted
   --lang en|ar            The menu's language (English or Arabic); [L] in the menu switches it
+  --auto-restart on|off   After a crash, start the server again (default on; waits 5 s, 30 s, 2 min; gives up
+                          after 3 crashes in 10 minutes). Ctrl+C or 'mc-local stop' cancels a waiting restart
   --accept-eula           init/start: you agree to the Minecraft EULA (https://aka.ms/MinecraftEULA), saved in
                           eula.txt; start refuses until you have (the menu asks instead)
 
-  --java/--ram/--port/--share/--backup-every/--keep are saved to mc-local.json and used from then on.
+  --java/--ram/--port/--share/--backup-every/--keep/--auto-restart are saved to mc-local.json and used from then on.
 
 Files:
   mc-local.json           Server config (auto-created on init)
@@ -67,7 +69,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.12.8 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.13.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -94,7 +96,7 @@ function jvmFlags(ramMb) {
 
 /** The Java the newest Minecraft needs (26.x: 25, the current LTS). Used while the version is still "latest". */
 const LATEST_JAVA = 25;
-const DEFAULT_CONFIG = { java: "java", ram_mb: 1024, port: 25565, type: "paper", version: "latest", backup_every_min: 0, backup_keep: 10, share: false };
+const DEFAULT_CONFIG = { java: "java", ram_mb: 1024, port: 25565, type: "paper", version: "latest", backup_every_min: 0, backup_keep: 10, share: false, auto_restart: true };
 const SERVER_TYPES = ["paper", "vanilla", "fabric", "purpur", "forge", "neoforge"];
 /** Installed by their own installer (a Java program) and started through the argument file it writes. */
 const MODDED = ["forge", "neoforge"];
@@ -112,6 +114,7 @@ const CONFIG_RULES = {
   backup_every_min: [(v) => Number.isInteger(v) && v >= 0 && v <= 10_080, "a whole number of minutes, 0 to 10080", "mc-local init --backup-every <minutes>"],
   backup_keep: [(v) => Number.isInteger(v) && v >= 1 && v <= 1000, "a whole number between 1 and 1000", "mc-local init --keep <n>"],
   share: [(v) => typeof v === "boolean", "true or false", "mc-local init --share on|off"],
+  auto_restart: [(v) => v === undefined || typeof v === "boolean", "true or false", "mc-local init --auto-restart on|off"],
   java: [(v) => typeof v === "string" && v !== "" && !/["\r\n]/.test(v), "the path of the java program", "mc-local java"],
   type: [(v) => SERVER_TYPES.includes(v), `one of ${SERVER_TYPES.join(", ")}`, "mc-local install <type> <version>"],
   // Part of a path under libraries/: digits first, no slashes.
@@ -119,7 +122,7 @@ const CONFIG_RULES = {
   loader: [(v) => v === undefined || (typeof v === "string" && /^\d[\w.+-]*$/.test(v)), 'a Forge/NeoForge version like "26.3.0.113"', "mc-local install <type> <version>"],
   version: [(v) => typeof v === "string" && v !== "", 'a version in quotes, like "1.21.1"', "mc-local install <type> <version>"],
 };
-const FLAG_KEYS = { ram: "ram_mb", port: "port", "backup-every": "backup_every_min", keep: "backup_keep", share: "share", java: "java", lang: "lang" };
+const FLAG_KEYS = { ram: "ram_mb", port: "port", "backup-every": "backup_every_min", keep: "backup_keep", share: "share", java: "java", lang: "lang", "auto-restart": "auto_restart" };
 /** The settings the given command-line flags are about to replace (so a bad saved value doesn't block its own fix). */
 const replacedBy = (flags) => Object.keys(FLAG_KEYS).filter((f) => flags[f] !== undefined).map((f) => FLAG_KEYS[f]);
 
@@ -201,6 +204,11 @@ function applyFlags(dir, cfg, flags) {
     cfg.share = /^on$/i.test(flags.share);
     changed = true;
   }
+  if (flags["auto-restart"] !== undefined) {
+    if (!/^(on|off)$/i.test(flags["auto-restart"])) throw new Error("--auto-restart must be on or off");
+    cfg.auto_restart = /^on$/i.test(flags["auto-restart"]);
+    changed = true;
+  }
   if (flags.lang !== undefined) {
     if (!/^(en|ar)$/i.test(flags.lang)) throw new Error("--lang must be en or ar");
     cfg.lang = flags.lang.toLowerCase();
@@ -220,6 +228,23 @@ function applyFlags(dir, cfg, flags) {
 // ---------------------------------------------------------------- process state
 
 const pidFile = (dir) => join(dir, ".mc-local.pid");
+/** Holds the pid of an mc-local waiting to start the server again after a crash. */
+const restartFile = (dir) => join(dir, ".mc-local.restart");
+/** Written by `stop` before it signals or kills Java: that exit was asked for, so it isn't a crash. */
+const stoppingFile = (dir) => join(dir, ".mc-local.stopping");
+const RESTART_WAIT_S = [5, 30, 120];
+const MS_PER_S = Number(process.env.MC_LOCAL_RESTART_MS_PER_S) || 1000; // tests shorten the waits
+
+/** pid of the mc-local that is waiting to restart the server after a crash, or null. */
+function restartWaiter(dir) {
+  if (!existsSync(restartFile(dir))) return null;
+  let pid = 0;
+  try { pid = Number(readFileSync(restartFile(dir), "utf-8").trim()); } catch {}
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return null;
+  try { process.kill(pid, 0); return pid; } catch (err) { if (err.code === "EPERM") return pid; }
+  try { unlinkSync(restartFile(dir)); } catch {}
+  return null;
+}
 const controlFile = (dir) => join(dir, ".mc-local.ctl");
 
 function readPid(dir) {
@@ -776,10 +801,10 @@ async function init(dir, flags, { quiet = false } = {}) {
   applyFlags(dir, cfg, flags);
   if (syncProperties(dir, cfg.port)) console.log("Created server.properties");
   if (quiet) return;
-  if (existed && ["ram", "port", "java", "backup-every", "keep", "share", "lang"].some((f) => flags[f] !== undefined)) {
+  if (existed && ["ram", "port", "java", "backup-every", "keep", "share", "lang", "auto-restart"].some((f) => flags[f] !== undefined)) {
     return console.log(`Settings saved: RAM ${cfg.ram_mb} MB, port ${cfg.port}, ` +
       (cfg.backup_every_min > 0 ? `backup every ${cfg.backup_every_min} min (keep ${cfg.backup_keep})` : "automatic backups off") +
-      `, sharing with friends anywhere ${cfg.share ? "on" : "off"}.`);
+      `, sharing with friends anywhere ${cfg.share ? "on" : "off"}, restart after a crash ${cfg.auto_restart === false ? "off" : "on"}.`);
   }
   if (!serverInstalled(dir, cfg)) console.log(hint("No server installed yet.", "No server.jar found. Run: mc-local install paper latest"));
   console.log("Initialized server at", dir);
@@ -806,11 +831,17 @@ function saveWatcher() {
   };
 }
 
-async function startServer(dir, flags) {
+async function startServer(dir, flags, crashes = []) {
   if (isRunning(dir)) {
     console.log("Server is already running (pid " + readPid(dir) + ").");
     return;
   }
+  const waiter = restartWaiter(dir);
+  if (waiter) {
+    console.log(`The server crashed and starts again by itself in a moment (mc-local pid ${waiter}). To cancel that: mc-local stop`);
+    return;
+  }
+  try { unlinkSync(stoppingFile(dir)); } catch {} // from a stop of an earlier run
   const cfg = applyFlags(dir, loadConfig(dir, replacedBy(flags)), flags);
   if (!serverInstalled(dir, cfg)) {
     throw new Error(MODDED.includes(cfg.type) ? `${cfg.type} is not installed here. Run: mc-local install ${cfg.type} ${cfg.version}`
@@ -930,21 +961,51 @@ async function startServer(dir, flags) {
     stopping = true;
     toServer("stop\n");
   };
-  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, gracefulStop); // SIGHUP: terminal window closed
+  const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"]; // SIGHUP: terminal window closed
+  for (const sig of SIGNALS) process.on(sig, gracefulStop);
   proc.on("exit", (code, signal) => {
     stopShare?.();
     clearInterval(saveTimer);
     if (backupTimer) clearInterval(backupTimer);
     control.close();
     clearState(dir);
+    const asked = stopping || existsSync(stoppingFile(dir)); // Ctrl+C here, or `mc-local stop` (even --force)
+    try { unlinkSync(stoppingFile(dir)); } catch {}
     // 143 = 128 + SIGTERM: the result of `mc-local stop` on an older mc-local, not a failure.
     const clean = code === 0 || code === 143 || signal === "SIGTERM";
     if (clean && !ready) { // e.g. Paper exits 0 after "FAILED TO BIND TO PORT"
       console.log("Server stopped before it finished starting — see the messages above.");
       process.exit(1);
     }
-    console.log(clean ? "Server stopped." : `Server exited unexpectedly (${signal || "exit code " + code}).`);
-    process.exit(clean ? 0 : code || 1);
+    if (clean || asked) {
+      console.log(clean ? "Server stopped." : `Server stopped (${signal || "exit code " + code}).`);
+      process.exit(clean ? 0 : code || 1);
+    }
+    const why = signal || "exit code " + code;
+    // A crash after it was up (a mod, the watchdog, out of memory): start it again, a few times. A server that
+    // fails while starting is not retried: that is a setting or a mod, and it would only fail again.
+    const now = Date.now();
+    const recent = [...crashes, now].filter((t) => now - t < 10 * 60_000);
+    if (!ready || cfg.auto_restart === false || recent.length > RESTART_WAIT_S.length) {
+      console.log(`Server exited unexpectedly (${why}).`);
+      if (ready && cfg.auto_restart !== false) {
+        console.log(`It crashed ${recent.length} times in 10 minutes, so it is not started again. See logs/latest.log and crash-reports/.`);
+      }
+      process.exit(code || 1);
+    }
+    for (const sig of SIGNALS) process.off(sig, gracefulStop);
+    process.stdin.off("data", toServer);
+    const wait = RESTART_WAIT_S[recent.length - 1];
+    console.log(`Server crashed (${why}). Starting it again in ${wait} s (crash ${recent.length} of ${RESTART_WAIT_S.length} in 10 min)… ` +
+      "Ctrl+C here, or 'mc-local stop', cancels this.");
+    writeFileSync(restartFile(dir), String(process.pid));
+    const done = () => { for (const sig of SIGNALS) process.off(sig, cancel); try { unlinkSync(restartFile(dir)); } catch {} };
+    const cancel = () => { clearTimeout(timer); done(); console.log("Automatic restart cancelled; the server stays stopped."); process.exit(1); };
+    for (const sig of SIGNALS) process.on(sig, cancel);
+    const timer = setTimeout(() => {
+      done();
+      startServer(dir, {}, recent).catch((err) => { console.error("Error:", err.message); process.exit(1); });
+    }, wait * MS_PER_S);
   });
 }
 
@@ -959,6 +1020,13 @@ function killServer(pid, signal) {
 async function stopServer(dir, flags = {}) {
   const pid = readPid(dir);
   if (pid === null || !isRunning(dir)) {
+    const waiter = restartWaiter(dir);
+    if (waiter) { // crashed, and its mc-local waits to start it again: cancel that
+      killServer(waiter, "SIGTERM");
+      for (let i = 0; i < 50 && restartWaiter(dir); i++) await sleep(100);
+      console.log("Cancelled the automatic restart after a crash; the server stays stopped.");
+      return;
+    }
     console.log("Server not running.");
     return;
   }
@@ -982,6 +1050,7 @@ async function stopServer(dir, flags = {}) {
     killServer(pid, "SIGTERM");
     console.log("Stopping server (pid " + pid + ")…");
   } else if (flags.force) {
+    writeFileSync(stoppingFile(dir), String(process.pid)); // a hard kill looks like a crash: this one was asked for
     killServer(pid); // Windows has no SIGTERM: this is a hard kill
     console.log("Killed server (pid " + pid + "); changes since its last save are lost.");
   } else {
@@ -1013,7 +1082,7 @@ function serverStatus(dir) {
     ? (statSync(join(dir, "server.jar")).size / 1024 / 1024).toFixed(1) + " MB"
     : "N/A";
   console.log(`Directory: ${dir}`);
-  console.log(`Running:   ${running ? "yes" : "no"}`);
+  console.log(`Running:   ${running ? "yes" : restartWaiter(dir) ? "no — it crashed and starts again in a moment (mc-local stop cancels)" : "no"}`);
   console.log(`Type:      ${cfg.type} ${cfg.version}`);
   console.log(`RAM:       ${cfg.ram_mb}MB`);
   console.log(`Port:      ${cfg.port}`);
@@ -2433,7 +2502,7 @@ const OPTIONS = {
   dir: { type: "string" }, java: { type: "string" }, ram: { type: "string" }, port: { type: "string" },
   "print-url": { type: "boolean" }, force: { type: "boolean" }, help: { type: "boolean", short: "h" },
   "backup-every": { type: "string" }, keep: { type: "string" }, auto: { type: "boolean" }, share: { type: "string" }, lang: { type: "string" },
-  "accept-eula": { type: "boolean" },
+  "accept-eula": { type: "boolean" }, "auto-restart": { type: "string" },
 };
 
 /** `command` sends the rest of the line exactly as typed. Minecraft commands are full of negative numbers
