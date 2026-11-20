@@ -103,6 +103,15 @@ async function fakeServer(version = "26.3") {
   return { dir, port };
 }
 
+/** A live process that looks like a server mc-local started (its command line ends in "nogui", which mc-local
+ *  checks before it trusts a pid), for tests that need "the server is running" without one. */
+function serverLike() {
+  const p = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "nogui"], { stdio: "ignore" });
+  p.unref(); // never keeps the test run alive
+  process.on("exit", () => p.kill());
+  return p;
+}
+
 function startBg(args, env = {}) {
   const proc = spawn(process.execPath, [CLI, ...args], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...env } });
   const s = { proc, out: "" };
@@ -206,13 +215,14 @@ test("a pid file from before the last boot is stale even if that pid is alive no
   assert.equal(existsSync(join(dir, ".mc-local.pid")), false);
 });
 
-test("stop explains a server owned by another user instead of 'kill EPERM'", { skip: (WIN || process.getuid?.() === 0) && "needs a non-root Unix user" }, async () => {
+test("stop with a pid owned by another user that isn't a server: no 'kill EPERM', nothing signalled", { skip: (WIN || process.getuid?.() === 0) && "needs a non-root Unix user" }, async () => {
   const dir = tmp();
   await run(["init", dir]);
-  writeFileSync(join(dir, ".mc-local.pid"), "1"); // init/launchd: alive, owned by root
+  writeFileSync(join(dir, ".mc-local.pid"), "1"); // init/launchd: alive, owned by root, not a Minecraft server
   const r = await run(["stop", dir]);
-  assert.equal(r.code, 1);
-  assert.match(r.err, /runs under another user account/);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /not running \(it ended without cleaning up; process 1 is another program now, left alone\)/);
+  assert.doesNotMatch(r.out + r.err, /EPERM/);
 });
 
 const FLAKY = fileURLToPath(new URL("./helpers/flaky-fetch.mjs", import.meta.url));
@@ -642,7 +652,7 @@ test("update: refused while the server runs, and with nothing installed; a faile
   assert.match(r.err, /No server installed yet/);
   writeFileSync(join(dir, "server.jar"), "x");
   writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")), version: "1.21.1" }));
-  writeFileSync(join(dir, ".mc-local.pid"), String(process.pid)); // a live pid: this test runner
+  writeFileSync(join(dir, ".mc-local.pid"), String(serverLike().pid)); // a live pid: this test runner
   r = await mocked(["update", "--dir", dir]);
   assert.equal(r.code, 1);
   assert.match(r.err, /Stop the server first/);
@@ -821,6 +831,24 @@ test("start warns when less memory is free than the server takes at start, and s
     await waitFor(() => ok.out, /Done \(/);
     assert.doesNotMatch(ok.out, /memory is free right now/);
   } finally { await run(["stop", dir]); ok.proc.kill(); }
+});
+
+test("a pid file whose number now belongs to another program: status says stopped, stop leaves that program alone", async () => {
+  const { dir } = await fakeServer();
+  const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }); // not a server
+  try {
+    writeFileSync(join(dir, ".mc-local.pid"), String(other.pid)); // as a server that died without cleaning up leaves it
+    const r = await run(["stop", dir]);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /not running/i);
+    await new Promise((ok) => setTimeout(ok, 300));
+    assert.doesNotThrow(() => process.kill(other.pid, 0), "stop must not signal another program");
+    assert.equal(existsSync(join(dir, ".mc-local.pid")), false);
+    if (process.platform === "linux") { // status reads /proc; elsewhere it only knows the number is alive
+      writeFileSync(join(dir, ".mc-local.pid"), String(other.pid));
+      assert.match((await run(["status", dir])).out, /^Running:\s+no$/m);
+    }
+  } finally { other.kill(); }
 });
 
 test("start refuses a port that is already taken", async () => {
@@ -1096,6 +1124,31 @@ test("a full disk is named before anything is written: backup, restore, download
   assert.equal(readdirSync(fresh).some((f) => f.endsWith(".part") || f === "server.jar"), false);
 });
 
+test("a folder named in Arabic with spaces, & ' ! ( ) works end to end: start, command, backup, restore", async () => {
+  const dir = join(tmp(), "سيرفر & 'أصدقاء' !1 (جديد)", "عالم ماينكرافت");
+  mkdirSync(dir, { recursive: true });
+  const port = await freePort();
+  assert.equal((await run(["init", dir, "--java", fakeJava(dir), "--port", String(port), "--ram", "768"])).code, 0);
+  writeFileSync(join(dir, "server.jar"), "x");
+  mkdirSync(join(dir, "world", "datapacks", "حزمة"), { recursive: true });
+  writeFileSync(join(dir, "world", "datapacks", "حزمة", "ملف & 'x'.json"), "{\"ok\":1}");
+  const s = startBg(["start", dir]);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    assert.equal((await run(["command", "--dir", dir, "say", "مرحبا"])).code, 0);
+    await waitFor(() => s.out, /got: say مرحبا/);
+    const b = await run(["backup", dir]);
+    assert.equal(b.code, 0, b.err);
+  } finally { await run(["stop", dir]); s.proc.kill(); }
+  const zip = readdirSync(dir).find((f) => /^backup-.*\.zip$/.test(f));
+  const out = unzipTo(join(dir, zip)); // other programs read the UTF-8 names too
+  assert.equal(readFileSync(join(out, "world", "datapacks", "حزمة", "ملف & 'x'.json"), "utf-8"), "{\"ok\":1}");
+  writeFileSync(join(dir, "world", "datapacks", "حزمة", "ملف & 'x'.json"), "griefed");
+  const r = await run(["restore", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(readFileSync(join(dir, "world", "datapacks", "حزمة", "ملف & 'x'.json"), "utf-8"), "{\"ok\":1}");
+});
+
 test("backup without a world fails clearly", async () => {
   const r = await run(["backup", tmp()]);
   assert.equal(r.code, 1);
@@ -1161,7 +1214,7 @@ test("backup of a server it can't reach still works, with a warning", async () =
   const dir = tmp();
   mkdirSync(join(dir, "world"));
   writeFileSync(join(dir, "world", "level.dat"), "data");
-  writeFileSync(join(dir, ".mc-local.pid"), String(process.pid)); // alive, but no console link
+  writeFileSync(join(dir, ".mc-local.pid"), String(serverLike().pid)); // alive, but no console link
   const r = await run(["backup", dir]);
   assert.equal(r.code, 0, r.err);
   assert.match(r.err, /server is running/);
@@ -1187,7 +1240,7 @@ test("a corrupt mc-local.json gives a clear message, not a stack trace", async (
 test("install refuses to replace server.jar while the server runs", async () => {
   const dir = tmp();
   await run(["init", dir]);
-  writeFileSync(join(dir, ".mc-local.pid"), String(process.pid)); // a live pid: this test runner
+  writeFileSync(join(dir, ".mc-local.pid"), String(serverLike().pid)); // a live pid: this test runner
   const r = await run(["install", "paper", "1.21.1", "--dir", dir]);
   assert.equal(r.code, 1);
   assert.match(r.err, /Stop the server first/);
@@ -1685,7 +1738,7 @@ test("backup and restore clear what a killed run left behind, but not one still 
 
 test("restore refuses while the server runs, and without a backup", async () => {
   const dir = tmp();
-  writeFileSync(join(dir, ".mc-local.pid"), String(process.pid));
+  writeFileSync(join(dir, ".mc-local.pid"), String(serverLike().pid));
   assert.match((await run(["restore", "--dir", dir])).err, /Stop the server first/);
   const empty = tmp();
   assert.match((await run(["restore", "--dir", empty])).err, /No backup-\*\.zip/);
