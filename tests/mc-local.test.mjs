@@ -1096,6 +1096,31 @@ test("a full disk is named before anything is written: backup, restore, download
   assert.equal(readdirSync(fresh).some((f) => f.endsWith(".part") || f === "server.jar"), false);
 });
 
+test("a folder named in Arabic with spaces, & ' ! ( ) works end to end: start, command, backup, restore", async () => {
+  const dir = join(tmp(), "سيرفر & 'أصدقاء' !1 (جديد)", "عالم ماينكرافت");
+  mkdirSync(dir, { recursive: true });
+  const port = await freePort();
+  assert.equal((await run(["init", dir, "--java", fakeJava(dir), "--port", String(port), "--ram", "768"])).code, 0);
+  writeFileSync(join(dir, "server.jar"), "x");
+  mkdirSync(join(dir, "world", "datapacks", "حزمة"), { recursive: true });
+  writeFileSync(join(dir, "world", "datapacks", "حزمة", "ملف & 'x'.json"), "{\"ok\":1}");
+  const s = startBg(["start", dir]);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    assert.equal((await run(["command", "--dir", dir, "say", "مرحبا"])).code, 0);
+    await waitFor(() => s.out, /got: say مرحبا/);
+    const b = await run(["backup", dir]);
+    assert.equal(b.code, 0, b.err);
+  } finally { await run(["stop", dir]); s.proc.kill(); }
+  const zip = readdirSync(dir).find((f) => /^backup-.*\.zip$/.test(f));
+  const out = unzipTo(join(dir, zip)); // other programs read the UTF-8 names too
+  assert.equal(readFileSync(join(out, "world", "datapacks", "حزمة", "ملف & 'x'.json"), "utf-8"), "{\"ok\":1}");
+  writeFileSync(join(dir, "world", "datapacks", "حزمة", "ملف & 'x'.json"), "griefed");
+  const r = await run(["restore", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(readFileSync(join(dir, "world", "datapacks", "حزمة", "ملف & 'x'.json"), "utf-8"), "{\"ok\":1}");
+});
+
 test("backup without a world fails clearly", async () => {
   const r = await run(["backup", tmp()]);
   assert.equal(r.code, 1);
