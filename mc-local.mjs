@@ -5,7 +5,7 @@ import { spawn, spawnSync } from "child_process";
 import { createHash, randomBytes, timingSafeEqual } from "crypto";
 import {
   readFileSync, writeFileSync, existsSync, mkdirSync, statSync, unlinkSync, renameSync, rmSync, chmodSync,
-  createWriteStream, readdirSync, openSync, readSync, writeSync, closeSync, fstatSync,
+  createWriteStream, readdirSync, openSync, readSync, writeSync, closeSync, fstatSync, statfsSync,
 } from "fs";
 import { createConnection, createServer } from "net";
 import { freemem, networkInterfaces, totalmem, uptime } from "os";
@@ -65,7 +65,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.12.2 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.12.3 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -1068,6 +1068,10 @@ async function download(url, dest, expected = {}, what = "download", tries = 3) 
       throw new Error(`Download failed: ${err.message}`);
     }
     if (!res.ok || !res.body) throw new Error(`Download failed: HTTP ${res.status} (${url})`); // retrying won't help
+    const length = Number(res.headers.get("content-length"));
+    if (length > 0) {
+      try { needSpace(dirname(dest), length, what); } catch (err) { await res.body.cancel().catch(() => {}); throw err; }
+    }
     const hashes = Object.fromEntries(["sha256", "sha1", "md5"].filter((a) => expected[a]).map((a) => [a, createHash(a)]));
     let bytes = 0;
     let start = Buffer.alloc(0); // the first bytes: a jar is a zip and starts with "PK"
@@ -1089,7 +1093,8 @@ async function download(url, dest, expected = {}, what = "download", tries = 3) 
     } catch (err) {
       if (["ENOSPC", "EACCES", "EPERM", "EROFS"].includes(err.code)) { // the disk, not the network
         try { unlinkSync(part); } catch {}
-        throw new Error(`Could not save the ${what}: ${err.message}`);
+        throw new Error(err.code === "ENOSPC" ? `Could not save the ${what}: the disk is full. Free some space, then try again.`
+          : `Could not save the ${what}: this folder can't be written to (${err.code}). Check its permissions, or use another --dir.`);
       }
       const why = err.name === "TimeoutError" || err.name === "AbortError" ? "it took longer than 15 min" : err.cause?.code || err.message;
       problem = `the connection dropped after ${(bytes / 1048576).toFixed(1)} MB (${why})`;
@@ -1103,6 +1108,36 @@ async function download(url, dest, expected = {}, what = "download", tries = 3) 
     console.log(`The ${what} failed (${problem}); trying again (${attempt + 1}/${tries})…`);
     await sleep(2 * RETRY_MS * attempt);
   }
+}
+
+/** Free MB on the drive that holds `path` (or its nearest existing parent); Infinity when the OS can't say. */
+function diskFreeMb(path) {
+  if (process.env.MC_LOCAL_TEST_FREE_DISK_MB) return Number(process.env.MC_LOCAL_TEST_FREE_DISK_MB);
+  let p = resolve(path);
+  while (!existsSync(p) && dirname(p) !== p) p = dirname(p);
+  try { const st = statfsSync(p); return Math.floor((st.bavail * st.bsize) / 1048576); } catch { return Infinity; }
+}
+
+/** Refuses up front, before a byte is written, when the drive can't hold what is about to be written: a disk that
+ *  fills half-way used to end in Node's ENOSPC text, or a .part file left until the next run. */
+function needSpace(path, bytes, what) {
+  const needMb = Math.ceil(bytes / 1048576) + 50; // headroom: the server, its logs and the OS keep writing too
+  const freeMb = diskFreeMb(path);
+  if (freeMb < needMb) {
+    throw new Error(`Not enough disk space for the ${what}: it needs about ${needMb} MB, and only ${freeMb} MB is free on that drive. ` +
+      "Free some space (old backups are the backup-*.zip files in the server folder), then try again.");
+  }
+}
+
+/** Total size of the files under the given folders of `root` (what a backup will hold, at most). */
+function filesSize(root, folders) {
+  let total = 0;
+  for (const f of folders) {
+    for (const e of readdirSync(join(root, f), { recursive: true, withFileTypes: true })) {
+      if (e.isFile()) { try { total += statSync(join(e.parentPath ?? e.path, e.name)).size; } catch {} }
+    }
+  }
+  return total;
 }
 
 /** Deletes part files left by downloads that were killed (their process is gone). */
@@ -1629,7 +1664,8 @@ function writeZip(zipPath, root, folders) {
   } catch (err) {
     try { closeSync(fd); } catch {}
     try { unlinkSync(part); } catch {}
-    throw new Error("Backup failed: " + err.message);
+    throw new Error(err.code === "ENOSPC" ? "Backup failed: the disk filled up while writing it (nothing was kept). Free some space, then try again."
+      : "Backup failed: " + err.message);
   }
   renameSync(part, zipPath);
   return { files: entries.length, skipped };
@@ -1665,6 +1701,7 @@ function removeLeftovers(dir, pattern, olderThanMs) {
 async function backup(dir, { auto = false } = {}) {
   const worlds = WORLDS.filter((w) => existsSync(join(dir, w)));
   if (!worlds.length) throw new Error("No world/ directory found.");
+  needSpace(dir, filesSize(dir, worlds), "backup"); // a zip is at most the size of what it holds
   removeLeftovers(dir, /^backup-.*\.zip\.part$/, 15 * 60_000); // a backup in progress writes all the time
   let hold = null;
   if (isRunning(dir)) {
@@ -1785,6 +1822,7 @@ async function restore(dir, file) {
   const restored = new Set();
   try {
     const { entries, read } = readZipIndex(fd);
+    needSpace(dir, entries.reduce((sum, e) => sum + e.size, 0), "restore"); // the backup is unpacked beside the world
     for (const e of entries) {
       const parts = safeWorldPath(e.name);
       if (!parts) throw new Error(`refusing '${e.name}': backups may only contain ${WORLDS.join("/, ")}/`);
@@ -1815,7 +1853,9 @@ async function restore(dir, file) {
     rmSync(staging, { recursive: true, force: true });
     // A damaged index makes the reads above land outside the file: Node then says "offset is out of range" or
     // "outside buffer bounds", which tells nobody what is wrong. (Disk errors keep their own message.)
-    const why = err instanceof RangeError ? "the backup is damaged (its index points outside the file)" : err.message;
+    const why = err instanceof RangeError ? "the backup is damaged (its index points outside the file)"
+      : err.code === "ENOSPC" ? "the disk filled up while unpacking it. Free some space, then try again"
+      : err.message.replace(/\.$/, "");
     throw new Error(`Can't restore ${basename(archive)}: ${why}. Nothing was changed.`);
   } finally {
     closeSync(fd);

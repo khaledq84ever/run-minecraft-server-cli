@@ -52,7 +52,7 @@ function fileResponse(bytes, kind) {
       c.close();
     },
   });
-  return new Response(body, { status: 200 });
+  return new Response(body, { status: 200, headers: { "content-length": String(bytes.length) } }); // as real hosts send
 }
 
 globalThis.fetch = async (input) => {
