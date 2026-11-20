@@ -54,6 +54,8 @@ Options:
   --backup-every <min>    While running, back up every <min> minutes (0 = off) as backup-auto-*.zip
   --keep <n>              Keep the newest <n> automatic backups (default 10); manual ones are never deleted
   --lang en|ar            The menu's language (English or Arabic); [L] in the menu switches it
+  --accept-eula           init/start: you agree to the Minecraft EULA (https://aka.ms/MinecraftEULA), saved in
+                          eula.txt; start refuses until you have (the menu asks instead)
 
   --java/--ram/--port/--share/--backup-every/--keep are saved to mc-local.json and used from then on.
 
@@ -659,6 +661,13 @@ function readEula(dir) {
   return existsSync(p) && /^\s*eula\s*=\s*true\s*$/m.test(readFileSync(p, "utf-8"));
 }
 
+const EULA_URL = "https://aka.ms/MinecraftEULA";
+/** Written only when the user said yes (--accept-eula, or yes in the menu): Mojang's EULA must be the player's
+ *  own choice, so mc-local never accepts it for them. */
+function acceptEula(dir) {
+  writeFileSync(join(dir, "eula.txt"), `# Accepted by the user with mc-local (--accept-eula) on ${new Date().toISOString()}: ${EULA_URL}\neula=true\n`);
+}
+
 const DEFAULT_PROPERTIES = [
   "online-mode=true",
   "motd=A CraftHost local server",
@@ -728,10 +737,9 @@ async function init(dir, flags, { quiet = false } = {}) {
   const existed = existsSync(join(dir, "mc-local.json"));
   const cfg = loadConfig(dir, replacedBy(flags));
   saveConfig(dir, cfg);
-  const eulaPath = join(dir, "eula.txt");
-  if (!existsSync(eulaPath)) {
-    writeFileSync(eulaPath, "eula=true\n");
-    console.log("Created eula.txt (accepted: https://aka.ms/MinecraftEULA)");
+  if (flags["accept-eula"] && !readEula(dir)) {
+    acceptEula(dir);
+    if (!quiet) console.log(`Minecraft EULA accepted (${EULA_URL}): saved in eula.txt`);
   }
   applyFlags(dir, cfg, flags);
   if (syncProperties(dir, cfg.port)) console.log("Created server.properties");
@@ -787,7 +795,14 @@ async function startServer(dir, flags) {
     problem = javaProblem(dir, cfg);
   }
   if (problem) throw new Error(problem.message);
-  if (!readEula(dir)) writeFileSync(join(dir, "eula.txt"), "eula=true\n");
+  if (!readEula(dir)) {
+    if (!flags["accept-eula"]) {
+      throw new Error(`To run a Minecraft server you must agree to Mojang's EULA: ${EULA_URL}\n` +
+        `Read it, then ${hint("choose [1] Start again and answer y", "start once with --accept-eula (it is saved in eula.txt)")}.`);
+    }
+    acceptEula(dir);
+    console.log(`Minecraft EULA accepted (${EULA_URL}): saved in eula.txt`);
+  }
   syncProperties(dir, cfg.port);
   if (!(await portFree(cfg.port))) {
     throw new Error(`Port ${cfg.port} is already in use (another Minecraft server?). Stop it, or pick another port: ${hint("[7] Settings", "--port <number>")}.`);
@@ -1887,6 +1902,9 @@ const MENU_TEXT = {
     mU: "Update to the newest Minecraft (backs up first)", m0: "Exit", mL: "العربية",
     mR: "Reset settings to the defaults (the old file is kept)",
     eula: "  Running a server means you accept the Minecraft EULA: https://aka.ms/MinecraftEULA",
+    eulaAsk1: "Before the first start you must agree to Mojang's Minecraft EULA (the rules for running a server):",
+    eulaAsk2: "  Have you read it, and do you agree? [y/N]: ",
+    eulaNo: "  Not started: the server can't run until you agree to the EULA. Choose [1] again when you are ready.",
     choose: "Choose",
     invalid: "  Not a valid choice.",
     resetDone: (f) => `  Settings reset to the defaults. The old file is kept as ${f}.`,
@@ -1962,6 +1980,9 @@ const MENU_TEXT = {
     mU: "التحديث لأحدث ماينكرافت (مع نسخة احتياطية أولاً)", m0: "خروج", mL: "English",
     mR: "إرجاع الإعدادات إلى الافتراضي (يُحفظ الملف القديم)",
     eula: "  تشغيل السيرفر يعني موافقتك على اتفاقية ماينكرافت: https://aka.ms/MinecraftEULA",
+    eulaAsk1: "قبل أول تشغيل يجب أن توافق على اتفاقية ماينكرافت من Mojang (قواعد تشغيل السيرفر):",
+    eulaAsk2: "  هل قرأتها وتوافق عليها؟ [y/N] (نعم/لا): ",
+    eulaNo: "  لم يتم التشغيل: لا يعمل السيرفر قبل موافقتك على الاتفاقية. اختر [1] مرة أخرى عندما تكون مستعدًا.",
     choose: "اختر",
     invalid: "  اختيار غير صحيح.",
     resetDone: (f) => `  أُرجعت الإعدادات إلى الافتراضي. حُفظ الملف القديم باسم ${f}.`,
@@ -2052,6 +2073,12 @@ async function menu(dir) {
     const cfg = loadConfig(dir);
     if (!serverInstalled(dir, cfg)) return console.log(red(T().noServer));
     if (!(await offerJava(cfg))) return;
+    if (!readEula(dir)) { // the EULA is the player's own choice: asked once, never accepted for them
+      console.log("\n  " + T().eulaAsk1);
+      console.log("  " + amber(EULA_URL));
+      if (!saidYes(await askLine(T().eulaAsk2))) return console.log(red(T().eulaNo));
+      args = [...args, "--accept-eula"];
+    }
     console.log(amber(T().consoleHint));
     await run(...args);
   };
@@ -2290,6 +2317,7 @@ try {
       dir: { type: "string" }, java: { type: "string" }, ram: { type: "string" }, port: { type: "string" },
       "print-url": { type: "boolean" }, force: { type: "boolean" }, help: { type: "boolean", short: "h" },
       "backup-every": { type: "string" }, keep: { type: "string" }, auto: { type: "boolean" }, share: { type: "string" }, lang: { type: "string" },
+      "accept-eula": { type: "boolean" },
     },
   });
 } catch (err) {

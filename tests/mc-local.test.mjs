@@ -14,7 +14,10 @@ const CLI = fileURLToPath(new URL("../mc-local.mjs", import.meta.url));
 const WIN = process.platform === "win32";
 const tmp = () => mkdtempSync(join(tmpdir(), "mclocal-"));
 
-function run(args, opts = {}) {
+/** Test folders agree to the Minecraft EULA when they are made (`init`), as a user would once; the EULA tests
+ *  themselves pass { eula: false } to see what happens without it. */
+function run(args, { eula = true, ...opts } = {}) {
+  if (eula && args[0] === "init") args = [...args, "--accept-eula"];
   return new Promise((ok) => execFile(process.execPath, [CLI, ...args], { timeout: 30000, ...opts },
     (e, out, err) => ok({ code: e ? e.code : 0, out, err })));
 }
