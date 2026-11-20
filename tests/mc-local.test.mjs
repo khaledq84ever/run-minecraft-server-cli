@@ -797,6 +797,16 @@ test("start refuses a Java that is too old for the Minecraft version", async () 
   assert.equal(await s.exited, 0);
 });
 
+test("start refuses a port the system won't give it, in words (it used to count as free)", async (t) => {
+  const canBind80 = await new Promise((ok) => { const p = createServer(); p.once("error", () => ok(false)); p.listen(80, () => p.close(() => ok(true))); });
+  if (canBind80 || WIN) return t.skip("this machine lets ordinary programs use port 80");
+  const { dir } = await fakeServer();
+  const r = await run(["start", dir, "--port", "80"]);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /Port 80 can't be used by this program: ports below 1024 need administrator rights\. Pick another port/);
+  assert.doesNotMatch(r.out + r.err, /Done \(/);
+});
+
 test("start refuses a port that is already taken", async () => {
   const { dir, port } = await fakeServer();
   const blocker = createServer().listen(port);
