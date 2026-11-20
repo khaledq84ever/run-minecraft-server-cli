@@ -109,6 +109,9 @@ players and operators (adding needs the server running, because Minecraft checks
 **[M] Mods** (Fabric, Forge and NeoForge servers) lists the mods in `server/mods`, turns one off or back on, or
 deletes it after asking. A mod that is off is kept as `<name>.jar.disabled`, which the loader skips, so you can try
 the server without it and turn it back on later. Change mods while the server is stopped; they load when it starts.
+Before the first start the menu shows the [Minecraft EULA](https://aka.ms/MinecraftEULA) and asks if you agree
+(Enter = no). mc-local never accepts it for you; on the command line, pass `--accept-eula` once.
+
 Everything lives in the `server/` folder next to the launcher. The only thing you need first is
 [Node.js 22+](https://nodejs.org) — on Windows the `.bat` offers to install it with `winget`.
 
@@ -118,7 +121,7 @@ Everything lives in the `server/` folder next to the launcher. The only thing yo
 node mc-local.mjs install paper latest  # the newest server jar (Minecraft 26.3 today; or a version: 1.21.1)
 node mc-local.mjs install neoforge latest   # mods: NeoForge (or forge) for the newest Minecraft
 node mc-local.mjs java                  # download the Java this Minecraft version needs into ./java
-node mc-local.mjs init                  # create config + accept EULA
+node mc-local.mjs init --accept-eula    # create config; --accept-eula = you agree to https://aka.ms/MinecraftEULA
 node mc-local.mjs start --ram 2048      # boot it (2 GB heap); this terminal is the server console
 node mc-local.mjs command op Steve      # from ANY other terminal: type into the server console
 node mc-local.mjs backup                # .zip of every world — safe while running (flushes first)
