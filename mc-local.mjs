@@ -8,7 +8,7 @@ import {
   createWriteStream, readdirSync, openSync, readSync, writeSync, closeSync, fstatSync,
 } from "fs";
 import { createConnection, createServer } from "net";
-import { networkInterfaces, totalmem, uptime } from "os";
+import { freemem, networkInterfaces, totalmem, uptime } from "os";
 import { Readable, Transform } from "stream";
 import { pipeline } from "stream/promises";
 import { join, resolve, isAbsolute, relative, basename, dirname } from "path";
@@ -65,7 +65,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.12.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.12.2 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -822,6 +822,13 @@ async function startServer(dir, flags) {
   }
   if (cfg.ram_mb > totalMb * 0.75) {
     console.warn(`Warning: ${cfg.ram_mb} MB is most of this computer's ${totalMb} MB; the server reserves it all at start, so other programs may slow down.`);
+  }
+  // The heap is claimed whole at start (-Xms = -Xmx, AlwaysPreTouch): more than is free now means swapping, or
+  // Linux killing the server. macOS's free memory leaves out what it can reclaim, so it isn't a fair measure there.
+  const freeMb = Number(process.env.MC_LOCAL_TEST_FREE_MB) || Math.floor(freemem() / 1048576);
+  if (process.platform !== "darwin" && cfg.ram_mb > freeMb) {
+    console.warn(`Warning: only ${freeMb} MB of memory is free right now, less than the ${cfg.ram_mb} MB the server takes at start. ` +
+      `Close other programs, or use less: ${hint("[7] Settings →", "--ram")} ${Math.max(512, Math.floor(freeMb * 0.8 / 256) * 256)}.`);
   }
   const javaArgs = [`-Xmx${cfg.ram_mb}M`, `-Xms${cfg.ram_mb}M`, ...jvmFlags(cfg.ram_mb),
     ...(MODDED.includes(cfg.type) ? [`@${argsFile(cfg)}`] : ["-jar", "server.jar"]), "nogui"];

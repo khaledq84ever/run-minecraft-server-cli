@@ -807,6 +807,22 @@ test("start refuses a port the system won't give it, in words (it used to count 
   assert.doesNotMatch(r.out + r.err, /Done \(/);
 });
 
+test("start warns when less memory is free than the server takes at start, and suggests a size that fits", async (t) => {
+  if (process.platform === "darwin") return t.skip("macOS: free memory leaves out what it can reclaim");
+  const { dir } = await fakeServer();
+  const s = startBg(["start", dir], { MC_LOCAL_TEST_FREE_MB: "600" }); // the fake server asks for 768 MB
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    assert.match(s.out, /only 600 MB of memory is free right now, less than the 768 MB the server takes at start/);
+    assert.match(s.out, /--ram 512\./);
+  } finally { await run(["stop", dir]); s.proc.kill(); }
+  const ok = startBg(["start", dir], { MC_LOCAL_TEST_FREE_MB: "4000" });
+  try {
+    await waitFor(() => ok.out, /Done \(/);
+    assert.doesNotMatch(ok.out, /memory is free right now/);
+  } finally { await run(["stop", dir]); ok.proc.kill(); }
+});
+
 test("start refuses a port that is already taken", async () => {
   const { dir, port } = await fakeServer();
   const blocker = createServer().listen(port);
