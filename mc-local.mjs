@@ -66,7 +66,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.12.6 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.12.7 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -1912,10 +1912,19 @@ async function restore(dir, file) {
       done.push([join(dir, w), join(staging, w)]);
     }
   } catch (err) {
-    for (const [from, to] of done.reverse()) try { renameSync(from, to); } catch {}
+    // Undo newest first. An undo can fail too (the same program still holds the folder): then the user must be
+    // told where their world is. It used to be skipped in silence and the message still said "Nothing was changed".
+    const stuck = [];
+    for (const [from, to] of done.reverse()) {
+      try { renameSync(from, to); } catch { if (!from.startsWith(staging)) stuck.push([basename(from), basename(to)]); }
+    }
     rmSync(staging, { recursive: true, force: true });
-    throw new Error(`Can't restore ${basename(archive)}: ${err.code === "EPERM" || err.code === "EBUSY"
-      ? "a world folder is open in another program (close it and try again)" : err.message}. Nothing was changed.`);
+    const why = err.code === "EPERM" || err.code === "EBUSY" ? "a world folder is open in another program (close it and try again)" : err.message;
+    const kept = stuck.filter(([from]) => from.includes(".before-restore-"));
+    if (!kept.length) throw new Error(`Can't restore ${basename(archive)}: ${why}. Nothing was changed.`);
+    throw new Error(`Can't restore ${basename(archive)}: ${why}. It could not be fully undone either, but nothing was lost: ` +
+      kept.map(([from, to]) => `your ${to} is kept as ${from}`).join(", ") +
+      `. Close the program holding it, then rename ${kept.length > 1 ? "them" : "it"} back (or run restore again).`);
   }
   rmSync(staging, { recursive: true, force: true });
   console.log(`Restored ${[...restored].join(", ")} from ${basename(archive)}.`);
