@@ -65,7 +65,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.12.3 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.12.4 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -230,6 +230,27 @@ function clearState(dir) {
   for (const f of [pidFile(dir), controlFile(dir)]) try { unlinkSync(f); } catch {}
 }
 
+/** Is this pid still the server mc-local started? Its command line ends in "nogui" (every server mc-local starts
+ *  does). false = it now belongs to another program (the server died without cleaning up and the OS gave its
+ *  number away); null = this OS won't say. Linux reads /proc (cheap); elsewhere `ps` / `tasklist` is asked, so
+ *  callers only do that before they signal a process. */
+function isServerProcess(pid, { cheapOnly = false } = {}) {
+  if (process.platform === "linux") {
+    try { return readFileSync(`/proc/${pid}/cmdline`, "utf-8").split("\0").includes("nogui"); }
+    catch (err) { return err.code === "ENOENT" ? false : null; }
+  }
+  if (cheapOnly) return null;
+  if (IS_WIN) { // only the image name is cheap to get: java/javaw, or cmd for a java that is a .cmd/.bat file
+    const r = spawnSync("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { encoding: "utf-8", windowsHide: true, timeout: 10_000 });
+    if (r.status !== 0 || !r.stdout) return null;
+    const name = r.stdout.match(/^"([^"]+)"/m)?.[1]?.toLowerCase();
+    return name ? /^(java|javaw|cmd)\.exe$/.test(name) : false;
+  }
+  const r = spawnSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf-8", timeout: 10_000 });
+  if (r.error) return null;
+  return r.status === 0 ? /(^|\s)nogui(\s|$)/.test(r.stdout.trim()) : false;
+}
+
 function isRunning(dir) {
   const pid = readPid(dir);
   if (pid === null) return false;
@@ -243,12 +264,13 @@ function isRunning(dir) {
   }
   try {
     process.kill(pid, 0);
-    return true;
   } catch (err) {
     if (err.code === "EPERM") return true; // alive, owned by another user
     clearState(dir); // stale
     return false;
   }
+  if (isServerProcess(pid, { cheapOnly: true }) === false) { clearState(dir); return false; } // its number was reused
+  return true;
 }
 
 async function waitUntilStopped(dir, timeoutMs) {
@@ -940,6 +962,12 @@ async function stopServer(dir, flags = {}) {
     limit = 600_000;
   } else if (reply === "OK") {
     console.log("Stopping server (pid " + pid + ")…");
+  } else if (isServerProcess(pid) === false) {
+    // No console and not a server any more: the server died without cleaning up and another program got its
+    // number. Signalling it would stop that program (it used to: SIGTERM, or a hard kill with --force).
+    clearState(dir);
+    console.log(`Server not running (it ended without cleaning up; process ${pid} is another program now, left alone).`);
+    return;
   } else if (!IS_WIN) {
     // No console link (e.g. started by an older mc-local): SIGTERM runs Minecraft's save-and-exit hook.
     killServer(pid, "SIGTERM");
