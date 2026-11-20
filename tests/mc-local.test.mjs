@@ -141,7 +141,7 @@ test("unknown option is an error, not silently ignored", async () => {
   assert.match(r.err, /Unknown option '--rma'/);
 });
 
-test("init writes config, eula and server.properties with --port/--ram", async () => {
+test("init writes config, server.properties (and eula only with --accept-eula) with --port/--ram", async () => {
   const dir = join(tmp(), "srv");
   const r = await run(["init", dir, "--port", "25601", "--ram", "2048"]);
   assert.equal(r.code, 0, r.err);
@@ -1182,6 +1182,65 @@ test("menu: start runs the server in this window and returns to the menu after '
   menu.stdin.write("\n0\n");
   assert.equal(await exited, 0, out);
   assert.match(out, /got: stop/);
+});
+
+test("EULA: never accepted for the user — init leaves it, start refuses in words, --accept-eula saves it", async () => {
+  const { dir } = await fakeServer();
+  unlinkSync(join(dir, "eula.txt"));
+  const fresh = join(tmp(), "srv");
+  assert.equal((await run(["init", fresh], { eula: false })).code, 0);
+  assert.equal(existsSync(join(fresh, "eula.txt")), false, "init must not accept the EULA by itself");
+  const r = await run(["start", dir]);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /must agree to Mojang's EULA: https:\/\/aka\.ms\/MinecraftEULA/);
+  assert.match(r.err, /--accept-eula/);
+  assert.equal(existsSync(join(dir, "eula.txt")), false, "a refused start writes nothing");
+  assert.equal(existsSync(join(dir, ".mc-local.pid")), false, "nothing was started");
+  writeFileSync(join(dir, "eula.txt"), "eula=false\n"); // what Minecraft itself writes: still a no
+  assert.match((await run(["start", dir])).err, /must agree to Mojang's EULA/);
+  const s = startBg(["start", dir, "--accept-eula"]);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    assert.match(s.out, /Minecraft EULA accepted/);
+    assert.match(readFileSync(join(dir, "eula.txt"), "utf-8"), /^eula=true$/m);
+  } finally {
+    await run(["stop", dir]);
+    s.proc.kill();
+  }
+  const again = await run(["init", fresh, "--accept-eula"], { eula: false });
+  assert.match(again.out, /Minecraft EULA accepted/);
+  assert.match(readFileSync(join(fresh, "eula.txt"), "utf-8"), /^eula=true$/m);
+});
+
+test("menu [1]: asks for the EULA before the first start; Enter = no starts nothing; y starts and saves it", async () => {
+  const { dir } = await fakeServer();
+  unlinkSync(join(dir, "eula.txt"));
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /Choose/);
+    menu.stdin.write("1\n");
+    await waitFor(() => out, /do you agree\? \[y\/N\]/);
+    out = "";
+    menu.stdin.write("\n"); // Enter = no
+    await waitFor(() => out, /Not started: the server can't run until you agree/);
+    assert.equal(existsSync(join(dir, "eula.txt")), false);
+    await waitFor(() => out, /Press Enter/);
+    out = "";
+    menu.stdin.write("\n1\n");
+    await waitFor(() => out, /do you agree\? \[y\/N\]/);
+    menu.stdin.write("y\n");
+    await waitFor(() => out, /Done \(/);
+    assert.match(readFileSync(join(dir, "eula.txt"), "utf-8"), /^eula=true$/m);
+    menu.stdin.write("stop\n");
+    await waitFor(() => out, /Server stopped\./);
+    await waitFor(() => out, /Press Enter/);
+    menu.stdin.write("\n0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
 });
 
 test("a new folder defaults to the newest Minecraft and asks once to set it up", async () => {

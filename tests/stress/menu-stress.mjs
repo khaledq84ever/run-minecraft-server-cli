@@ -51,7 +51,7 @@ async function newServer() {
   mkdirSync(dir, { recursive: true });
   const port = await freePort();
   const java = fakeJava(dir);
-  await run(["init", dir, "--java", java, "--port", String(port), "--ram", "768"]);
+  await run(["init", dir, "--java", java, "--port", String(port), "--ram", "768", "--accept-eula"]);
   const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
   writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ ...cfg, type: "paper", version: "1.21.1" }));
   writeFileSync(join(dir, "server.jar"), "x");
@@ -75,7 +75,7 @@ async function realServer() {
       const r = await run(args);
       if (r.code !== 0) { console.error(r.out + r.err); process.exit(1); }
     };
-    await step(["init", dir, "--port", String(await freePort()), "--ram", "1024"]);
+    await step(["init", dir, "--port", String(await freePort()), "--ram", "1024", "--accept-eula"]);
     await step(["install", "paper", process.env.MC_STRESS_VERSION || "1.21.1", "--dir", dir]);
     await step(["java", "--dir", dir]); // the Java this version needs, inside the folder
     console.log(`  (reuse it next time: REAL_DIR=${dir})`);

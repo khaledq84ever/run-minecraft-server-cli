@@ -399,7 +399,7 @@ scenarios["start: no Java on this computer → fetched automatically, server boo
   const dir = newDir();
   await run(["install", "paper", "latest", "--dir", dir]);
   const port = await freePort();
-  const p = spawn(process.execPath, [CLI, "start", dir, "--port", String(port), "--ram", "512"], { env: env("", { PATH: NO_JAVA_PATH }), stdio: ["pipe", "pipe", "pipe"] });
+  const p = spawn(process.execPath, [CLI, "start", dir, "--port", String(port), "--ram", "512", "--accept-eula"], { env: env("", { PATH: NO_JAVA_PATH }), stdio: ["pipe", "pipe", "pipe"] });
   let out = "";
   p.stdout.on("data", (d) => (out += d));
   p.stderr.on("data", (d) => (out += d));
@@ -587,7 +587,7 @@ for (const type of MODDED) {
     const dir = await fresh();
     await run(["install", type, "latest", "--dir", dir]);
     const port = await freePort();
-    const s = spawn(process.execPath, [CLI, "start", "--dir", dir, "--port", String(port)], { env: env(""), stdio: ["pipe", "pipe", "pipe"] });
+    const s = spawn(process.execPath, [CLI, "start", "--dir", dir, "--port", String(port), "--accept-eula"], { env: env(""), stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
     s.stdout.on("data", (d) => (out += d));
     s.stderr.on("data", (d) => (out += d));

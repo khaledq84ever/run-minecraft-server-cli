@@ -71,7 +71,7 @@ test("purpur install pins a build and verifies its md5", { skip: !NET && "set RU
 
 test("start fetches the Java the server needs by itself when none is set up", { skip: !BOOT && "set RUN_BOOT_TEST=1", timeout: 900000 }, async () => {
   const dir = join(mkdtempSync(join(tmpdir(), "mcautojava-")), "srv");
-  assert.equal((await run(["init", dir, "--port", "25612", "--ram", "1024"])).code, 0); // java: plain "java" (PATH)
+  assert.equal((await run(["init", dir, "--port", "25612", "--ram", "1024", "--accept-eula"])).code, 0); // java: plain "java" (PATH)
   const inst = await run(["install", "paper", "latest", "--dir", dir]); // the newest needs Java 25
   assert.equal(inst.code, 0, inst.err);
   let out = "";
@@ -117,7 +117,7 @@ test("menu first run: Enter installs the newest Paper and the Java it needs", { 
 test("real server: install paper, boot, console command, stop, backup", { skip: !BOOT && "set RUN_BOOT_TEST=1", timeout: 900000 }, async () => {
   const version = process.env.MC_BOOT_VERSION || VERSION;
   const dir = join(mkdtempSync(join(tmpdir(), "mcboot-")), "srv");
-  assert.equal((await run(["init", dir, "--port", "25611", "--ram", "1024"])).code, 0);
+  assert.equal((await run(["init", dir, "--port", "25611", "--ram", "1024", "--accept-eula"])).code, 0);
   const inst = await run(["install", "paper", version, "--dir", dir]);
   assert.equal(inst.code, 0, inst.err);
   assert.ok(existsSync(join(dir, "server.jar")));
@@ -184,7 +184,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (l) => 
   const java = join(dir, WIN ? "fake-java.cmd" : "fake-java");
   writeFileSync(java, WIN ? `@"${process.execPath}" "${js}" %*\r\n` : `#!/bin/sh\nexec "${process.execPath}" "${js}" "$@"\n`);
   if (!WIN) chmodSync(java, 0o755);
-  const init = await run(["init", dir, "--java", java, "--port", "25612", "--ram", "768", "--share", "on"]);
+  const init = await run(["init", dir, "--java", java, "--port", "25612", "--ram", "768", "--share", "on", "--accept-eula"]);
   assert.equal(init.code, 0, init.err);
   writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")), version: "26.3" }));
   writeFileSync(join(dir, "server.jar"), "x");

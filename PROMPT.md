@@ -33,7 +33,8 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
 - Downloads: Paper Fill v3 API (sha256), Mojang manifest (sha1), Purpur pinned build (md5), Fabric meta. Streamed
   to .part then renamed; a connection that drops mid-file or a corrupted file is downloaded again (3 tries);
   install/java skip what already matches the newest release's checksum (--force re-downloads). The server jar is
-  never bundled (Mojang EULA).
+  never bundled (Mojang EULA). The EULA is never accepted for the user: init writes eula.txt only with --accept-eula;
+  start refuses without it (a plain-word message with the link); the menu asks [y/N] before the first start.
 - start: this terminal becomes the console; Aikar's G1 JVM flags; refuses a taken port and RAM >= machine total;
   .mc-local.pid (a pid file older than the last boot is ignored).
 - Sharing: --share on (saved) opens a free bore.pub tunnel when the server is ready and prints
