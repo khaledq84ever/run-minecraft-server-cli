@@ -1734,6 +1734,24 @@ test("restore undoes a half-done swap when a folder can't be moved", async () =>
   assert.equal(readdirSync(dir).some((f) => f.includes(".before-restore-") || f.startsWith(".restore-")), false);
 });
 
+test("restore whose undo fails too says where the worlds are (it used to say 'Nothing was changed')", async () => {
+  const dir = tmp();
+  for (const w of ["world", "world_nether"]) { mkdirSync(join(dir, w)); writeFileSync(join(dir, w, "level.dat"), "mine-" + w); }
+  writeFileSync(join(dir, "b.zip"), makeZip({ "world/level.dat": "theirs-world", "world_nether/level.dat": "theirs-nether" }));
+  const FAIL = fileURLToPath(new URL("./helpers/fail-rename.mjs", import.meta.url));
+  const r = await run(["restore", "b.zip", "--dir", dir],
+    { env: { ...process.env, FAIL_RENAME_TO: "world_nether", FAIL_RENAME_UNDO: "1", NODE_OPTIONS: `--import=${pathToFileURL(FAIL).href}` } });
+  assert.equal(r.code, 1, r.out);
+  assert.doesNotMatch(r.err, /Nothing was changed/);
+  for (const w of ["world", "world_nether"]) { // both were set aside before the nether swap failed; neither went back
+    const aside = readdirSync(dir).find((f) => f.startsWith(`${w}.before-restore-`));
+    assert.ok(aside, `the previous ${w} is kept aside`);
+    assert.equal(readFileSync(join(dir, aside, "level.dat"), "utf-8"), "mine-" + w, "nothing lost");
+    assert.match(r.err, new RegExp(`your ${w} is kept as ${aside}[,.]`));
+  }
+  assert.match(r.err, /could not be fully undone either, but nothing was lost: .* Close the program holding it, then rename them back/);
+});
+
 test("two restores in the same second both work (set-aside names never collide)", async () => {
   const dir = tmp();
   for (const w of ["world", "world_nether"]) { mkdirSync(join(dir, w)); writeFileSync(join(dir, w, "level.dat"), "mine-" + w); }
