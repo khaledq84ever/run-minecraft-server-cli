@@ -868,6 +868,26 @@ test("command sends negative numbers as typed (tp … -200); options before the 
   } finally { await run(["stop", dir]); s.proc.kill(); }
 });
 
+test("Ctrl+C / closing the terminal (a signal to the whole group) saves and stops the server; Java isn't killed first", { skip: WIN && "process groups are a Unix thing" }, async () => {
+  for (const signal of ["SIGINT", "SIGHUP"]) {
+    const { dir } = await fakeServer();
+    // detached: mc-local leads its own group, as in a terminal, so the signal can go to the whole group
+    const proc = spawn(process.execPath, [CLI, "start", dir], { stdio: ["pipe", "pipe", "pipe"], detached: true });
+    let out = "";
+    proc.stdout.on("data", (d) => (out += d));
+    proc.stderr.on("data", (d) => (out += d));
+    const exited = new Promise((ok) => proc.on("exit", (code) => ok(code)));
+    try {
+      await waitFor(() => out, /Done \(/);
+      process.kill(-proc.pid, signal); // what the terminal does: mc-local AND everything it started
+      assert.equal(await exited, 0, out);
+      assert.match(out, /got: stop/, `${signal}: the server must be told to stop (and save), not killed`);
+      assert.match(out, /Server stopped\./);
+      assert.doesNotMatch(out, /unexpectedly/);
+    } finally { try { process.kill(-proc.pid, "SIGKILL"); } catch {} }
+  }
+});
+
 test("start refuses a port that is already taken", async () => {
   const { dir, port } = await fakeServer();
   const blocker = createServer().listen(port);
