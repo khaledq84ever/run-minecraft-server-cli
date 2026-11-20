@@ -1752,6 +1752,28 @@ test("restore whose undo fails too says where the worlds are (it used to say 'No
   assert.match(r.err, /could not be fully undone either, but nothing was lost: .* Close the program holding it, then rename them back/);
 });
 
+test("restore refuses a backup from a newer Minecraft than this world (unless --force); an older one is fine", async () => {
+  const { gzipSync } = await import("node:zlib");
+  const levelDat = (v) => { // a minimal level.dat: compound "" { compound "Data" { int DataVersion } }
+    const name = Buffer.from("DataVersion"), int = Buffer.alloc(4); int.writeInt32BE(v);
+    return gzipSync(Buffer.concat([Buffer.from([10, 0, 0, 10, 0, 4]), Buffer.from("Data"), Buffer.from([3, 0, 11]), name, int, Buffer.from([0, 0])]));
+  };
+  const dir = tmp();
+  mkdirSync(join(dir, "world"));
+  writeFileSync(join(dir, "world", "level.dat"), levelDat(4325)); // 1.21.5
+  writeFileSync(join(dir, "new.zip"), makeZip({ "world/level.dat": levelDat(5023) })); // 26.3
+  writeFileSync(join(dir, "old.zip"), makeZip({ "world/level.dat": levelDat(3955) })); // 1.21.1
+  let r = await run(["restore", "new.zip", "--dir", dir]);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /saved by a newer Minecraft \(world format 5023\) than this world \(4325\).*mc-local update.*restore it anyway with: mc-local restore new\.zip --force.*Nothing was changed/);
+  assert.equal(readdirSync(dir).some((f) => f.includes(".before-restore-")), false);
+  r = await run(["restore", "old.zip", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  r = await run(["restore", "new.zip", "--dir", dir, "--force"]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Restored world from new\.zip/);
+});
+
 test("two restores in the same second both work (set-aside names never collide)", async () => {
   const dir = tmp();
   for (const w of ["world", "world_nether"]) { mkdirSync(join(dir, w)); writeFileSync(join(dir, w, "level.dat"), "mine-" + w); }
