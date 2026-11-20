@@ -78,6 +78,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (l) => 
   console.log("got: " + l);
   if (l === "save-all flush") console.log("[Server] Saved the game");
   if (l === "stop") process.exit(0);
+  if (l === "crash") { console.log("[Server] ---- Minecraft Crash Report ----"); process.exit(1); } // as a mod or the watchdog does
 });
 `);
   if (WIN) {
@@ -886,6 +887,55 @@ test("Ctrl+C / closing the terminal (a signal to the whole group) saves and stop
       assert.doesNotMatch(out, /unexpectedly/);
     } finally { try { process.kill(-proc.pid, "SIGKILL"); } catch {} }
   }
+});
+
+test("auto-restart: a crash after start is restarted (5 s, 30 s, 2 min — shortened here); stop cancels a waiting restart; off = no restart", async () => {
+  const { dir } = await fakeServer();
+  const env = { MC_LOCAL_RESTART_MS_PER_S: "20" }; // 5 s → 100 ms
+  const s = startBg(["start", dir], env);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    await run(["command", "--dir", dir, "crash"]);
+    await waitFor(() => s.out, /Server crashed \(exit code 1\)\. Starting it again in 5 s \(crash 1 of 3 in 10 min\)/);
+    await waitFor(() => s.out.split("Server crashed")[1] ?? "", /Done \(/); // up again
+    assert.match((await run(["status", dir])).out, /^Running:\s+yes/m);
+    const again = s.out.length;
+    assert.equal((await run(["command", "--dir", dir, "say", "back"])).code, 0); // the console link works again
+    await waitFor(() => s.out.slice(again), /got: say back/);
+    await run(["command", "--dir", dir, "crash"]);
+    await waitFor(() => s.out, /Starting it again in 30 s \(crash 2 of 3/); // 600 ms here: cancel it
+    assert.match((await run(["status", dir])).out, /crashed and starts again in a moment/);
+    const r = await run(["stop", dir]);
+    assert.match(r.out, /Cancelled the automatic restart/);
+    assert.notEqual(await s.exited, 0);
+    assert.equal(existsSync(join(dir, ".mc-local.restart")), false);
+    assert.equal((s.out.match(/Done \(/g) || []).length, 2, "not started a third time");
+  } finally { await run(["stop", dir]); s.proc.kill(); }
+  assert.match((await run(["init", dir, "--auto-restart", "off"])).out, /Settings saved/);
+  const off = startBg(["start", dir], env);
+  try {
+    await waitFor(() => off.out, /Done \(/);
+    await run(["command", "--dir", dir, "crash"]);
+    assert.equal(await off.exited, 1);
+    assert.match(off.out, /Server exited unexpectedly \(exit code 1\)\./);
+    assert.doesNotMatch(off.out, /Starting it again/);
+  } finally { off.proc.kill(); }
+  assert.match((await run(["init", dir, "--auto-restart", "maybe"])).err, /--auto-restart must be on or off/);
+});
+
+test("auto-restart gives up after 3 crashes in 10 minutes, and says where to look", async () => {
+  const { dir } = await fakeServer();
+  const s = startBg(["start", dir], { MC_LOCAL_RESTART_MS_PER_S: "1" });
+  try {
+    for (let n = 1; n <= 4; n++) {
+      await waitFor(() => (s.out.split("Server crashed")[n - 1] ?? ""), /Done \(/);
+      await run(["command", "--dir", dir, "crash"]);
+      if (n <= 3) await waitFor(() => s.out, new RegExp(`crash ${n} of 3`));
+    }
+    assert.equal(await s.exited, 1);
+    assert.match(s.out, /It crashed 4 times in 10 minutes, so it is not started again\. See logs\/latest\.log and crash-reports\//);
+    assert.equal((s.out.match(/Done \(/g) || []).length, 4);
+  } finally { s.proc.kill(); }
 });
 
 test("start refuses a port that is already taken", async () => {
