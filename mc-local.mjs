@@ -66,7 +66,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.12.5 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.12.6 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -857,7 +857,11 @@ async function startServer(dir, flags) {
     ...(MODDED.includes(cfg.type) ? [`@${argsFile(cfg)}`] : ["-jar", "server.jar"]), "nogui"];
   console.log(`Starting Minecraft server (${cfg.type} ${cfg.version}, ${cfg.ram_mb} MB, port ${cfg.port})…`);
   console.log("Type server commands here (e.g. 'op <name>'). Type 'stop' to shut it down.");
-  const proc = spawnJava(java, javaArgs, { cwd: dir, stdio: ["pipe", "pipe", "inherit"] });
+  // Its own process group on Linux/macOS: Ctrl+C, or closing the terminal, signals the whole group. Java then
+  // died at once (exit 130) WITHOUT saving: Minecraft's log had no "Stopping server" line, so up to 5 min of play
+  // was lost. Now only mc-local gets the signal, and it types 'stop', which saves every world first.
+  // (Windows: a new group would open a second console window; not changed there.)
+  const proc = spawnJava(java, javaArgs, { cwd: dir, stdio: ["pipe", "pipe", "inherit"], detached: !IS_WIN });
   proc.stdin.on("error", () => {}); // server may exit before a pending write
   proc.on("error", (err) => {
     console.error(`Could not run Java ('${cfg.java}'): ${err.message}. Install Java or pass --java <path>.`);
@@ -919,7 +923,10 @@ async function startServer(dir, flags) {
     child.on("exit", () => { backingUp = false; });
   }, cfg.backup_every_min * 60_000);
   if (backupTimer) console.log(`Automatic backups every ${cfg.backup_every_min} min (keeping the newest ${cfg.backup_keep}).`);
+  let stopping = false;
   const gracefulStop = () => {
+    if (!stopping) console.log("\nStopping the server: saving the world first, this can take a moment…");
+    stopping = true;
     toServer("stop\n");
   };
   for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, gracefulStop); // SIGHUP: terminal window closed
