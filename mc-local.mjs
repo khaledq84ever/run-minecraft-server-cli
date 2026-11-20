@@ -51,6 +51,7 @@ Options:
   --print-url             install/java/update: print the resolved download URL, don't download
   --force                 stop: kill the server if its console can't be reached (unsaved changes are lost)
                           install/java: download again even if already up to date
+                          restore: put back a backup saved by a newer Minecraft than this world
   --share on|off          Let friends anywhere join through a free tunnel (bore.pub): start prints the address
   --backup-every <min>    While running, back up every <min> minutes (0 = off) as backup-auto-*.zip
   --keep <n>              Keep the newest <n> automatic backups (default 10); manual ones are never deleted
@@ -66,7 +67,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.12.7 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.12.8 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -1844,7 +1845,17 @@ function listBackups(dir) {
     .sort((a, b) => b.mtimeMs - a.mtimeMs);
 }
 
-async function restore(dir, file) {
+/** The world format version in a level.dat (gzipped NBT): the Int tag "DataVersion" (26.3 = 5023). null when
+ *  it can't be read: an old world without one, or not a level.dat. */
+function levelDataVersion(gz) {
+  let nbt;
+  try { nbt = zlib.gunzipSync(gz); } catch { return null; }
+  const tag = Buffer.from([3, 0, 11, ...Buffer.from("DataVersion")]); // TAG_Int, name length 11, name
+  const at = nbt.indexOf(tag);
+  return at >= 0 && at + tag.length + 4 <= nbt.length ? nbt.readInt32BE(at + tag.length) : null;
+}
+
+async function restore(dir, file, flags = {}) {
   if (isRunning(dir)) throw new Error("Stop the server first (mc-local stop) — it has the world open.");
   const archive = file ? resolve(dir, file) : listBackups(dir)[0]?.path;
   if (!archive) throw new Error("No backup-*.zip in this folder. Make one with 'mc-local backup', or pass the zip's path.");
@@ -1856,6 +1867,7 @@ async function restore(dir, file) {
   const staging = join(dir, free(`.restore-${ts}`));
   const fd = openSync(archive, "r");
   const restored = new Set();
+  let backupVersion = null;
   try {
     const { entries, read } = readZipIndex(fd);
     needSpace(dir, entries.reduce((sum, e) => sum + e.size, 0), "restore"); // the backup is unpacked beside the world
@@ -1881,10 +1893,19 @@ async function restore(dir, file) {
       }
       if (!data) throw new Error(`${e.name}: unsupported compression method ${e.method}`);
       if (data.length !== e.size || crc32(data) !== e.crc) throw new Error(`${e.name} is damaged (checksum mismatch)`);
+      if (e.name === "world/level.dat") backupVersion = levelDataVersion(data);
       mkdirSync(dirname(target), { recursive: true });
       writeFileSync(target, data);
     }
     if (!restored.size) throw new Error("the backup has no world folders");
+    // A world saved by a newer Minecraft than the one this world is on can't be opened by it, or is damaged
+    // when it tries. Going the other way (an older backup) is normal: Minecraft upgrades it on start.
+    const current = existsSync(join(dir, "world", "level.dat")) ? levelDataVersion(readFileSync(join(dir, "world", "level.dat"))) : null;
+    if (!flags.force && backupVersion !== null && current !== null && backupVersion > current) {
+      throw new Error(`the backup was saved by a newer Minecraft (world format ${backupVersion}) than this world (${current}), ` +
+        `and an older server can't open it safely. Update the server first (${hint("[U] Update", "mc-local update")}), ` +
+        `or restore it anyway with: mc-local restore ${basename(archive)} --force`);
+    }
   } catch (err) {
     rmSync(staging, { recursive: true, force: true });
     // A damaged index makes the reads above land outside the file: Node then says "offset is out of range" or
@@ -2502,7 +2523,7 @@ try {
       await backup(dir, { auto: !!flags.auto });
       break;
     case "restore":
-      await restore(dir, positionals[1]);
+      await restore(dir, positionals[1], flags);
       break;
     case "help":
       console.log(HELP);
