@@ -79,6 +79,12 @@ require("readline").createInterface({ input: process.stdin }).on("line", (l) => 
   if (l === "save-all flush") console.log("[Server] Saved the game");
   if (l === "stop") process.exit(0);
   if (l === "crash") { console.log("[Server] ---- Minecraft Crash Report ----"); process.exit(1); } // as a mod or the watchdog does
+  if (l.startsWith("crash ")) { // crash with the given last words; "crash report <text>" writes them to crash-reports/ instead
+    const fs = require("fs"), report = l.startsWith("crash report ");
+    if (report) { fs.mkdirSync("crash-reports", { recursive: true }); fs.writeFileSync("crash-reports/crash-fake-server.txt", l.slice(13)); }
+    else console.log("[Server] " + l.slice(6));
+    process.exit(1);
+  }
 });
 `);
   if (WIN) {
@@ -936,6 +942,37 @@ test("auto-restart gives up after 3 crashes in 10 minutes, and says where to loo
     assert.match(s.out, /It crashed 4 times in 10 minutes, so it is not started again\. See logs\/latest\.log and crash-reports\//);
     assert.equal((s.out.match(/Done \(/g) || []).length, 4);
   } finally { s.proc.kill(); }
+});
+
+test("a server that ends badly gets its likely cause in words; a clean stop or an unknown crash gets none", async () => {
+  const { dir } = await fakeServer();
+  await run(["init", dir, "--auto-restart", "off"]);
+  const crashWith = async (line) => {
+    const s = startBg(["start", dir]);
+    try {
+      await waitFor(() => s.out, /Done \(/);
+      await run(["command", "--dir", dir, line]);
+      await s.exited;
+      return s.out;
+    } finally { s.proc.kill(); }
+  };
+  assert.match(await crashWith("crash java.lang.OutOfMemoryError: Java heap space"),
+    /Server exited unexpectedly \(exit code 1\)\.\n\[mc-local\] Likely cause: it ran out of memory\. Give it more RAM \(--ram <MB>\)/);
+  assert.match(await crashWith("crash report Incompatible mods found!"), /Likely cause: a mod doesn't match this server.*mc-local mods off <mod>/);
+  assert.match(await crashWith("crash java.lang.UnsupportedClassVersionError: x has been compiled by a more recent version of the Java Runtime"),
+    /Likely cause: the Java it ran on is too old for this server\. Get the right one with mc-local java/);
+  assert.match(await crashWith("crash [Server Watchdog/ERROR]: A single server tick took 60.00 seconds"), /Likely cause: the server froze/);
+  assert.doesNotMatch(await crashWith("crash something nobody knows"), /Likely cause/);
+  const s = startBg(["start", dir]);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    await run(["command", "--dir", dir, "say", "OutOfMemoryError FAILED TO BIND TO PORT"]); // words in chat are not a cause
+    await run(["stop", dir]);
+    assert.equal(await s.exited, 0);
+    assert.doesNotMatch(s.out, /Likely cause/);
+  } finally { s.proc.kill(); }
+  const bind = await run(["start", dir], { env: { ...process.env, FAKE_JAVA_CRASH: "1" } }); // "**** FAILED TO BIND TO PORT!", exit 0
+  assert.match(bind.out, /stopped before it finished starting.*\n\[mc-local\] Likely cause: another program already uses its port/s);
 });
 
 test("start refuses a port that is already taken", async () => {

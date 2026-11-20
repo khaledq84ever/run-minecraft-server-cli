@@ -69,7 +69,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.13.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.13.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -916,9 +916,12 @@ async function startServer(dir, flags, crashes = []) {
   };
   let stopShare = null;
   let head = ""; // a line can arrive split over two chunks
+  let lastOutput = ""; // what it printed last: why it ended, if it ends badly
+  const startedAt = Date.now();
   proc.stdout.on("data", (d) => {
     process.stdout.write(d);
     const text = d.toString();
+    lastOutput = (lastOutput + text).slice(-32_768);
     if (!ready) {
       const seen = head + text; // match before trimming: a big chunk can hold the line anywhere
       if (/Done \(/.test(seen)) {
@@ -973,8 +976,12 @@ async function startServer(dir, flags, crashes = []) {
     try { unlinkSync(stoppingFile(dir)); } catch {}
     // 143 = 128 + SIGTERM: the result of `mc-local stop` on an older mc-local, not a failure.
     const clean = code === 0 || code === 143 || signal === "SIGTERM";
+    // Why it ended badly, in words (never for a stop that was asked for, or a clean one after it was up).
+    const cause = asked || (clean && ready) ? null : crashCause(lastOutput + "\n" + newCrashReport(dir, startedAt), signal);
+    const explain = () => { if (cause) console.log(`[mc-local] Likely cause: ${cause}`); };
     if (clean && !ready) { // e.g. Paper exits 0 after "FAILED TO BIND TO PORT"
       console.log("Server stopped before it finished starting — see the messages above.");
+      explain();
       process.exit(1);
     }
     if (clean || asked) {
@@ -988,6 +995,7 @@ async function startServer(dir, flags, crashes = []) {
     const recent = [...crashes, now].filter((t) => now - t < 10 * 60_000);
     if (!ready || cfg.auto_restart === false || recent.length > RESTART_WAIT_S.length) {
       console.log(`Server exited unexpectedly (${why}).`);
+      explain();
       if (ready && cfg.auto_restart !== false) {
         console.log(`It crashed ${recent.length} times in 10 minutes, so it is not started again. See logs/latest.log and crash-reports/.`);
       }
@@ -996,6 +1004,7 @@ async function startServer(dir, flags, crashes = []) {
     for (const sig of SIGNALS) process.off(sig, gracefulStop);
     process.stdin.off("data", toServer);
     const wait = RESTART_WAIT_S[recent.length - 1];
+    explain();
     console.log(`Server crashed (${why}). Starting it again in ${wait} s (crash ${recent.length} of ${RESTART_WAIT_S.length} in 10 min)… ` +
       "Ctrl+C here, or 'mc-local stop', cancels this.");
     writeFileSync(restartFile(dir), String(process.pid));
@@ -1007,6 +1016,37 @@ async function startServer(dir, flags, crashes = []) {
       startServer(dir, {}, recent).catch((err) => { console.error("Error:", err.message); process.exit(1); });
     }, wait * MS_PER_S);
   });
+}
+
+/** The likely cause of a server that ended badly, in words, from what it printed last (and its newest crash
+ *  report); null when nothing known matches. Order matters: the first match is the most specific. */
+const CRASH_CAUSES = [
+  [/OutOfMemoryError|Cannot allocate memory|insufficient memory for the Java Runtime/i, () =>
+    `it ran out of memory. Give it more RAM (${hint("[7] Settings → RAM", "--ram <MB>")}), or use fewer mods / a smaller view-distance.`],
+  [/UnsupportedClassVersionError|compiled by a more recent version of the Java Runtime|requires Java \d+/i, () =>
+    `the Java it ran on is too old for this server. Get the right one with ${hint("[8] Get Java", "mc-local java")}.`],
+  [/FAILED TO BIND TO PORT|Address already in use/i, () =>
+    `another program already uses its port. Stop it, or pick another port (${hint("[7] Settings → Port", "--port <number>")}).`],
+  [/Incompatible mods? found|Mod resolution failed|Missing or unsupported mandatory dependencies|ModResolutionException|net\.fabricmc\.loader\.impl\.FormattedException|ModLoadingException/i, () =>
+    `a mod doesn't match this server (wrong Minecraft version, wrong loader, or a missing library mod). Turn mods off one by one (${hint("[M] Mods", "mc-local mods off <mod>")}) until it starts.`],
+  [/Failed to load (?:level|world)|Exception reading .*level\.dat|Corrupt(?:ed)? (?:chunk|region|level)|Couldn't load chunk|Failed to read level data/i, () =>
+    `the world looks damaged. Put a backup back (${hint("[6] Back up / restore", "mc-local restore")}); the damaged world is kept aside.`],
+  [/A single server tick took|Server watchdog|Considering it to be crashed/i, () =>
+    "the server froze (one tick took over a minute) and its watchdog ended it: usually a heavy farm, a mod, or too little RAM or CPU."],
+];
+function crashCause(output, signal) {
+  for (const [re, advice] of CRASH_CAUSES) if (re.test(output)) return advice();
+  if (signal === "SIGKILL" && !IS_WIN) return "the system ended it (on Linux this is usually the out-of-memory killer: the computer ran out of memory).";
+  return null;
+}
+
+/** The text of the newest crash report written since `since` (ms), or "". */
+function newCrashReport(dir, since) {
+  try {
+    const reports = readdirSync(join(dir, "crash-reports")).map((f) => join(dir, "crash-reports", f))
+      .filter((f) => statSync(f).mtimeMs >= since).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+    return reports.length ? readFileSync(reports[0], "utf-8").slice(0, 65_536) : "";
+  } catch { return ""; }
 }
 
 /** process.kill with a readable error when the server belongs to another user account. */
