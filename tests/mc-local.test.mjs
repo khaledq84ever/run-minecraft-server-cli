@@ -851,6 +851,23 @@ test("a pid file whose number now belongs to another program: status says stoppe
   } finally { other.kill(); }
 });
 
+test("command sends negative numbers as typed (tp … -200); options before the line still work", async () => {
+  const { dir } = await fakeServer();
+  const s = startBg(["start", dir]);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    let r = await run(["command", "--dir", dir, "tp", "Steve", "100", "64", "-200"]);
+    assert.equal(r.code, 0, r.err); // it was: Unknown option '-2…', and the whole help
+    await waitFor(() => s.out, /got: tp Steve 100 64 -200/);
+    r = await run(["command", "--dir", dir, "forceload", "add", "-100", "-100", "100", "100"]);
+    assert.equal(r.code, 0, r.err);
+    await waitFor(() => s.out, /got: forceload add -100 -100 100 100/);
+    r = await run(["--dir", dir, "command", "--", "say", "-- hi"]); // the menu's form, with '--' kept in the text
+    assert.equal(r.code, 0, r.err);
+    await waitFor(() => s.out, /got: say -- hi/);
+  } finally { await run(["stop", dir]); s.proc.kill(); }
+});
+
 test("start refuses a port that is already taken", async () => {
   const { dir, port } = await fakeServer();
   const blocker = createServer().listen(port);

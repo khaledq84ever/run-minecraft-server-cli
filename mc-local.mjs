@@ -33,7 +33,8 @@ Commands:
   restart [dir]           Stop, wait for exit, start again
   status [dir]            Show server status & stats
   console [dir]           Same as start (the console is the start terminal)
-  command <cmd>           Send one console command to the running server (e.g. command op Steve)
+  command <cmd>           Send one console command to the running server (e.g. command op Steve);
+                          the rest of the line is sent as typed, negative numbers too (command tp Steve 0 64 -200)
   backup [dir]            Zip world/, world_nether/, world_the_end/ (safe while running)
   restore [backup.zip]    Put a backup's worlds back (default: the newest); the current ones are kept aside
   update [dir]            Back up the worlds, then move to the newest Minecraft of the same type (and its Java);
@@ -65,7 +66,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.12.4 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.12.5 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -2391,17 +2392,41 @@ async function menu(dir) {
 
 // ---------------------------------------------------------------- main
 
+const OPTIONS = {
+  dir: { type: "string" }, java: { type: "string" }, ram: { type: "string" }, port: { type: "string" },
+  "print-url": { type: "boolean" }, force: { type: "boolean" }, help: { type: "boolean", short: "h" },
+  "backup-every": { type: "string" }, keep: { type: "string" }, auto: { type: "boolean" }, share: { type: "string" }, lang: { type: "string" },
+  "accept-eula": { type: "boolean" },
+};
+
+/** `command` sends the rest of the line exactly as typed. Minecraft commands are full of negative numbers
+ *  (tp Steve 100 64 -200, forceload add -100 -100 100 100) that the option parser took for unknown options:
+ *  the user got "Unknown option '-2…'" and the whole help. mc-local's own --options still count wherever they
+ *  are (`command say hi --dir <dir>` works as before); every other word is part of the line, and after `--`
+ *  everything is. */
+function commandLineArgs(argv) {
+  const known = (a) => a.startsWith("--") && OPTIONS[a.slice(2).split("=")[0]];
+  const takesValue = (a) => known(a)?.type === "string" && !a.includes("=");
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--") return argv;
+    if (a.startsWith("-")) { if (takesValue(a)) i++; continue; }
+    if (a !== "command") return argv; // another command: parsed as usual
+    const head = argv.slice(0, i + 1);
+    const line = [];
+    for (let j = i + 1; j < argv.length; j++) {
+      if (argv[j] === "--") { line.push(...argv.slice(j + 1)); break; }
+      if (known(argv[j])) { head.push(argv[j]); if (takesValue(argv[j]) && j + 1 < argv.length) head.push(argv[++j]); continue; }
+      line.push(argv[j]);
+    }
+    return [...head, "--", ...line];
+  }
+  return argv;
+}
+
 let parsed;
 try {
-  parsed = parseArgs({
-    allowPositionals: true,
-    options: {
-      dir: { type: "string" }, java: { type: "string" }, ram: { type: "string" }, port: { type: "string" },
-      "print-url": { type: "boolean" }, force: { type: "boolean" }, help: { type: "boolean", short: "h" },
-      "backup-every": { type: "string" }, keep: { type: "string" }, auto: { type: "boolean" }, share: { type: "string" }, lang: { type: "string" },
-      "accept-eula": { type: "boolean" },
-    },
-  });
+  parsed = parseArgs({ args: commandLineArgs(process.argv.slice(2)), allowPositionals: true, options: OPTIONS });
 } catch (err) {
   console.error("Error:", err.message);
   console.log(HELP);
