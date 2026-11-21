@@ -58,10 +58,12 @@ Options:
   --lang en|ar            The menu's language (English or Arabic); [L] in the menu switches it
   --auto-restart on|off   After a crash, start the server again (default on; waits 5 s, 30 s, 2 min; gives up
                           after 3 crashes in 10 minutes). Ctrl+C or 'mc-local stop' cancels a waiting restart
+  --start-timeout <min>   If the server has not finished starting after <min> minutes, stop it (saving first) and
+                          show why (default 10; 20 for Forge/NeoForge; 0 = no limit)
   --accept-eula           init/start: you agree to the Minecraft EULA (https://aka.ms/MinecraftEULA), saved in
                           eula.txt; start refuses until you have (the menu asks instead)
 
-  --java/--ram/--port/--share/--backup-every/--keep/--auto-restart are saved to mc-local.json and used from then on.
+  --java/--ram/--port/--share/--backup-every/--keep/--auto-restart/--start-timeout are saved to mc-local.json and used from then on.
 
 Files:
   mc-local.json           Server config (auto-created on init)
@@ -69,7 +71,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.13.2 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.14.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -115,6 +117,7 @@ const CONFIG_RULES = {
   backup_keep: [(v) => Number.isInteger(v) && v >= 1 && v <= 1000, "a whole number between 1 and 1000", "mc-local init --keep <n>"],
   share: [(v) => typeof v === "boolean", "true or false", "mc-local init --share on|off"],
   auto_restart: [(v) => v === undefined || typeof v === "boolean", "true or false", "mc-local init --auto-restart on|off"],
+  start_timeout_min: [(v) => v === undefined || (Number.isInteger(v) && v >= 0 && v <= 1440), "a whole number of minutes, 0 to 1440", "mc-local init --start-timeout <minutes>"],
   java: [(v) => typeof v === "string" && v !== "" && !/["\r\n]/.test(v), "the path of the java program", "mc-local java"],
   type: [(v) => SERVER_TYPES.includes(v), `one of ${SERVER_TYPES.join(", ")}`, "mc-local install <type> <version>"],
   // Part of a path under libraries/: digits first, no slashes.
@@ -122,7 +125,7 @@ const CONFIG_RULES = {
   loader: [(v) => v === undefined || (typeof v === "string" && /^\d[\w.+-]*$/.test(v)), 'a Forge/NeoForge version like "26.3.0.113"', "mc-local install <type> <version>"],
   version: [(v) => typeof v === "string" && v !== "", 'a version in quotes, like "1.21.1"', "mc-local install <type> <version>"],
 };
-const FLAG_KEYS = { ram: "ram_mb", port: "port", "backup-every": "backup_every_min", keep: "backup_keep", share: "share", java: "java", lang: "lang", "auto-restart": "auto_restart" };
+const FLAG_KEYS = { ram: "ram_mb", port: "port", "backup-every": "backup_every_min", keep: "backup_keep", share: "share", java: "java", lang: "lang", "auto-restart": "auto_restart", "start-timeout": "start_timeout_min" };
 /** The settings the given command-line flags are about to replace (so a bad saved value doesn't block its own fix). */
 const replacedBy = (flags) => Object.keys(FLAG_KEYS).filter((f) => flags[f] !== undefined).map((f) => FLAG_KEYS[f]);
 
@@ -216,6 +219,7 @@ function applyFlags(dir, cfg, flags) {
   }
   if (flags["backup-every"] !== undefined) { cfg.backup_every_min = positiveInt("backup-every", flags["backup-every"], 10_080, 0); changed = true; }
   if (flags.keep !== undefined) { cfg.backup_keep = positiveInt("keep", flags.keep, 1000); changed = true; }
+  if (flags["start-timeout"] !== undefined) { cfg.start_timeout_min = positiveInt("start-timeout", flags["start-timeout"], 1440, 0); changed = true; }
   if (flags.port !== undefined) {
     cfg.port = positiveInt("port", flags.port, 65535);
     changed = true;
@@ -234,6 +238,12 @@ const restartFile = (dir) => join(dir, ".mc-local.restart");
 const stoppingFile = (dir) => join(dir, ".mc-local.stopping");
 const RESTART_WAIT_S = [5, 30, 120];
 const MS_PER_S = Number(process.env.MC_LOCAL_RESTART_MS_PER_S) || 1000; // tests shorten the waits
+/** The start time limit's own clock, so tests that shorten the restart waits don't also shorten it. */
+const START_MS_PER_S = Number(process.env.MC_LOCAL_START_MS_PER_S) || 1000;
+/** How long to wait, after asking a server that never got ready to stop, before ending it. */
+const STOP_GRACE_S = 60;
+/** Minutes a server may take to reach "Done (" (0 = no limit). Forge/NeoForge load hundreds of libraries and mods. */
+const startTimeoutMin = (cfg) => cfg.start_timeout_min ?? (["forge", "neoforge"].includes(cfg.type) ? 20 : 10);
 
 /** pid of the mc-local that is waiting to restart the server after a crash, or null. */
 function restartWaiter(dir) {
@@ -801,10 +811,11 @@ async function init(dir, flags, { quiet = false } = {}) {
   applyFlags(dir, cfg, flags);
   if (syncProperties(dir, cfg.port)) console.log("Created server.properties");
   if (quiet) return;
-  if (existed && ["ram", "port", "java", "backup-every", "keep", "share", "lang", "auto-restart"].some((f) => flags[f] !== undefined)) {
+  if (existed && ["ram", "port", "java", "backup-every", "keep", "share", "lang", "auto-restart", "start-timeout"].some((f) => flags[f] !== undefined)) {
     return console.log(`Settings saved: RAM ${cfg.ram_mb} MB, port ${cfg.port}, ` +
       (cfg.backup_every_min > 0 ? `backup every ${cfg.backup_every_min} min (keep ${cfg.backup_keep})` : "automatic backups off") +
-      `, sharing with friends anywhere ${cfg.share ? "on" : "off"}, restart after a crash ${cfg.auto_restart === false ? "off" : "on"}.`);
+      `, sharing with friends anywhere ${cfg.share ? "on" : "off"}, restart after a crash ${cfg.auto_restart === false ? "off" : "on"}, ` +
+      `start time limit ${startTimeoutMin(cfg) ? startTimeoutMin(cfg) + " min" : "none"}.`);
   }
   if (!serverInstalled(dir, cfg)) console.log(hint("No server installed yet.", "No server.jar found. Run: mc-local install paper latest"));
   console.log("Initialized server at", dir);
@@ -964,9 +975,34 @@ async function startServer(dir, flags, crashes = []) {
     stopping = true;
     toServer("stop\n");
   };
+  // A server that never gets to "Done (" (a mod stuck loading, a frozen world) used to sit there for ever, and
+  // the menu with it. After start_timeout_min it is stopped the saving way, and the user is told why.
+  const timeoutMin = startTimeoutMin(cfg);
+  let graceTimer = null;
+  const startTimer = timeoutMin > 0 && setTimeout(() => {
+    if (ready || proc.exitCode !== null) return;
+    stopping = true; // asked for: no automatic restart, no "unexpectedly"
+    const last = lastOutput.split(/\r?\n/).filter((l) => l.trim()).slice(-20);
+    console.log(`\n[mc-local] The server did not finish starting within ${timeoutMin} min, so it is being stopped (saving first).`);
+    if (last.length) console.log("[mc-local] Last lines from the server:\n" + last.map((l) => "    " + l).join("\n"));
+    const cause = crashCause(lastOutput + "\n" + newCrashReport(dir, startedAt));
+    if (cause) console.log(`[mc-local] Likely cause: ${cause}`);
+    console.log("[mc-local] If it is only slow (a big modpack, a slow PC), allow more time: mc-local init --start-timeout 30 (0 = no limit).");
+    toServer("stop\n"); // goes in if it does get ready in the meantime
+    // Minecraft ignores a typed "stop" before it is ready; on Unix SIGTERM runs Java's shutdown hook, which saves.
+    // (On Windows a kill is always hard, so there the typed stop gets the grace period first.)
+    if (!IS_WIN) proc.kill("SIGTERM");
+    graceTimer = setTimeout(() => {
+      if (proc.exitCode !== null || proc.signalCode !== null) return;
+      console.log(`[mc-local] The server did not stop by itself, so it was ended (after ${STOP_GRACE_S} s).`);
+      proc.kill("SIGKILL");
+    }, STOP_GRACE_S * START_MS_PER_S);
+  }, timeoutMin * 60 * START_MS_PER_S);
   const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"]; // SIGHUP: terminal window closed
   for (const sig of SIGNALS) process.on(sig, gracefulStop);
   proc.on("exit", (code, signal) => {
+    if (startTimer) clearTimeout(startTimer);
+    if (graceTimer) clearTimeout(graceTimer);
     stopShare?.();
     clearInterval(saveTimer);
     if (backupTimer) clearInterval(backupTimer);
@@ -2549,7 +2585,7 @@ const OPTIONS = {
   dir: { type: "string" }, java: { type: "string" }, ram: { type: "string" }, port: { type: "string" },
   "print-url": { type: "boolean" }, force: { type: "boolean" }, help: { type: "boolean", short: "h" },
   "backup-every": { type: "string" }, keep: { type: "string" }, auto: { type: "boolean" }, share: { type: "string" }, lang: { type: "string" },
-  "accept-eula": { type: "boolean" }, "auto-restart": { type: "string" },
+  "accept-eula": { type: "boolean" }, "auto-restart": { type: "string" }, "start-timeout": { type: "string" },
 };
 
 /** `command` sends the rest of the line exactly as typed. Minecraft commands are full of negative numbers
