@@ -65,12 +65,14 @@ Options:
   --watchdog on|off       While running, ask a server that has gone quiet for 2 min for 'list'; one silent for
                           5 min is frozen: its thread dump goes to logs/hang-*.txt, then it is ended and (with
                           --auto-restart on) started again (default on)
+  --restart-daily HH:MM   While running, restart every day at HH:MM (24-hour, this computer's time), with chat
+                          warnings 5 min, 1 min and 10 s before; it saves first; off = no daily restart
   --motd <name>           init: the server's name in the players' server list (default "My Minecraft Server");
                           only while it is stopped
   --accept-eula           init/start: you agree to the Minecraft EULA (https://aka.ms/MinecraftEULA), saved in
                           eula.txt; start refuses until you have (the menu asks instead)
 
-  --java/--ram/--port/--share/--backup-every/--keep/--auto-restart/--start-timeout/--watchdog are saved to mc-local.json and used from then on.
+  --java/--ram/--port/--share/--backup-every/--keep/--auto-restart/--start-timeout/--watchdog/--restart-daily are saved to mc-local.json and used from then on.
 
 Files:
   mc-local.json           Server config (auto-created on init)
@@ -78,7 +80,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.17.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.18.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -125,6 +127,7 @@ const CONFIG_RULES = {
   share: [(v) => typeof v === "boolean", "true or false", "mc-local init --share on|off"],
   auto_restart: [(v) => v === undefined || typeof v === "boolean", "true or false", "mc-local init --auto-restart on|off"],
   watchdog: [(v) => v === undefined || typeof v === "boolean", "true or false", "mc-local init --watchdog on|off"],
+  restart_daily: [(v) => v === undefined || (typeof v === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(v)), 'a time like "04:00" (24-hour)', "mc-local init --restart-daily HH:MM|off"],
   start_timeout_min: [(v) => v === undefined || (Number.isInteger(v) && v >= 0 && v <= 1440), "a whole number of minutes, 0 to 1440", "mc-local init --start-timeout <minutes>"],
   java: [(v) => typeof v === "string" && v !== "" && !/["\r\n]/.test(v), "the path of the java program", "mc-local java"],
   type: [(v) => SERVER_TYPES.includes(v), `one of ${SERVER_TYPES.join(", ")}`, "mc-local install <type> <version>"],
@@ -133,7 +136,7 @@ const CONFIG_RULES = {
   loader: [(v) => v === undefined || (typeof v === "string" && /^\d[\w.+-]*$/.test(v)), 'a Forge/NeoForge version like "26.3.0.113"', "mc-local install <type> <version>"],
   version: [(v) => typeof v === "string" && v !== "", 'a version in quotes, like "1.21.1"', "mc-local install <type> <version>"],
 };
-const FLAG_KEYS = { ram: "ram_mb", port: "port", "backup-every": "backup_every_min", keep: "backup_keep", share: "share", java: "java", lang: "lang", "auto-restart": "auto_restart", "start-timeout": "start_timeout_min", watchdog: "watchdog" };
+const FLAG_KEYS = { ram: "ram_mb", port: "port", "backup-every": "backup_every_min", keep: "backup_keep", share: "share", java: "java", lang: "lang", "auto-restart": "auto_restart", "start-timeout": "start_timeout_min", watchdog: "watchdog", "restart-daily": "restart_daily" };
 /** The settings the given command-line flags are about to replace (so a bad saved value doesn't block its own fix). */
 const replacedBy = (flags) => Object.keys(FLAG_KEYS).filter((f) => flags[f] !== undefined).map((f) => FLAG_KEYS[f]);
 
@@ -274,6 +277,13 @@ function applyFlags(dir, cfg, flags) {
     cfg.auto_restart = /^on$/i.test(flags["auto-restart"]);
     changed = true;
   }
+  if (flags["restart-daily"] !== undefined) {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(flags["restart-daily"].trim());
+    if (/^off$/i.test(flags["restart-daily"].trim())) delete cfg.restart_daily;
+    else if (m && Number(m[1]) < 24 && Number(m[2]) < 60) cfg.restart_daily = `${m[1].padStart(2, "0")}:${m[2]}`;
+    else throw new Error("--restart-daily must be a time like 04:00 (24-hour), or off");
+    changed = true;
+  }
   if (flags.watchdog !== undefined) {
     if (!/^(on|off)$/i.test(flags.watchdog)) throw new Error("--watchdog must be on or off");
     cfg.watchdog = /^on$/i.test(flags.watchdog);
@@ -318,6 +328,21 @@ const WATCH_CHECK_S = 10, WATCH_PING_S = 120, WATCH_HANG_S = 300;
  *  reconnecting); remind the players in chat every UPDATE_REMIND_S. */
 const UPDATE_MS_PER_S = Number(process.env.MC_LOCAL_UPDATE_MS_PER_S) || 1000;
 const UPDATE_POLL_S = 30, UPDATE_EMPTY_S = 60, UPDATE_REMIND_S = 600;
+/** The clock for daily restarts. Tests set MC_LOCAL_CLOCK="<shift ms>,<speed>" to start it just before a chosen
+ *  time and run it faster. */
+const [CLOCK_SHIFT = 0, CLOCK_SPEED = 1] = (process.env.MC_LOCAL_CLOCK || "").split(",").map(Number).map((n) => (Number.isFinite(n) ? n : undefined));
+const CLOCK_T0 = Date.now();
+const clockNow = () => CLOCK_T0 + (Date.now() - CLOCK_T0) * (CLOCK_SPEED || 1) + (CLOCK_SHIFT || 0);
+/** The next time it is HH:MM here, after `from` (ms). setDate keeps it right across a daylight-saving change. */
+function nextDaily(hhmm, from) {
+  const [h, m] = hhmm.split(":").map(Number);
+  const t = new Date(from);
+  t.setHours(h, m, 0, 0);
+  if (t.getTime() <= from) t.setDate(t.getDate() + 1);
+  return t.getTime();
+}
+/** Warnings before a daily restart (seconds before it); one later than this past the time = it was missed. */
+const DAILY_WARN_S = [300, 60, 10], DAILY_MISSED_S = 600;
 /** How long to wait, after asking a server that never got ready to stop, before ending it. */
 const STOP_GRACE_S = 60;
 /** Minutes a server may take to reach "Done (" (0 = no limit). Forge/NeoForge load hundreds of libraries and mods. */
@@ -917,11 +942,12 @@ async function init(dir, flags, { quiet = false } = {}) {
     console.log(`Server name set: ${clean}`);
   }
   if (quiet) return;
-  if (existed && ["ram", "port", "java", "backup-every", "keep", "share", "lang", "auto-restart", "start-timeout", "watchdog"].some((f) => flags[f] !== undefined)) {
+  if (existed && ["ram", "port", "java", "backup-every", "keep", "share", "lang", "auto-restart", "start-timeout", "watchdog", "restart-daily"].some((f) => flags[f] !== undefined)) {
     return console.log(`Settings saved: RAM ${cfg.ram_mb} MB, port ${cfg.port}, ` +
       (cfg.backup_every_min > 0 ? `backup every ${cfg.backup_every_min} min (keep ${cfg.backup_keep})` : "automatic backups off") +
       `, sharing with friends anywhere ${cfg.share ? "on" : "off"}, restart after a crash ${cfg.auto_restart === false ? "off" : "on"}, freeze watch ${cfg.watchdog === false ? "off" : "on"}, ` +
-      `start time limit ${startTimeoutMin(cfg) ? startTimeoutMin(cfg) + " min" : "none"}.`);
+      `start time limit ${startTimeoutMin(cfg) ? startTimeoutMin(cfg) + " min" : "none"}` +
+      `${cfg.restart_daily ? `, restart daily at ${cfg.restart_daily}` : ""}.`);
   }
   if (!serverInstalled(dir, cfg)) console.log(hint("No server installed yet.", "No server.jar found. Run: mc-local install paper latest"));
   console.log("Initialized server at", dir);
@@ -1216,10 +1242,43 @@ async function startServer(dir, flags, crashes = []) {
     }
     toServer("list\n"); // the answer sets playersOnline for the next round
   }, UPDATE_POLL_S * UPDATE_MS_PER_S);
+  // --restart-daily: players are warned in chat, then it is stopped the saving way and started again here.
+  // A waiting update --when-empty is done in that restart (everyone is leaving anyway).
+  let restarting = false;
+  let dailyAt = cfg.restart_daily ? nextDaily(cfg.restart_daily, clockNow()) : null;
+  let warned = new Set();
+  const dailyTimer = dailyAt && setInterval(() => {
+    if (!ready || stopping || hung || proc.exitCode !== null) return;
+    const now = clockNow();
+    // Never a restart nobody was warned of: past the time with no warning given (it was still starting, or the
+    // computer was asleep), or long past it, means it was missed: the next one is tomorrow.
+    if ((now >= dailyAt && warned.size === 0) || now > dailyAt + DAILY_MISSED_S * 1000) {
+      console.log(`[mc-local] missed the daily restart at ${cfg.restart_daily} (the server was still starting, or this computer was asleep); the next one is tomorrow.`);
+      dailyAt = nextDaily(cfg.restart_daily, now);
+      warned = new Set();
+      return;
+    }
+    const left = dailyAt - now;
+    const also = pendingUpdate ? ` and updates to Minecraft ${pendingUpdate.to}` : "";
+    const due = DAILY_WARN_S.filter((w) => left <= w * 1000 && left > 0 && !warned.has(w));
+    if (due.length) {
+      const w = Math.min(...due);
+      for (const x of DAILY_WARN_S) if (x >= w) warned.add(x); // a late start gets one warning, not three at once
+      const when = w === 10 ? "10 seconds" : w === 60 ? "1 minute" : `${Math.max(2, Math.round(left / 60_000))} minutes`;
+      tell(`The server restarts in ${when}${also} (daily restart). It is back in about a minute.`);
+    }
+    if (left > 0) return;
+    console.log(`\n[mc-local] Daily restart (${cfg.restart_daily}): stopping the server (saving first)${also ? `, updating to ${pendingUpdate.to},` : ""} and starting it again…`);
+    if (pendingUpdate) { updating = { force: pendingUpdate.force }; pendingUpdate = null; }
+    restarting = true;
+    stopping = true;
+    toServer("stop\n");
+  }, Math.max(50, 5_000 / (CLOCK_SPEED || 1))); // every 5 s: never steps over the 10 s warning
   const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"]; // SIGHUP: terminal window closed
   for (const sig of SIGNALS) process.on(sig, gracefulStop);
   proc.on("exit", (code, signal) => {
     clearInterval(updateTimer);
+    if (dailyTimer) clearInterval(dailyTimer);
     if (watchTimer) clearInterval(watchTimer);
     if (startTimer) clearTimeout(startTimer);
     if (graceTimer) clearTimeout(graceTimer);
@@ -1241,6 +1300,13 @@ async function startServer(dir, flags, crashes = []) {
       };
       child.on("error", () => again(false));
       child.on("exit", (c) => again(c === 0));
+      return;
+    }
+    if (restarting && !existsSync(stoppingFile(dir))) { // the daily restart (not a `mc-local stop` meanwhile)
+      for (const sig of SIGNALS) process.off(sig, gracefulStop);
+      process.stdin.off("data", toServer);
+      console.log("Server stopped. Starting it again (daily restart)…");
+      startServer(dir, {}, []).catch((err) => { console.error("Error:", err.message); process.exit(1); });
       return;
     }
     try { unlinkSync(stoppingFile(dir)); } catch {}
@@ -1397,6 +1463,10 @@ function serverStatus(dir) {
   let pending = null;
   try { if (running) pending = readFileSync(pendingUpdateFile(dir), "utf-8").trim(); } catch {}
   if (pending) console.log(`Update:    to ${pending} waiting for everyone to leave (mc-local update --cancel)`);
+  if (cfg.restart_daily) {
+    const min = Math.ceil((nextDaily(cfg.restart_daily, clockNow()) - clockNow()) / 60_000);
+    console.log(`Restarts:  daily at ${cfg.restart_daily} (next in ${Math.floor(min / 60)} h ${min % 60} min)`);
+  }
   console.log(`Type:      ${cfg.type} ${cfg.version}`);
   console.log(`RAM:       ${cfg.ram_mb}MB`);
   console.log(`Port:      ${cfg.port}`);
@@ -2850,7 +2920,7 @@ const OPTIONS = {
   "print-url": { type: "boolean" }, force: { type: "boolean" }, help: { type: "boolean", short: "h" },
   "backup-every": { type: "string" }, keep: { type: "string" }, auto: { type: "boolean" }, share: { type: "string" }, lang: { type: "string" },
   "accept-eula": { type: "boolean" }, "auto-restart": { type: "string" }, "start-timeout": { type: "string" }, watchdog: { type: "string" }, motd: { type: "string" },
-  "when-empty": { type: "boolean" }, cancel: { type: "boolean" },
+  "when-empty": { type: "boolean" }, cancel: { type: "boolean" }, "restart-daily": { type: "string" },
 };
 
 /** `command` sends the rest of the line exactly as typed. Minecraft commands are full of negative numbers
