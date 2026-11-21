@@ -63,6 +63,8 @@ Options:
   --watchdog on|off       While running, ask a server that has gone quiet for 2 min for 'list'; one silent for
                           5 min is frozen: its thread dump goes to logs/hang-*.txt, then it is ended and (with
                           --auto-restart on) started again (default on)
+  --motd <name>           init: the server's name in the players' server list (default "My Minecraft Server");
+                          only while it is stopped
   --accept-eula           init/start: you agree to the Minecraft EULA (https://aka.ms/MinecraftEULA), saved in
                           eula.txt; start refuses until you have (the menu asks instead)
 
@@ -74,7 +76,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.15.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.16.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -795,9 +797,21 @@ function acceptEula(dir) {
   writeFileSync(join(dir, "eula.txt"), `# Accepted by the user with mc-local (--accept-eula) on ${new Date().toISOString()}: ${EULA_URL}\neula=true\n`);
 }
 
+/** What players see in their server list until the owner picks a name (first run, or init --motd). */
+const DEFAULT_MOTD = "My Minecraft Server";
+/** A server name as server.properties needs it: no control characters (they would break the line or show as
+ *  boxes), at most 150 characters, and only ASCII in the file: Java reads properties with \uXXXX escapes, so
+ *  Arabic letters and § colour codes always arrive as typed. Throws when nothing is left. */
+function motdLine(name) {
+  const clean = [...String(name).replace(/[\u0000-\u001f\u007f-\u009f]/g, "").trim()].slice(0, 150).join("").trim();
+  if (!clean) throw new Error("The server name is empty. Type the name players should see, e.g. --motd \"Alex's server\"");
+  // Per UTF-16 unit (no /u): an emoji becomes its two \uXXXX halves, which is how Java reads it back.
+  const escaped = clean.replace(/\\/g, "\\\\").replace(/[^\x20-\x7e]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+  return { clean, escaped };
+}
 const DEFAULT_PROPERTIES = [
   "online-mode=true",
-  "motd=A CraftHost local server",
+  `motd=${DEFAULT_MOTD}`,
   "max-players=20",
   "difficulty=normal",
   "gamemode=survival",
@@ -886,6 +900,13 @@ async function init(dir, flags, { quiet = false } = {}) {
   }
   applyFlags(dir, cfg, flags);
   if (syncProperties(dir, cfg.port)) console.log("Created server.properties");
+  if (flags.motd !== undefined) {
+    const { clean, escaped } = motdLine(flags.motd);
+    // A running server writes server.properties itself (and would put the old name back).
+    if (isRunning(dir)) throw new Error(`Stop the server first: it rewrites server.properties while it runs. Then set the name again.`);
+    writeProperty(dir, "motd", escaped);
+    console.log(`Server name set: ${clean}`);
+  }
   if (quiet) return;
   if (existed && ["ram", "port", "java", "backup-every", "keep", "share", "lang", "auto-restart", "start-timeout", "watchdog"].some((f) => flags[f] !== undefined)) {
     return console.log(`Settings saved: RAM ${cfg.ram_mb} MB, port ${cfg.port}, ` +
@@ -2285,6 +2306,7 @@ const MENU_TEXT = {
     welcome: "\n  Welcome! There's no Minecraft server in this folder yet.",
     setupAsk: "  Set up the newest Minecraft server (Paper) and its Java now? [Y/n] ",
     shareAskFirst: "\n  Let friends anywhere join over the internet (free tunnel, bore.pub — no router setup)? [Y/n] ",
+    serverNameAsk: (cur) => `\n  Server name players see in their server list [${cur}]: `,
     shareNote1: "  Anyone with the address can try to join. Online mode keeps out cracked accounts; for friends only,",
     shareNote2: "  start the server and type: whitelist on   then   whitelist add <name>",
     title: "MINECRAFT SERVER",
@@ -2366,6 +2388,7 @@ const MENU_TEXT = {
     welcome: "\n  أهلاً! لا يوجد سيرفر ماينكرافت في هذا المجلد بعد.",
     setupAsk: "  تجهيز أحدث سيرفر ماينكرافت (Paper) مع Java الخاص به الآن؟ [Y/n] ",
     shareAskFirst: "\n  السماح للأصدقاء في أي مكان بالدخول عبر الإنترنت (نفق مجاني bore.pub — بدون إعداد الراوتر)؟ [Y/n] ",
+    serverNameAsk: (cur) => `\n  اسم السيرفر الذي يراه اللاعبون في قائمة السيرفرات [${cur}]: `,
     shareNote1: "  أي شخص لديه العنوان يمكنه محاولة الدخول. الوضع الأونلاين يمنع الحسابات المقرصنة؛ وللأصدقاء فقط:",
     shareNote2: "  شغّل السيرفر واكتب: whitelist on   ثم   whitelist add <الاسم>",
     title: "سيرفر ماينكرافت",
@@ -2392,7 +2415,7 @@ const MENU_TEXT = {
     invalid: "  اختيار غير صحيح.",
     resetDone: (f) => `  أُصلحت الإعدادات. حُفظ الملف القديم باسم ${f}.`,
     resetKept: (what) => `  ما أمكن الاحتفاظ به منه: ${what}. والباقي رجع إلى الافتراضي.`,
-    resetHint: "  لم يمكن قراءة شيء منه: اضبط الذاكرة والمنفذ والمشاركة من جديد في [7] إن كنت غيّرتها.",
+    resetHint: "  لم يمكن قراءة أي إعداد يختلف عن الافتراضي: اضبط الذاكرة والمنفذ والمشاركة من جديد في [7] إن كنت غيّرتها.",
     already: "  السيرفر يعمل بالفعل — استخدم [4] لإرسال الأوامر أو [2] للإيقاف.",
     notRunning: "  السيرفر لا يعمل.",
     cmdAsk: "  الأمر (مثلاً op Steve أو whitelist add Alex أو say hi): ",
@@ -2503,6 +2526,8 @@ async function menu(dir) {
         console.log(dim(T().shareNote1));
         console.log(dim(T().shareNote2));
       }
+      const name = await askLine(T().serverNameAsk(DEFAULT_MOTD)); // Enter keeps the default
+      if (name.trim()) await run("init", "--motd", name);
       await pauseForKey();
     }
   }
@@ -2723,7 +2748,7 @@ const OPTIONS = {
   dir: { type: "string" }, java: { type: "string" }, ram: { type: "string" }, port: { type: "string" },
   "print-url": { type: "boolean" }, force: { type: "boolean" }, help: { type: "boolean", short: "h" },
   "backup-every": { type: "string" }, keep: { type: "string" }, auto: { type: "boolean" }, share: { type: "string" }, lang: { type: "string" },
-  "accept-eula": { type: "boolean" }, "auto-restart": { type: "string" }, "start-timeout": { type: "string" }, watchdog: { type: "string" },
+  "accept-eula": { type: "boolean" }, "auto-restart": { type: "string" }, "start-timeout": { type: "string" }, watchdog: { type: "string" }, motd: { type: "string" },
 };
 
 /** `command` sends the rest of the line exactly as typed. Minecraft commands are full of negative numbers
