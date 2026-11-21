@@ -127,6 +127,7 @@ node mc-local.mjs command op Steve      # from ANY other terminal: type into the
 node mc-local.mjs backup                # .zip of every world — safe while running (flushes first)
 node mc-local.mjs restore               # put the newest backup back (or: restore backup-….zip)
 node mc-local.mjs update                # back up the worlds, then move to the newest Minecraft (+ its Java)
+node mc-local.mjs update --when-empty   # while it runs: wait until nobody plays (told in chat), then save, update, start again; --cancel drops it
 node mc-local.mjs mods                  # Fabric/Forge/NeoForge: list mods/ (on and off)
 node mc-local.mjs mods off 2            # turn mod 2 off (kept as .jar.disabled); `mods on 2` turns it back on
 node mc-local.mjs mods remove sodium    # delete a mod file (by its number or name, with or without .jar)
