@@ -438,7 +438,11 @@ scenarios["menu: first run, Enter → server and Java installed"] = async () => 
   try {
     await waitFor(() => s.out, /Let friends anywhere join/);
     s.m.stdin.write("n\n");
+    await waitFor(() => s.out, /Server name players see/);
+    s.m.stdin.write("Alex & Sam's \"server\" سيرفر\n"); // typed as is: no shell, no quoting problems
     await waitFor(() => s.out, /Press Enter to return/);
+    check(/^motd=Alex & Sam's "server" \\u0633\\u064a\\u0631\\u0641\\u0631$/m.test(readFileSync(join(s.dir, "server.properties"), "utf-8")),
+      "server name: " + readFileSync(join(s.dir, "server.properties"), "utf-8").match(/^motd=.*$/m));
     s.m.stdin.write("\n");
     await waitFor(() => s.out, /Choose 0-9: $/);
     check(/Server : paper 26\.3/.test(s.out) && /✓/.test(s.out) && !/✗/.test(s.out), s.out.slice(-900));
@@ -453,8 +457,9 @@ scenarios["menu: first run over a dropping connection → still installed"] = as
   const s = await menuFirstRun("drop-once");
   try {
     await waitFor(() => s.out, /Let friends anywhere join/);
-    s.m.stdin.write("n\n");
+    s.m.stdin.write("n\n\n"); // no sharing; Enter keeps the default server name
     await waitFor(() => s.out, /Press Enter to return/);
+    check(/^motd=My Minecraft Server$/m.test(readFileSync(join(s.dir, "server.properties"), "utf-8")), "default server name");
     s.m.stdin.write("\n0\n");
     check((await s.exited) === 0, "exit code");
   } finally { s.m.kill("SIGKILL"); }

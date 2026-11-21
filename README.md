@@ -134,6 +134,7 @@ node mc-local.mjs init --backup-every 60 --keep 24   # automatic hourly backups 
 node mc-local.mjs init --auto-restart off   # after a crash it starts again by itself (5 s, 30 s, 2 min); off = don't
 node mc-local.mjs init --start-timeout 30   # not "Done" after 30 min (default 10; Forge/NeoForge 20)? stop it, saved, and say why; 0 = no limit
 node mc-local.mjs init --watchdog off      # freeze watch (default on): quiet 2 min → asks 'list'; silent 5 min → thread dump in logs/hang-*.txt, ended, started again
+node mc-local.mjs init --motd "Alex's server"  # the name players see in their server list (default "My Minecraft Server"; Arabic and § colours work); server stopped
 node mc-local.mjs init --share on       # friends anywhere can join: start prints a bore.pub address (--share off to stop)
 node mc-local.mjs status                # running? version, port, join addresses, last backup
 node mc-local.mjs stop                  # saves the world, waits for exit

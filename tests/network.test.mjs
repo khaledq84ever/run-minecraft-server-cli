@@ -101,7 +101,7 @@ test("menu first run: Enter installs the newest Paper and the Java it needs", { 
   await until(/Set up the newest/, 30000);
   menu.stdin.write("\n"); // Enter = yes
   await until(/Let friends anywhere join/, 840000);
-  menu.stdin.write("n\n"); // no tunnel here: this test is about the install
+  menu.stdin.write("n\n\n"); // no tunnel here: this test is about the install; Enter keeps the server name
   await until(/Press Enter/, 30000);
   menu.stdin.write("\n0\n");
   assert.equal(await exited, 0, out.slice(-2000));

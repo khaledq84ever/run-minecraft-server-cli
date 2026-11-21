@@ -1475,6 +1475,47 @@ test("mc-local.json fuzz: damaged files never show a raw error, and init always 
   await Promise.all(Array.from({ length: 8 }, async () => { while (next < N) await one(next++); }));
 });
 
+/** server.properties' motd as Minecraft reads it (Java properties: \uXXXX escapes, \\ for a backslash). */
+const motdOf = (dir) => {
+  const m = readFileSync(join(dir, "server.properties"), "utf-8").match(/^motd=(.*)$/m);
+  return m && m[1].replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16))).replace(/\\\\/g, "\\");
+};
+
+test("server name: a new server is 'My Minecraft Server'; --motd sets it (Arabic, colours, control characters stripped)", async () => {
+  const dir = tmp();
+  await run(["init", dir]);
+  assert.equal(motdOf(dir), "My Minecraft Server");
+  assert.doesNotMatch(readFileSync(join(dir, "server.properties"), "utf-8"), /CraftHost/);
+  const r = await run(["init", dir, "--motd", "سيرفر أحمد §aGreen\u0007 \\o/"]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Server name set: سيرفر أحمد §aGreen \\o\//);
+  assert.equal(motdOf(dir), "سيرفر أحمد §aGreen \\o/");
+  // ASCII only in the file: Minecraft reads it as Java properties, where \uXXXX always works
+  assert.match(readFileSync(join(dir, "server.properties"), "utf-8"), /^motd=[\x20-\x7e]+$/m);
+  await run(["init", dir, "--motd", "Pixel 😀 world"]); // outside the BMP: two \\u halves, read back whole
+  assert.equal(motdOf(dir), "Pixel 😀 world");
+  assert.match(readFileSync(join(dir, "server.properties"), "utf-8"), /^motd=Pixel \\ud83d\\ude00 world$/m);
+  assert.equal((await run(["init", dir, "--motd", "x".repeat(200)])).code, 0);
+  assert.equal(motdOf(dir).length, 150, "cut to 150 characters");
+  for (const bad of ["", "   ", "\u0001\u0002"]) {
+    const b = await run(["init", dir, "--motd", bad]);
+    assert.equal(b.code, 1, JSON.stringify(bad));
+    assert.match(b.err, /The server name is empty/);
+  }
+});
+
+test("server name: an existing server.properties keeps its name; --motd is refused while the server runs", async () => {
+  const dir = tmp();
+  writeFileSync(join(dir, "server.properties"), "server-port=25565\nmotd=A CraftHost local server\n");
+  await run(["init", dir]);
+  assert.equal(motdOf(dir), "A CraftHost local server", "a name already there is never changed by itself");
+  writeFileSync(join(dir, ".mc-local.pid"), String(serverLike().pid));
+  const r = await run(["init", dir, "--motd", "New name"]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /Stop the server first/);
+  assert.equal(motdOf(dir), "A CraftHost local server");
+});
+
 test("install refuses to replace server.jar while the server runs", async () => {
   const dir = tmp();
   await run(["init", dir]);
