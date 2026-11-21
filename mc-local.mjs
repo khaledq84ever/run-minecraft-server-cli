@@ -60,10 +60,13 @@ Options:
                           after 3 crashes in 10 minutes). Ctrl+C or 'mc-local stop' cancels a waiting restart
   --start-timeout <min>   If the server has not finished starting after <min> minutes, stop it (saving first) and
                           show why (default 10; 20 for Forge/NeoForge; 0 = no limit)
+  --watchdog on|off       While running, ask a server that has gone quiet for 2 min for 'list'; one silent for
+                          5 min is frozen: its thread dump goes to logs/hang-*.txt, then it is ended and (with
+                          --auto-restart on) started again (default on)
   --accept-eula           init/start: you agree to the Minecraft EULA (https://aka.ms/MinecraftEULA), saved in
                           eula.txt; start refuses until you have (the menu asks instead)
 
-  --java/--ram/--port/--share/--backup-every/--keep/--auto-restart/--start-timeout are saved to mc-local.json and used from then on.
+  --java/--ram/--port/--share/--backup-every/--keep/--auto-restart/--start-timeout/--watchdog are saved to mc-local.json and used from then on.
 
 Files:
   mc-local.json           Server config (auto-created on init)
@@ -71,7 +74,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.14.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.15.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -117,6 +120,7 @@ const CONFIG_RULES = {
   backup_keep: [(v) => Number.isInteger(v) && v >= 1 && v <= 1000, "a whole number between 1 and 1000", "mc-local init --keep <n>"],
   share: [(v) => typeof v === "boolean", "true or false", "mc-local init --share on|off"],
   auto_restart: [(v) => v === undefined || typeof v === "boolean", "true or false", "mc-local init --auto-restart on|off"],
+  watchdog: [(v) => v === undefined || typeof v === "boolean", "true or false", "mc-local init --watchdog on|off"],
   start_timeout_min: [(v) => v === undefined || (Number.isInteger(v) && v >= 0 && v <= 1440), "a whole number of minutes, 0 to 1440", "mc-local init --start-timeout <minutes>"],
   java: [(v) => typeof v === "string" && v !== "" && !/["\r\n]/.test(v), "the path of the java program", "mc-local java"],
   type: [(v) => SERVER_TYPES.includes(v), `one of ${SERVER_TYPES.join(", ")}`, "mc-local install <type> <version>"],
@@ -125,7 +129,7 @@ const CONFIG_RULES = {
   loader: [(v) => v === undefined || (typeof v === "string" && /^\d[\w.+-]*$/.test(v)), 'a Forge/NeoForge version like "26.3.0.113"', "mc-local install <type> <version>"],
   version: [(v) => typeof v === "string" && v !== "", 'a version in quotes, like "1.21.1"', "mc-local install <type> <version>"],
 };
-const FLAG_KEYS = { ram: "ram_mb", port: "port", "backup-every": "backup_every_min", keep: "backup_keep", share: "share", java: "java", lang: "lang", "auto-restart": "auto_restart", "start-timeout": "start_timeout_min" };
+const FLAG_KEYS = { ram: "ram_mb", port: "port", "backup-every": "backup_every_min", keep: "backup_keep", share: "share", java: "java", lang: "lang", "auto-restart": "auto_restart", "start-timeout": "start_timeout_min", watchdog: "watchdog" };
 /** The settings the given command-line flags are about to replace (so a bad saved value doesn't block its own fix). */
 const replacedBy = (flags) => Object.keys(FLAG_KEYS).filter((f) => flags[f] !== undefined).map((f) => FLAG_KEYS[f]);
 
@@ -212,6 +216,11 @@ function applyFlags(dir, cfg, flags) {
     cfg.auto_restart = /^on$/i.test(flags["auto-restart"]);
     changed = true;
   }
+  if (flags.watchdog !== undefined) {
+    if (!/^(on|off)$/i.test(flags.watchdog)) throw new Error("--watchdog must be on or off");
+    cfg.watchdog = /^on$/i.test(flags.watchdog);
+    changed = true;
+  }
   if (flags.lang !== undefined) {
     if (!/^(en|ar)$/i.test(flags.lang)) throw new Error("--lang must be en or ar");
     cfg.lang = flags.lang.toLowerCase();
@@ -240,6 +249,11 @@ const RESTART_WAIT_S = [5, 30, 120];
 const MS_PER_S = Number(process.env.MC_LOCAL_RESTART_MS_PER_S) || 1000; // tests shorten the waits
 /** The start time limit's own clock, so tests that shorten the restart waits don't also shorten it. */
 const START_MS_PER_S = Number(process.env.MC_LOCAL_START_MS_PER_S) || 1000;
+/** The freeze watch: a server quiet for WATCH_PING_S is asked "list"; one that printed nothing at all for
+ *  WATCH_HANG_S is frozen. Minecraft's own watchdog ends a single tick over 60 s, so 5 silent minutes in which
+ *  even "list" got no answer is a server that is stuck, not busy. */
+const WATCH_MS_PER_S = Number(process.env.MC_LOCAL_WATCH_MS_PER_S) || 1000;
+const WATCH_CHECK_S = 10, WATCH_PING_S = 120, WATCH_HANG_S = 300;
 /** How long to wait, after asking a server that never got ready to stop, before ending it. */
 const STOP_GRACE_S = 60;
 /** Minutes a server may take to reach "Done (" (0 = no limit). Forge/NeoForge load hundreds of libraries and mods. */
@@ -811,10 +825,10 @@ async function init(dir, flags, { quiet = false } = {}) {
   applyFlags(dir, cfg, flags);
   if (syncProperties(dir, cfg.port)) console.log("Created server.properties");
   if (quiet) return;
-  if (existed && ["ram", "port", "java", "backup-every", "keep", "share", "lang", "auto-restart", "start-timeout"].some((f) => flags[f] !== undefined)) {
+  if (existed && ["ram", "port", "java", "backup-every", "keep", "share", "lang", "auto-restart", "start-timeout", "watchdog"].some((f) => flags[f] !== undefined)) {
     return console.log(`Settings saved: RAM ${cfg.ram_mb} MB, port ${cfg.port}, ` +
       (cfg.backup_every_min > 0 ? `backup every ${cfg.backup_every_min} min (keep ${cfg.backup_keep})` : "automatic backups off") +
-      `, sharing with friends anywhere ${cfg.share ? "on" : "off"}, restart after a crash ${cfg.auto_restart === false ? "off" : "on"}, ` +
+      `, sharing with friends anywhere ${cfg.share ? "on" : "off"}, restart after a crash ${cfg.auto_restart === false ? "off" : "on"}, freeze watch ${cfg.watchdog === false ? "off" : "on"}, ` +
       `start time limit ${startTimeoutMin(cfg) ? startTimeoutMin(cfg) + " min" : "none"}.`);
   }
   if (!serverInstalled(dir, cfg)) console.log(hint("No server installed yet.", "No server.jar found. Run: mc-local install paper latest"));
@@ -929,7 +943,11 @@ async function startServer(dir, flags, crashes = []) {
   let head = ""; // a line can arrive split over two chunks
   let lastOutput = ""; // what it printed last: why it ended, if it ends badly
   const startedAt = Date.now();
+  let lastOutputAt = Date.now(); // for the freeze watch
+  let dump = null; // while a thread dump is taken: its text goes to a file, not over the console
   proc.stdout.on("data", (d) => {
+    lastOutputAt = Date.now();
+    if (dump !== null) { dump += d.toString(); return; }
     process.stdout.write(d);
     const text = d.toString();
     lastOutput = (lastOutput + text).slice(-32_768);
@@ -998,9 +1016,65 @@ async function startServer(dir, flags, crashes = []) {
       proc.kill("SIGKILL");
     }, STOP_GRACE_S * START_MS_PER_S);
   }, timeoutMin * 60 * START_MS_PER_S);
+  // The freeze watch. A frozen server (a deadlock, a stuck mod) used to sit there for ever with players unable
+  // to join: nothing crashed, so nothing restarted it.
+  let hung = null; // set when it was found frozen: why, in words
+  let lastPing = 0;
+  const endStuck = () => {
+    if (!IS_WIN) proc.kill("SIGTERM"); // Java's shutdown hook tries to save; a frozen server may not manage
+    else toServer("stop\n");
+    graceTimer = setTimeout(() => {
+      if (proc.exitCode !== null || proc.signalCode !== null) return;
+      console.log(`[mc-local] The server did not stop by itself, so it was ended (after ${STOP_GRACE_S} s).`);
+      proc.kill("SIGKILL");
+    }, STOP_GRACE_S * (hung ? WATCH_MS_PER_S : START_MS_PER_S));
+  };
+  const watchTimer = cfg.watchdog !== false && setInterval(() => {
+    if (!ready || stopping || hung || backingUp || proc.exitCode !== null) return;
+    const quiet = (Date.now() - lastOutputAt) / WATCH_MS_PER_S;
+    if (quiet >= WATCH_HANG_S) return frozen();
+    if (quiet >= WATCH_PING_S && Date.now() - lastPing >= WATCH_PING_S * WATCH_MS_PER_S) {
+      lastPing = Date.now();
+      toServer("list\n"); // any answer (any output at all) shows it is alive
+    }
+  }, WATCH_CHECK_S * WATCH_MS_PER_S);
+  const frozen = async () => {
+    const min = WATCH_HANG_S / 60;
+    hung = `it stopped answering (nothing for ${min} min, not even to 'list'): it froze`;
+    console.log(`\n[mc-local] The server stopped answering: nothing for ${min} min, not even to 'list'. It looks frozen.`);
+    const file = join(dir, "logs", `hang-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.txt`);
+    if (await threadDump(file)) {
+      hung += `. What it was doing is in ${file} (useful to a mod's author)`;
+      console.log(`[mc-local] What it was doing (a thread dump) is saved in ${file}`);
+    }
+    console.log("[mc-local] Ending it" + (cfg.auto_restart === false ? "." : ", then starting it again."));
+    endStuck();
+  };
+  /** A thread dump of the frozen server: SIGQUIT makes a JVM print one (Unix); jcmd beside java on Windows. */
+  const threadDump = async (file) => {
+    try {
+      mkdirSync(dirname(file), { recursive: true });
+      if (!IS_WIN) {
+        dump = "";
+        proc.kill("SIGQUIT");
+        await sleep(2 * WATCH_MS_PER_S); // the JVM prints it from another thread at once
+        const text = dump; dump = null;
+        if (!/Full thread dump/.test(text)) return false;
+        writeFileSync(file, text);
+        return true;
+      }
+      const tool = join(dirname(javaPath(dir, cfg.java)), "jcmd.exe");
+      if (!existsSync(tool)) return false; // a JRE (what mc-local downloads) has no jcmd
+      const r = spawnSync(tool, [String(proc.pid), "Thread.print"], { encoding: "utf-8", timeout: 30_000 });
+      if (!r.stdout) return false;
+      writeFileSync(file, r.stdout);
+      return true;
+    } catch { dump = null; return false; } // no dump is no reason not to end it
+  };
   const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"]; // SIGHUP: terminal window closed
   for (const sig of SIGNALS) process.on(sig, gracefulStop);
   proc.on("exit", (code, signal) => {
+    if (watchTimer) clearInterval(watchTimer);
     if (startTimer) clearTimeout(startTimer);
     if (graceTimer) clearTimeout(graceTimer);
     stopShare?.();
@@ -1011,9 +1085,10 @@ async function startServer(dir, flags, crashes = []) {
     const asked = stopping || existsSync(stoppingFile(dir)); // Ctrl+C here, or `mc-local stop` (even --force)
     try { unlinkSync(stoppingFile(dir)); } catch {}
     // 143 = 128 + SIGTERM: the result of `mc-local stop` on an older mc-local, not a failure.
-    const clean = code === 0 || code === 143 || signal === "SIGTERM";
+    // A frozen server ended by the freeze watch is a crash, however it exited.
+    const clean = !hung && (code === 0 || code === 143 || signal === "SIGTERM");
     // Why it ended badly, in words (never for a stop that was asked for, or a clean one after it was up).
-    const cause = asked || (clean && ready) ? null : crashCause(lastOutput + "\n" + newCrashReport(dir, startedAt), signal);
+    const cause = hung ?? (asked || (clean && ready) ? null : crashCause(lastOutput + "\n" + newCrashReport(dir, startedAt), signal));
     const explain = () => { if (cause) console.log(`[mc-local] Likely cause: ${cause}`); };
     if (clean && !ready) { // e.g. Paper exits 0 after "FAILED TO BIND TO PORT"
       console.log("Server stopped before it finished starting — see the messages above.");
@@ -1024,7 +1099,7 @@ async function startServer(dir, flags, crashes = []) {
       console.log(clean ? "Server stopped." : `Server stopped (${signal || "exit code " + code}).`);
       process.exit(clean ? 0 : code || 1);
     }
-    const why = signal || "exit code " + code;
+    const why = hung ? "it froze" : signal || "exit code " + code;
     // A crash after it was up (a mod, the watchdog, out of memory): start it again, a few times. A server that
     // fails while starting is not retried: that is a setting or a mod, and it would only fail again.
     const now = Date.now();
@@ -2585,7 +2660,7 @@ const OPTIONS = {
   dir: { type: "string" }, java: { type: "string" }, ram: { type: "string" }, port: { type: "string" },
   "print-url": { type: "boolean" }, force: { type: "boolean" }, help: { type: "boolean", short: "h" },
   "backup-every": { type: "string" }, keep: { type: "string" }, auto: { type: "boolean" }, share: { type: "string" }, lang: { type: "string" },
-  "accept-eula": { type: "boolean" }, "auto-restart": { type: "string" }, "start-timeout": { type: "string" },
+  "accept-eula": { type: "boolean" }, "auto-restart": { type: "string" }, "start-timeout": { type: "string" }, watchdog: { type: "string" },
 };
 
 /** `command` sends the rest of the line exactly as typed. Minecraft commands are full of negative numbers
