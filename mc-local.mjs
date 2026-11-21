@@ -39,6 +39,8 @@ Commands:
   restore [backup.zip]    Put a backup's worlds back (default: the newest); the current ones are kept aside
   update [dir]            Back up the worlds, then move to the newest Minecraft of the same type (and its Java);
                           with mods for the old version it stops — --force moves them to mods-before-<version>/
+                          --when-empty: while it runs, wait until nobody is playing (players are told in chat),
+                          then save, update and start again by itself; --cancel drops a waiting update
   mods [list]             Fabric/Forge/NeoForge: list the mods in mods/ (on and off)
   mods off|on <mod>       Turn a mod off (kept as <mod>.jar.disabled) or back on; <mod> = its number or name
   mods remove <mod>       Delete a mod file (the server must be stopped to change mods)
@@ -76,7 +78,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.16.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.17.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -301,6 +303,8 @@ const pidFile = (dir) => join(dir, ".mc-local.pid");
 const restartFile = (dir) => join(dir, ".mc-local.restart");
 /** Written by `stop` before it signals or kills Java: that exit was asked for, so it isn't a crash. */
 const stoppingFile = (dir) => join(dir, ".mc-local.stopping");
+/** Written by `start` while an `update --when-empty` waits for everyone to leave: the version it goes to. */
+const pendingUpdateFile = (dir) => join(dir, ".mc-local.update");
 const RESTART_WAIT_S = [5, 30, 120];
 const MS_PER_S = Number(process.env.MC_LOCAL_RESTART_MS_PER_S) || 1000; // tests shorten the waits
 /** The start time limit's own clock, so tests that shorten the restart waits don't also shorten it. */
@@ -310,6 +314,10 @@ const START_MS_PER_S = Number(process.env.MC_LOCAL_START_MS_PER_S) || 1000;
  *  even "list" got no answer is a server that is stuck, not busy. */
 const WATCH_MS_PER_S = Number(process.env.MC_LOCAL_WATCH_MS_PER_S) || 1000;
 const WATCH_CHECK_S = 10, WATCH_PING_S = 120, WATCH_HANG_S = 300;
+/** update --when-empty: ask "list" every UPDATE_POLL_S; go once nobody was on for UPDATE_EMPTY_S (someone may be
+ *  reconnecting); remind the players in chat every UPDATE_REMIND_S. */
+const UPDATE_MS_PER_S = Number(process.env.MC_LOCAL_UPDATE_MS_PER_S) || 1000;
+const UPDATE_POLL_S = 30, UPDATE_EMPTY_S = 60, UPDATE_REMIND_S = 600;
 /** How long to wait, after asking a server that never got ready to stop, before ending it. */
 const STOP_GRACE_S = 60;
 /** Minutes a server may take to reach "Done (" (0 = no limit). Forge/NeoForge load hundreds of libraries and mods. */
@@ -334,7 +342,7 @@ function readPid(dir) {
 }
 
 function clearState(dir) {
-  for (const f of [pidFile(dir), controlFile(dir)]) try { unlinkSync(f); } catch {}
+  for (const f of [pidFile(dir), controlFile(dir), pendingUpdateFile(dir)]) try { unlinkSync(f); } catch {}
 }
 
 /** Is this pid still the server mc-local started? Its command line ends in "nogui" (every server mc-local starts
@@ -402,7 +410,7 @@ const CONTROL_MAX = 16_384;
  * send(line) types into the server console (held until it is ready, see startServer); isReady() says whether
  * it is. A command that arrives while it starts is answered "OK starting": it runs as soon as it is ready.
  */
-function openControl(dir, proc, saved, { send, isReady }) {
+function openControl(dir, proc, saved, { send, isReady, op }) {
   const token = randomBytes(24).toString("hex");
   let holds = 0; // backups in progress: autosave stays off until the last one disconnects
   const server = createServer((sock) => {
@@ -436,6 +444,7 @@ function openControl(dir, proc, saved, { send, isReady }) {
         if (!(await done)) return sock.end("ERR the server did not confirm the save in time\n");
         return sock.write("OK\n");
       }
+      if (typeof msg.op === "string" && op) return sock.end(op(msg) + "\n"); // update-when-empty, update-cancel
       const line = String(msg.line ?? "").replace(/[\r\n]+/g, " ").trim();
       if (!line) return sock.end("ERR empty command\n");
       const starting = !isReady();
@@ -1027,12 +1036,16 @@ async function startServer(dir, flags, crashes = []) {
   let lastOutput = ""; // what it printed last: why it ended, if it ends badly
   const startedAt = Date.now();
   let lastOutputAt = Date.now(); // for the freeze watch
+  let playersOnline = null; // from the last "list" answer
   let dump = null; // while a thread dump is taken: its text goes to a file, not over the console
   proc.stdout.on("data", (d) => {
     lastOutputAt = Date.now();
     if (dump !== null) { dump += d.toString(); return; }
     process.stdout.write(d);
     const text = d.toString();
+    // "list" answers: "There are 2 of a max of 20 players online" (1.13+) or "There are 2/20 players online" (older)
+    const count = /There are (\d+) (?:of a max of |\/)\s*\d+ players online/.exec(text);
+    if (count) playersOnline = Number(count[1]);
     lastOutput = (lastOutput + text).slice(-32_768);
     if (!ready) {
       const seen = head + text; // match before trimming: a big chunk can hold the line anywhere
@@ -1047,7 +1060,7 @@ async function startServer(dir, flags, crashes = []) {
     }
     saved.feed(text);
   });
-  const control = openControl(dir, proc, saved, { send: toServer, isReady: () => ready });
+  const control = openControl(dir, proc, saved, { send: toServer, isReady: () => ready, op: (msg) => controlOp(msg) });
 
   // This terminal is the server console.
   process.stdin.on("data", toServer);
@@ -1154,9 +1167,59 @@ async function startServer(dir, flags, crashes = []) {
       return true;
     } catch { dump = null; return false; } // no dump is no reason not to end it
   };
+  // update --when-empty: nobody is kicked. While players are on, they are told in chat (and reminded); once
+  // nobody was on for a minute, the server is stopped the saving way, updated by `mc-local update` (which backs
+  // up first) and started again in this window, so the console stays where the owner left it.
+  let pendingUpdate = null; // { to, force, emptySince, remindedAt }
+  let updating = null; // set when it was stopped to update: the update's flags
+  const tell = (text) => toServer(`say ${text}\n`);
+  const controlOp = (msg) => {
+    if (msg.op === "update-cancel") {
+      if (!pendingUpdate) return "NONE";
+      pendingUpdate = null;
+      try { unlinkSync(pendingUpdateFile(dir)); } catch {}
+      tell("The update is cancelled. Keep playing!");
+      console.log("[mc-local] The waiting update is cancelled.");
+      return "OK";
+    }
+    if (msg.op === "update-when-empty") {
+      if (!ready) return "ERR The server is still starting. Try again once it is up.";
+      const to = String(msg.to ?? "").replace(/[^\w.+-]/g, "").slice(0, 40);
+      pendingUpdate = { to, force: Boolean(msg.force), emptySince: null, remindedAt: Date.now() };
+      writeFileSync(pendingUpdateFile(dir), to);
+      tell(`This server will update to Minecraft ${to} as soon as everyone has left. Nobody is kicked.`);
+      console.log(`[mc-local] Update to ${to} waiting for everyone to leave (mc-local update --cancel to drop it).`);
+      toServer("list\n");
+      return "OK";
+    }
+    return "ERR unknown request";
+  };
+  const updateTimer = setInterval(() => {
+    const u = pendingUpdate;
+    if (!u || !ready || stopping || hung || proc.exitCode !== null) return;
+    if (playersOnline === 0) {
+      u.emptySince ??= Date.now();
+      if (Date.now() - u.emptySince >= UPDATE_EMPTY_S * UPDATE_MS_PER_S) {
+        pendingUpdate = null;
+        updating = { force: u.force };
+        stopping = true;
+        console.log(`\n[mc-local] Nobody is playing: stopping the server (saving first) to update to ${u.to}…`);
+        toServer("stop\n");
+        return;
+      }
+    } else if (playersOnline > 0) {
+      u.emptySince = null;
+      if (Date.now() - u.remindedAt >= UPDATE_REMIND_S * UPDATE_MS_PER_S) {
+        u.remindedAt = Date.now();
+        tell(`Reminder: this server updates to Minecraft ${u.to} as soon as everyone has left.`);
+      }
+    }
+    toServer("list\n"); // the answer sets playersOnline for the next round
+  }, UPDATE_POLL_S * UPDATE_MS_PER_S);
   const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"]; // SIGHUP: terminal window closed
   for (const sig of SIGNALS) process.on(sig, gracefulStop);
   proc.on("exit", (code, signal) => {
+    clearInterval(updateTimer);
     if (watchTimer) clearInterval(watchTimer);
     if (startTimer) clearTimeout(startTimer);
     if (graceTimer) clearTimeout(graceTimer);
@@ -1166,6 +1229,20 @@ async function startServer(dir, flags, crashes = []) {
     control.close();
     clearState(dir);
     const asked = stopping || existsSync(stoppingFile(dir)); // Ctrl+C here, or `mc-local stop` (even --force)
+    if (updating && !existsSync(stoppingFile(dir))) { // stopped for update --when-empty (not by `mc-local stop`)
+      for (const sig of SIGNALS) process.off(sig, gracefulStop);
+      process.stdin.off("data", toServer);
+      console.log("Server stopped. Updating…");
+      const child = spawn(process.execPath, [SELF, "update", "--dir", dir, ...(updating.force ? ["--force"] : [])],
+        { stdio: ["ignore", "inherit", "inherit"], env: { ...process.env, MC_LOCAL_STARTS_AFTER_UPDATE: "1" } });
+      const again = (ok) => {
+        console.log(ok ? "[mc-local] Update done: starting the server again." : "[mc-local] The update did not finish (see above): starting the server again as it was.");
+        startServer(dir, {}, []).catch((err) => { console.error("Error:", err.message); process.exit(1); });
+      };
+      child.on("error", () => again(false));
+      child.on("exit", (c) => again(c === 0));
+      return;
+    }
     try { unlinkSync(stoppingFile(dir)); } catch {}
     // 143 = 128 + SIGTERM: the result of `mc-local stop` on an older mc-local, not a failure.
     // A frozen server ended by the freeze watch is a crash, however it exited.
@@ -1317,6 +1394,9 @@ function serverStatus(dir) {
     : "N/A";
   console.log(`Directory: ${dir}`);
   console.log(`Running:   ${running ? "yes" : restartWaiter(dir) ? "no — it crashed and starts again in a moment (mc-local stop cancels)" : "no"}`);
+  let pending = null;
+  try { if (running) pending = readFileSync(pendingUpdateFile(dir), "utf-8").trim(); } catch {}
+  if (pending) console.log(`Update:    to ${pending} waiting for everyone to leave (mc-local update --cancel)`);
   console.log(`Type:      ${cfg.type} ${cfg.version}`);
   console.log(`RAM:       ${cfg.ram_mb}MB`);
   console.log(`Port:      ${cfg.port}`);
@@ -1785,16 +1865,37 @@ function mods(dir, action = "list", which) {
 
 async function update(dir, flags) {
   if (!serverInstalled(dir, loadConfigForMenu(dir).cfg)) throw new Error(hint("No server installed yet — choose [5].", "No server installed yet. Run: mc-local install paper latest"));
-  if (!flags["print-url"] && isRunning(dir)) throw new Error(`Stop the server first (${hint("[2]", "mc-local stop")}) — then update.`);
+  if (flags.cancel) {
+    if (!isRunning(dir)) return console.log("The server is not running, so no update is waiting.");
+    const reply = await sendControl(dir, { op: "update-cancel" });
+    if (reply === null) throw new Error("Could not reach the running server's console to cancel the update.");
+    return console.log(reply === "OK" ? "The waiting update is cancelled; the server keeps running as it is." : "No update is waiting.");
+  }
+  // --when-empty while it runs: the running `start` waits for everyone to leave, then saves, updates and starts
+  // again in its own window. Stopped: nobody can be playing, so it updates now.
+  const later = flags["when-empty"] && !flags["print-url"] && isRunning(dir);
+  if (!flags["print-url"] && !later && isRunning(dir)) {
+    throw new Error(`Stop the server first (${hint("[2]", "mc-local stop")}) — then update. ` +
+      "Or let it update by itself once nobody is playing: mc-local update --when-empty");
+  }
   const cfg = loadConfig(dir);
   const target = await resolveDownload(cfg.type, "latest");
   if (flags["print-url"]) return console.log(target.url);
   if (cfg.version === target.version && cfg.loader === target.loader && !flags.force) {
     return console.log(`This server is already the newest (${cfg.type} ${target.version}); nothing to do.`);
   }
+  if (later && cfg.version !== target.version && modFiles(dir, cfg).length && !flags.force) {
+    // checked now, not in an hour when the players have left: the same message as below
+  } else if (later) {
+    const reply = await sendControl(dir, { op: "update-when-empty", to: target.version, force: Boolean(flags.force) });
+    if (reply === null) throw new Error("Could not reach the running server's console. Stop it, then run: mc-local update");
+    if (reply !== "OK") throw new Error(reply.replace(/^ERR /, ""));
+    return console.log(`The server will update ${cfg.type} ${cfg.version} → ${target.version} by itself as soon as nobody is playing: ` +
+      "it saves, backs up, updates and starts again in its own window. Players are told in chat. Cancel: mc-local update --cancel");
+  }
   // Mods are made for one Minecraft version: old ones in mods/ stop the new server from starting.
   const mods = cfg.version !== target.version ? modFiles(dir, cfg) : [];
-  if (mods.length && !flags.force) {
+  if (mods.length && !flags.force) { // also for --when-empty: told now, not when everyone has left
     throw new Error(`${mods.length} mod${mods.length > 1 ? "s" : ""} in mods/ (${mods.slice(0, 3).join(", ")}${mods.length > 3 ? ", …" : ""}) ` +
       `${mods.length > 1 ? "are" : "is"} made for Minecraft ${cfg.version}, so the server would not start on ${target.version}. ` +
       `Nothing was changed. Get versions of them for ${target.version}, or update anyway with ${hint("[U] and y", "mc-local update --force")} — the old mods are then moved to mods-before-${cfg.version}/.`);
@@ -1826,7 +1927,7 @@ async function update(dir, flags) {
   } else if (problem) console.log(`Note: ${problem.message}`);
   console.log(green(`Updated ${cfg.type} ${cfg.version} → ${target.version}.`) +
     (WORLDS.some((w) => existsSync(join(dir, w))) ? " If anything is wrong, the backup above puts the old worlds back (restore)." : "") +
-    ` Start it: ${hint("[1]", "mc-local start")}`);
+    (process.env.MC_LOCAL_STARTS_AFTER_UPDATE ? "" : ` Start it: ${hint("[1]", "mc-local start")}`)); // --when-empty starts it itself
 }
 
 async function fetchJar(dir, type, target, flags, versionHint) {
@@ -2749,6 +2850,7 @@ const OPTIONS = {
   "print-url": { type: "boolean" }, force: { type: "boolean" }, help: { type: "boolean", short: "h" },
   "backup-every": { type: "string" }, keep: { type: "string" }, auto: { type: "boolean" }, share: { type: "string" }, lang: { type: "string" },
   "accept-eula": { type: "boolean" }, "auto-restart": { type: "string" }, "start-timeout": { type: "string" }, watchdog: { type: "string" }, motd: { type: "string" },
+  "when-empty": { type: "boolean" }, cancel: { type: "boolean" },
 };
 
 /** `command` sends the rest of the line exactly as typed. Minecraft commands are full of negative numbers

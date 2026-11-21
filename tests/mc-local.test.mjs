@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, chmodSync, utimesSync, unlinkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, chmodSync, utimesSync, unlinkSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir, uptime } from "node:os";
 import { join } from "node:path";
@@ -46,7 +46,8 @@ function freePort() {
  * FAKE_JAVA_SPLIT=1 prints the ready line in two pieces; FAKE_JAVA_SLOW_MS waits that long before it.
  * FAKE_JAVA_HANG=1 never prints the ready line (saves and exits on SIGTERM); FAKE_JAVA_HANG=hard ignores SIGTERM too.
  * Console "freeze": silent for ever, ignores input and SIGTERM (a hung server); "busy": ignores "list" but keeps
- * logging (heavy work). SIGQUIT prints a thread dump, as a JVM does. Its pid is in fake-java.pid.
+ * logging (heavy work); "players N": that many are online, as "list" then says. SIGQUIT prints a thread dump,
+ * as a JVM does. Its pid is in fake-java.pid.
  * Like Minecraft 26.x, a line typed before the ready line fails ("An unexpected error…") and is forgotten.
  */
 function fakeJava(dir) {
@@ -68,7 +69,7 @@ if (process.argv.includes("--installServer")) { // a Forge/NeoForge installer: w
 }
 require("fs").writeFileSync(${JSON.stringify(join(dir, "argv.json"))}, JSON.stringify(process.argv.slice(2)));
 require("fs").writeFileSync("fake-java.pid", String(process.pid));
-let frozen = false, busy = false;
+let frozen = false, busy = false, players = 0;
 process.on("SIGQUIT", () => console.log('Full thread dump OpenJDK 64-Bit Server VM (fake):\\n"Server thread" #42 prio=5 RUNNABLE\\n\\tat net.minecraft.server.Fake.tick'));
 if (process.env.FAKE_JAVA_CRASH) { console.log("**** FAILED TO BIND TO PORT!"); process.exit(0); }
 let up = false;
@@ -96,6 +97,8 @@ require("readline").createInterface({ input: process.stdin }).on("line", (l) => 
   if (busy && l === "list") return;
   console.log("got: " + l);
   if (l === "freeze") frozen = true;
+  if (l.startsWith("players ")) players = Number(l.slice(8)); // how many are "online" from now on
+  if (l === "list") console.log("[Server] There are " + players + " of a max of 20 players online:" + (players ? " Alex" : ""));
   if (l === "busy") { busy = true; setInterval(() => console.log("[Server] Preparing chunks… (busy)"), 300); }
   if (l === "save-all flush") console.log("[Server] Saved the game");
   if (l === "stop") process.exit(0);
@@ -684,6 +687,7 @@ test("update: refused while the server runs, and with nothing installed; a faile
   r = await mocked(["update", "--dir", dir]);
   assert.equal(r.code, 1);
   assert.match(r.err, /Stop the server first/);
+  assert.match(r.err, /--when-empty/, "the error names the way to update without stopping it by hand");
   unlinkSync(join(dir, ".mc-local.pid"));
   writeFileSync(join(dir, "world"), "a file where the world folder belongs"); // backup can't read it
   r = await mocked(["update", "--dir", dir]);
@@ -1104,7 +1108,7 @@ test("a server that quits before it is ready is reported as a failure", async ()
 
 test("start writes a missing server.properties with the configured port", async () => {
   const { dir, port } = await fakeServer();
-  const { rmSync } = await import("node:fs");
+  // rmSync: imported at the top
   rmSync(join(dir, "server.properties"));
   const s = startBg(["start", dir]);
   await waitFor(() => s.out, /Done \(/);
@@ -2013,6 +2017,84 @@ test("watchdog: --watchdog off leaves a frozen server alone; with restart off a 
   } finally { killFake(dir); t.proc.kill("SIGKILL"); }
   const b = await run(["init", dir, "--watchdog", "maybe"]);
   assert.match(b.out + b.err, /--watchdog must be on or off/);
+});
+
+/** A fake server on paper 1.21.1 (stand-in hosts have 26.3 as the newest) with a world, for update tests. */
+async function oldPaper() {
+  const dir = tmp();
+  await run(["init", dir, "--java", fakeJava(dir), "--port", String(await freePort())]);
+  assert.equal((await mocked(["install", "paper", "1.21.1", "--dir", dir])).code, 0);
+  mkdirSync(join(dir, "world"));
+  writeFileSync(join(dir, "world", "level.dat"), "data");
+  return dir;
+}
+/** `start` with the stand-in hosts (for the update it runs) and update clocks 1 s = 20 ms: polls every 0.6 s,
+ *  "empty for a minute" is 1.2 s, the chat reminder every 12 s. */
+const startForUpdate = (dir) => startBg(["start", dir], { MOCK_FAULT: "", MC_LOCAL_RETRY_MS: "5", MC_LOCAL_UPDATE_MS_PER_S: "20",
+  NODE_OPTIONS: `--import=${pathToFileURL(MOCK).href}` });
+
+test("update --when-empty: waits while players are on (told in chat), then saves, updates and starts again in the same window", async () => {
+  const dir = await oldPaper();
+  const s = startForUpdate(dir);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    await run(["command", "--dir", dir, "players", "2"]);
+    const r = await mocked(["update", "--when-empty", "--dir", dir]);
+    assert.equal(r.code, 0, r.out + r.err);
+    assert.match(r.out, /paper 1\.21\.1 → 26\.3 .*as soon as nobody is playing/);
+    await waitFor(() => s.out, /got: say .*update to Minecraft 26\.3 as soon as everyone has left/);
+    assert.match((await run(["status", dir])).out, /^Update:\s+to 26\.3 waiting for everyone to leave/m);
+    await sleep(3000); // 2 players: it waits, asking "list"
+    assert.match(s.out, /got: list/);
+    assert.doesNotMatch(s.out, /Nobody is playing/);
+    assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).version, "1.21.1");
+    await run(["command", "--dir", dir, "players", "0"]);
+    await waitFor(() => s.out, /Nobody is playing: stopping the server \(saving first\) to update/, 10_000);
+    await waitFor(() => s.out, /got: stop/);
+    await waitFor(() => s.out, /Updated paper 1\.21\.1 → 26\.3/, 30_000);
+    assert.doesNotMatch(s.out, /Start it: mc-local start/, "it starts again by itself: no 'start it' advice");
+    await waitFor(() => s.out.split("Updated paper")[1] ?? "", /Done \(/, 15_000); // started again, here
+    assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).version, "26.3");
+    assert.equal(readdirSync(dir).filter((f) => /^backup-.*\.zip$/.test(f)).length, 1, "backed up first");
+    const st = (await run(["status", dir])).out;
+    assert.match(st, /^Running:\s+yes/m);
+    assert.doesNotMatch(st, /^Update:/m);
+  } finally { await run(["stop", dir]); killFake(dir); s.proc.kill(); }
+  assert.equal(await s.exited, 0, s.out);
+});
+
+test("update --when-empty: --cancel drops it; nothing to do or mods refuse at once; with the server stopped it updates now", async () => {
+  const dir = await oldPaper();
+  const s = startForUpdate(dir);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    await run(["command", "--dir", dir, "players", "1"]);
+    let r = await run(["update", "--cancel", "--dir", dir]);
+    assert.match(r.out, /No update is waiting/);
+    assert.equal((await mocked(["update", "--when-empty", "--dir", dir])).code, 0);
+    r = await run(["update", "--cancel", "--dir", dir]);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /The waiting update is cancelled/);
+    await waitFor(() => s.out, /got: say .*update .*is cancelled/);
+    await run(["command", "--dir", dir, "players", "0"]);
+    await sleep(3000);
+    assert.doesNotMatch(s.out, /Nobody is playing/);
+    assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).version, "1.21.1");
+    mkdirSync(join(dir, "mods"));
+    writeFileSync(join(dir, "mods", "old-mod.jar"), "x");
+    const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+    writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ ...cfg, type: "fabric" })); // mods count on fabric
+    r = await mocked(["update", "--when-empty", "--dir", dir]);
+    assert.equal(r.code, 1);
+    assert.match(r.err, /made for Minecraft 1\.21\.1/, "mods refuse before anything is planned");
+    writeFileSync(join(dir, "mc-local.json"), JSON.stringify(cfg));
+    rmSync(join(dir, "mods"), { recursive: true });
+  } finally { await run(["stop", dir]); killFake(dir); s.proc.kill(); }
+  const r = await mocked(["update", "--when-empty", "--dir", dir]); // stopped: nobody can be playing
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /Updated paper 1\.21\.1 → 26\.3/);
+  const again = await mocked(["update", "--when-empty", "--dir", dir]);
+  assert.match(again.out, /already the newest/);
 });
 
 test("menu exits cleanly when its input closes", async () => {
