@@ -1382,6 +1382,99 @@ test("a corrupt mc-local.json gives a clear message, not a stack trace", async (
   assert.match(r.err, /mc-local\.json is not valid JSON/);
 });
 
+/** A settings file as mc-local writes it, with values that differ from the defaults. */
+const GOOD_CFG = JSON.stringify({ java: "java", ram_mb: 2048, port: 25570, type: "paper", version: "latest", backup_every_min: 30, backup_keep: 5, share: true, auto_restart: true, lang: "ar" }, null, 2);
+
+test("a damaged mc-local.json: every command says in words how to repair it; init repairs it, keeps what it can read and a copy", async () => {
+  const cut = GOOD_CFG.indexOf('"type"'); // cut off after ram_mb and port
+  const cases = {
+    "cut off": GOOD_CFG.slice(0, cut + 5),
+    "empty": "",
+    "NUL bytes": GOOD_CFG.slice(0, 40) + "\0".repeat(30) + GOOD_CFG.slice(70),
+    "a list": "[]",
+    "not JSON": "{ not json",
+  };
+  for (const [name, text] of Object.entries(cases)) {
+    const dir = tmp();
+    writeFileSync(join(dir, "mc-local.json"), text);
+    const st = await run(["status", dir]);
+    assert.equal(st.code, 1, name);
+    assert.match(st.err, /mc-local\.json (is not valid JSON|must hold settings)/, name);
+    assert.match(st.err, /Run 'mc-local init' to repair it/, name);
+    assert.doesNotMatch(st.err, /position \d+|Unterminated|Unexpected (token|end)|Expected (double|property)|\u0000/, `${name}: raw parser text`);
+    const r = await run(["init", dir], { eula: false });
+    assert.equal(r.code, 0, `${name}: ${r.out}${r.err}`);
+    assert.match(r.out, /A copy of it is kept as mc-local\.json\.bad-/, name);
+    const kept = readdirSync(dir).filter((f) => f.startsWith("mc-local.json.bad-"));
+    assert.equal(kept.length, 1, name);
+    assert.equal(readFileSync(join(dir, kept[0]), "utf-8"), text, `${name}: the copy is the damaged file as it was`);
+    assert.equal((await run(["status", dir])).code, 0, `${name}: repaired`);
+  }
+  const dir = tmp();
+  writeFileSync(join(dir, "mc-local.json"), cases["cut off"]);
+  const r = await run(["init", dir], { eula: false });
+  assert.match(r.out, /Kept from it: RAM 2048 MB, port 25570/);
+  const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  assert.equal(cfg.ram_mb, 2048);
+  assert.equal(cfg.port, 25570);
+  assert.equal(cfg.type, "paper"); // the default: it was cut off before this
+});
+
+test("mc-local.json: a value cut off in the middle is not trusted; a Notepad byte-order mark is fine", async () => {
+  const dir = tmp();
+  writeFileSync(join(dir, "mc-local.json"), '{\n  "ram_mb": 2048,\n  "port": 255'); // was 25570
+  await run(["init", dir], { eula: false });
+  const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  assert.equal(cfg.ram_mb, 2048);
+  assert.equal(cfg.port, 25565, "a half number is not a port");
+  const bom = tmp();
+  writeFileSync(join(bom, "mc-local.json"), "﻿" + GOOD_CFG); // Windows Notepad's "UTF-8 with BOM"
+  const st = await run(["status", bom]);
+  assert.equal(st.code, 0, st.err);
+  assert.match(st.out, /RAM:\s+2048MB/);
+});
+
+test("mc-local.json fuzz: damaged files never show a raw error, and init always repairs them (MC_LOCAL_FUZZ_N, default 200)", async () => {
+  let seed = 42; // fixed: a failure can be replayed
+  const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+  const good = Buffer.from(GOOD_CFG);
+  const mutate = () => {
+    let b = Buffer.from(good);
+    for (let k = 1 + rnd(3); k > 0; k--) {
+      const at = rnd(b.length + 1);
+      switch (rnd(6)) {
+        case 0: b = b.subarray(0, at); break; // cut off
+        case 1: b = Buffer.concat([b.subarray(0, at), Buffer.alloc(1 + rnd(40)), b.subarray(at)]); break; // NULs
+        case 2: if (b.length) b[Math.min(at, b.length - 1)] = rnd(256); break; // one byte changed
+        case 3: b = Buffer.concat([b.subarray(0, at), b.subarray(Math.min(b.length, at + 1 + rnd(20)))]); break; // a piece lost
+        case 4: b = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), b]); break; // BOM
+        default: b = Buffer.concat([b.subarray(0, at), Buffer.from('{}[]",:0a-'[rnd(10)]), b.subarray(at)]); // a stray character
+      }
+    }
+    return b;
+  };
+  const RAW = /\n\s+at |TypeError|RangeError|SyntaxError|ReferenceError|Unterminated|Unexpected (token|end)|position \d+/;
+  const one = async (i) => {
+    const dir = tmp();
+    const bytes = mutate();
+    writeFileSync(join(dir, "mc-local.json"), bytes);
+    const what = `#${i} ${JSON.stringify(bytes.toString("latin1").slice(0, 300))}`;
+    const st = await run(["status", dir]);
+    assert.ok(st.code === 0 || st.code === 1, `status crashed ${what}: ${st.err}`);
+    assert.doesNotMatch(st.out + st.err, RAW, `status ${what}`);
+    const r = await run(["init", dir], { eula: false });
+    assert.doesNotMatch(r.out + r.err, RAW, `init ${what}`);
+    if (r.code !== 0) { // only a readable file with a wrong value: that names its own fix
+      assert.match(r.err, /must be .*Set it again with/, `init ${what}: ${r.err}`);
+      return;
+    }
+    if (/was damaged/.test(r.out)) assert.equal((await run(["status", dir])).code, 0, `still broken after init ${what}`);
+  };
+  const N = Number(process.env.MC_LOCAL_FUZZ_N) || 200; // ~90 ms per CLI run: 200 keeps npm test quick
+  let next = 0;
+  await Promise.all(Array.from({ length: 8 }, async () => { while (next < N) await one(next++); }));
+});
+
 test("install refuses to replace server.jar while the server runs", async () => {
   const dir = tmp();
   await run(["init", dir]);
@@ -1548,7 +1641,7 @@ test("menu: broken settings are shown in the menu (it used to close); [7] fixes 
   try {
     await waitFor(() => out, /Choose/);
     assert.match(out, /"ram_mb" must be a whole number of MB/);
-    assert.match(out, /\[R\] Reset settings/);
+    assert.match(out, /\[R\] Repair the settings/);
     out = "";
     menu.stdin.write("1\n"); // start with a bad setting: explained, the menu stays
     await waitFor(() => out, /Press Enter/);
@@ -1556,16 +1649,19 @@ test("menu: broken settings are shown in the menu (it used to close); [7] fixes 
     menu.stdin.write("\n7\n2048\n\n\n\n\n");
     await waitFor(() => out, /Press Enter[\s\S]*Press Enter/);
     assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).ram_mb, 2048);
-    writeFileSync(join(dir, "mc-local.json"), "{ not json"); // broken while the menu is open
+    writeFileSync(join(dir, "mc-local.json"), '{ "ram_mb": 3072, "port": 2'); // cut off while the menu is open
     out = "";
     menu.stdin.write("\n");
     await waitFor(() => out, /Choose/);
     assert.match(out, /is not valid JSON/);
+    assert.match(out, /Choose \[R\] to repair it/);
     out = "";
     menu.stdin.write("r\n");
     await waitFor(() => out, /Press Enter/);
-    assert.match(out, /Settings reset/);
-    assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).ram_mb, 1024);
+    assert.match(out, /Settings repaired/);
+    assert.match(out, /Kept from it: RAM 3072 MB/, "what could be read is kept, and said");
+    assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).ram_mb, 3072);
+    assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).port, 25565, "half a port is not kept");
     assert.ok(readdirSync(dir).some((f) => /^mc-local\.json\.bad-/.test(f)), "the old file is kept");
     menu.stdin.write("\n0\n");
     assert.equal(await exited, 0, out);

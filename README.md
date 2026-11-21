@@ -147,7 +147,7 @@ The server jar is always downloaded from its official source, never bundled (Moj
 
 Supported engines: **paper · vanilla · fabric · purpur · forge · neoforge**. Forge and NeoForge (for mods) are set
 up by running their official installer (checksum-verified) inside the server folder — it fetches Minecraft and its
-libraries — and start from the argument file it writes; put mods in `server/mods`. Forge runs for Minecraft 1.17 and newer. Config lives in `mc-local.json`, created on `init`.
+libraries — and start from the argument file it writes; put mods in `server/mods`. Forge runs for Minecraft 1.17 and newer. Config lives in `mc-local.json`, created on `init`. If it gets damaged (cut off by a crash, a full disk, a bad hand edit), `mc-local init` or menu [R] repairs it: what can still be read is kept and the old file is copied to `mc-local.json.bad-<time>`.
 `--ram`, `--port`, `--java`, `--share`, `--backup-every` and `--keep` are saved there, so you only pass them once.
 If you edit the file by hand and a value is wrong, mc-local names the setting and the command that sets it again. Use `--dir <path>` (or `MC_LOCAL_DIR`)
 to manage a server in another folder, and `install <type> <ver> --print-url` to see the download link without downloading.

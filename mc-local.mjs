@@ -5,7 +5,7 @@ import { spawn, spawnSync } from "child_process";
 import { createHash, randomBytes, timingSafeEqual } from "crypto";
 import {
   readFileSync, writeFileSync, existsSync, mkdirSync, statSync, unlinkSync, renameSync, rmSync, chmodSync,
-  createWriteStream, readdirSync, openSync, readSync, writeSync, closeSync, fstatSync, statfsSync,
+  createWriteStream, copyFileSync, readdirSync, openSync, readSync, writeSync, closeSync, fstatSync, statfsSync,
 } from "fs";
 import { createConnection, createServer } from "net";
 import { freemem, networkInterfaces, totalmem, uptime } from "os";
@@ -74,7 +74,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.15.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.15.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -138,17 +138,26 @@ const replacedBy = (flags) => Object.keys(FLAG_KEYS).filter((f) => flags[f] !== 
  * named here with its fix, instead of surfacing later as a raw error from Java or Node. Settings listed in
  * `replacing` are about to be overwritten: a bad one falls back to its default instead of failing.
  */
-function loadConfig(dir, replacing = []) {
+function loadConfig(dir, replacing = [], { menu = IN_MENU } = {}) {
   const p = join(dir, "mc-local.json");
   if (!existsSync(p)) return { ...DEFAULT_CONFIG };
+  const repair = (menu ? "Choose [R] to repair it" : "Run 'mc-local init' to repair it") +
+    ": the settings that can still be read are kept, and the damaged file is saved beside it.";
   let saved;
+  let text = "";
   try {
-    saved = JSON.parse(readFileSync(p, "utf-8"));
+    text = readConfigText(p);
+    saved = JSON.parse(text);
   } catch (err) {
-    throw new Error(`${p} is not valid JSON (${err.message}). Fix or delete it, then run 'mc-local init'.`);
+    // Words, not the parser's message ("Unterminated string in JSON at position 60"); its line number helps.
+    const at = /line (\d+) column (\d+)/.exec(err.message);
+    const why = text.trim() === "" ? "it is empty"
+      : text.includes("\0") ? "it holds empty bytes, as a file does after a crash or a full disk while it was written"
+      : `it is cut off or damaged${at ? ` (the problem is at line ${at[1]}, column ${at[2]})` : ""}`;
+    throw new DamagedConfig(`${p} is not valid JSON: ${why}. ${repair}`);
   }
   if (saved === null || typeof saved !== "object" || Array.isArray(saved)) {
-    throw new Error(`${p} must hold settings in { }, but it holds ${Array.isArray(saved) ? "a list" : JSON.stringify(saved)}. Fix or delete it, then run 'mc-local init'.`);
+    throw new DamagedConfig(`${p} must hold settings in { }, but it holds ${Array.isArray(saved) ? "a list" : JSON.stringify(saved).slice(0, 60)}. ${repair}`);
   }
   const cfg = { ...DEFAULT_CONFIG, ...saved };
   for (const [key, [ok, wanted, fix]] of Object.entries(CONFIG_RULES)) {
@@ -157,6 +166,51 @@ function loadConfig(dir, replacing = []) {
     throw new Error(`${p}: "${key}" must be ${wanted}, but it is ${JSON.stringify(cfg[key])}. Set it again with '${fix}', or fix the file.`);
   }
   return cfg;
+}
+
+/** mc-local.json that can't be read as settings at all (cut off, empty, NUL bytes, not { }): `init` repairs it. */
+class DamagedConfig extends Error {}
+
+/** The text of mc-local.json. Windows Notepad's "UTF-8 with BOM" puts a byte-order mark first: still fine. */
+const readConfigText = (p) => readFileSync(p, "utf-8").replace(/^\uFEFF/, "");
+
+/** The settings that can still be read from a damaged mc-local.json: each "key": value whose value is whole
+ *  (followed by , or }, so a number cut off in the middle, like port 255 of 25570, is not trusted) and passes
+ *  its rule. NUL bytes are not removed first: that could join two pieces into a wrong value. */
+function salvageConfig(text) {
+  const found = {};
+  const re = /"([a-z_]+)"\s*:\s*("(?:[^"\\\u0000-\u001f]|\\.)*"|-?\d+(?:\.\d+)?|true|false)(?=\s*[,}])/g;
+  for (const [, key, raw] of text.matchAll(re)) {
+    if (!Object.hasOwn(CONFIG_RULES, key)) continue;
+    let v;
+    try { v = JSON.parse(raw); } catch { continue; } // e.g. a bad escape: not a value
+    if (CONFIG_RULES[key][0](v)) found[key] = v;
+  }
+  return found;
+}
+
+/** The kept settings that differ from the defaults, in words, for "Kept from it: …" ("" when none do). */
+function describeSettings(all) {
+  const values = Object.fromEntries(Object.entries(all).filter(([k, v]) => v !== DEFAULT_CONFIG[k]));
+  const say = { ram_mb: (v) => `RAM ${v} MB`, port: (v) => `port ${v}`, share: (v) => `sharing ${v ? "on" : "off"}`,
+    backup_every_min: (v) => (v ? `backup every ${v} min` : "automatic backups off"), backup_keep: (v) => `keep ${v} backups`,
+    auto_restart: (v) => `restart after a crash ${v ? "on" : "off"}`, watchdog: (v) => `freeze watch ${v ? "on" : "off"}`,
+    start_timeout_min: (v) => `start time limit ${v ? v + " min" : "none"}`, lang: (v) => `language ${v}`,
+    java: (v) => `Java ${v}`, type: (v) => `type ${v}`, version: (v) => `version ${v}`, loader: (v) => `loader ${v}` };
+  return Object.entries(values).map(([k, v]) => (say[k] ? say[k](v) : `${k} ${v}`)).join(", ");
+}
+
+/** Replaces a damaged (or wrong-valued) mc-local.json with the defaults plus what can still be read from it.
+ *  The old file is copied aside first, so it is never lost, even if writing the new one fails. */
+function repairConfig(dir) {
+  const p = join(dir, "mc-local.json");
+  let text = "";
+  try { text = readConfigText(p); } catch {} // unreadable: nothing to keep, the defaults it is
+  const kept = salvageConfig(text);
+  const copy = `${p}.bad-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+  copyFileSync(p, copy);
+  saveConfig(dir, { ...DEFAULT_CONFIG, ...kept });
+  return { copy, kept };
 }
 
 /** Written whole or not at all: a crash or full disk mid-write must not leave half a settings file. */
@@ -177,9 +231,9 @@ function saveConfig(dir, cfg) {
 /** For the menu: the settings with every wrong value replaced by its default, plus what was wrong (or null).
  *  The menu stays open with this, so the user can fix the value in [7] or reset the file with [R]. */
 function loadConfigForMenu(dir) {
-  try { return { cfg: loadConfig(dir), broken: null }; } catch (err) {
+  try { return { cfg: loadConfig(dir, [], { menu: true }), broken: null }; } catch (err) {
     let saved = {};
-    try { const s = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")); if (s && typeof s === "object" && !Array.isArray(s)) saved = s; } catch {}
+    try { const s = JSON.parse(readConfigText(join(dir, "mc-local.json"))); if (s && typeof s === "object" && !Array.isArray(s)) saved = s; } catch {}
     const cfg = { ...DEFAULT_CONFIG, ...saved };
     for (const [key, [ok]] of Object.entries(CONFIG_RULES)) if (!ok(cfg[key])) cfg[key] = DEFAULT_CONFIG[key];
     return { cfg, broken: err.message };
@@ -816,6 +870,14 @@ function portProblem(port) {
 async function init(dir, flags, { quiet = false } = {}) {
   mkdirSync(dir, { recursive: true });
   const existed = existsSync(join(dir, "mc-local.json"));
+  try { loadConfig(dir, replacedBy(flags)); } catch (err) {
+    if (!(err instanceof DamagedConfig)) throw err; // a readable file with a wrong value names its own fix
+    const { copy, kept } = repairConfig(dir);
+    console.log(`mc-local.json was damaged, so it was repaired. A copy of it is kept as ${basename(copy)}.`);
+    const said = describeSettings(kept);
+    console.log(said ? `Kept from it: ${said}. Everything else is back to its default.`
+      : "Nothing in it that differs from the defaults could be read, so all settings are back to their defaults.");
+  }
   const cfg = loadConfig(dir, replacedBy(flags));
   saveConfig(dir, cfg);
   if (flags["accept-eula"] && !readEula(dir)) {
@@ -2240,15 +2302,16 @@ const MENU_TEXT = {
     m5: "Install / change version", m6: "Back up / restore", m7: "Settings (RAM, port, backups, sharing, crash restart)",
     m8: "Get Java automatically", m9: "Open server folder", mP: "Players (whitelist, operators)",
     mU: "Update to the newest Minecraft (backs up first)", m0: "Exit", mL: "العربية",
-    mR: "Reset settings to the defaults (the old file is kept)",
+    mR: "Repair the settings (what can be read is kept; the old file too)",
     eula: "  Running a server means you accept the Minecraft EULA: https://aka.ms/MinecraftEULA",
     eulaAsk1: "Before the first start you must agree to Mojang's Minecraft EULA (the rules for running a server):",
     eulaAsk2: "  Have you read it, and do you agree? [y/N]: ",
     eulaNo: "  Not started: the server can't run until you agree to the EULA. Choose [1] again when you are ready.",
     choose: "Choose",
     invalid: "  Not a valid choice.",
-    resetDone: (f) => `  Settings reset to the defaults. The old file is kept as ${f}.`,
-    resetHint: "  Set RAM, port and sharing again in [7] if you had changed them.",
+    resetDone: (f) => `  Settings repaired. The old file is kept as ${f}.`,
+    resetKept: (what) => `  Kept from it: ${what}. Everything else is back to its default.`,
+    resetHint: "  Nothing in it that differs from the defaults could be read: set RAM, port and sharing again in [7] if you had changed them.",
     already: "  Already running — use [4] to send commands or [2] to stop.",
     notRunning: "  Server is not running.",
     cmdAsk: "  Command (e.g. op Steve, whitelist add Alex, say hi): ",
@@ -2320,15 +2383,16 @@ const MENU_TEXT = {
     m5: "تثبيت / تغيير الإصدار", m6: "نسخ احتياطي / استرجاع", m7: "الإعدادات (الذاكرة، المنفذ، النسخ، المشاركة، إعادة التشغيل)",
     m8: "تنزيل Java تلقائياً", m9: "فتح مجلد السيرفر", mP: "اللاعبون (القائمة البيضاء، المشرفون)",
     mU: "التحديث لأحدث ماينكرافت (مع نسخة احتياطية أولاً)", m0: "خروج", mL: "English",
-    mR: "إرجاع الإعدادات إلى الافتراضي (يُحفظ الملف القديم)",
+    mR: "إصلاح الإعدادات (يُحتفظ بما يمكن قراءته وبالملف القديم)",
     eula: "  تشغيل السيرفر يعني موافقتك على اتفاقية ماينكرافت: https://aka.ms/MinecraftEULA",
     eulaAsk1: "قبل أول تشغيل يجب أن توافق على اتفاقية ماينكرافت من Mojang (قواعد تشغيل السيرفر):",
     eulaAsk2: "  هل قرأتها وتوافق عليها؟ [y/N] (نعم/لا): ",
     eulaNo: "  لم يتم التشغيل: لا يعمل السيرفر قبل موافقتك على الاتفاقية. اختر [1] مرة أخرى عندما تكون مستعدًا.",
     choose: "اختر",
     invalid: "  اختيار غير صحيح.",
-    resetDone: (f) => `  أُرجعت الإعدادات إلى الافتراضي. حُفظ الملف القديم باسم ${f}.`,
-    resetHint: "  اضبط الذاكرة والمنفذ والمشاركة من جديد في [7] إن كنت غيّرتها.",
+    resetDone: (f) => `  أُصلحت الإعدادات. حُفظ الملف القديم باسم ${f}.`,
+    resetKept: (what) => `  ما أمكن الاحتفاظ به منه: ${what}. والباقي رجع إلى الافتراضي.`,
+    resetHint: "  لم يمكن قراءة شيء منه: اضبط الذاكرة والمنفذ والمشاركة من جديد في [7] إن كنت غيّرتها.",
     already: "  السيرفر يعمل بالفعل — استخدم [4] لإرسال الأوامر أو [2] للإيقاف.",
     notRunning: "  السيرفر لا يعمل.",
     cmdAsk: "  الأمر (مثلاً op Steve أو whitelist add Alex أو say hi): ",
@@ -2493,12 +2557,11 @@ async function menu(dir) {
       }
       case "r": {
         if (!broken) { console.log(red(t.invalid)); break; }
-        const p = join(dir, "mc-local.json");
-        const kept = `${p}.bad-${new Date().toISOString().replace(/[:.]/g, "-")}`;
-        renameSync(p, kept);
+        const { copy, kept } = repairConfig(dir); // what can still be read is kept; the old file is copied aside
         await init(dir, {}, { quiet: true });
-        console.log(green(t.resetDone(basename(kept))));
-        console.log(dim(t.resetHint));
+        console.log(green(t.resetDone(basename(copy))));
+        const said = describeSettings(kept);
+        console.log(said ? t.resetKept(said) : dim(t.resetHint));
         break;
       }
       case "1":

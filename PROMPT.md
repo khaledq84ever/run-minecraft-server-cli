@@ -18,8 +18,8 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   Menu: [1] Start [2] Stop [3] Restart [4] Send command [5] Install/change version [6] Backup/restore
   [7] Settings (RAM, port, backups, sharing, crash restart) [8] Get Java [9] Open folder [P] Players (whitelist, ops)
   [U] Update to the newest (backs up first) [L] Arabic/English [0] Exit; [M] Mods appears only on a
-  Fabric/Forge/NeoForge server; [R] Reset settings appears only when
-  mc-local.json is broken (the menu shows the problem and stays open; it used to close).
+  Fabric/Forge/NeoForge server; [R] Repair settings appears only when
+  mc-local.json is broken (the menu shows the problem and stays open; [R] or `mc-local init` keeps what can still be read and copies the old file to mc-local.json.bad-<time>).
 - ch-cli.mjs — CLI for the CraftHost web panel (login, list, status, start/stop/restart, logs over WebSocket,
   create, delete with typed-name confirmation).
 - launcher-template.bat — one-click Windows launcher for a CraftHost-hosted server (/api/launcher/<token>/…).
