@@ -69,7 +69,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.13.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.13.2 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -2126,7 +2126,7 @@ const MENU_TEXT = {
     settingsBroken: "Settings: ✗",
     brokenFix: "           Fix it in [7] Settings, or [R] to reset all settings to the defaults.",
     m1: "Start server", m2: "Stop server", m3: "Restart server", m4: "Send a command",
-    m5: "Install / change version", m6: "Back up / restore", m7: "Settings (RAM, port, backups, sharing)",
+    m5: "Install / change version", m6: "Back up / restore", m7: "Settings (RAM, port, backups, sharing, crash restart)",
     m8: "Get Java automatically", m9: "Open server folder", mP: "Players (whitelist, operators)",
     mU: "Update to the newest Minecraft (backs up first)", m0: "Exit", mL: "العربية",
     mR: "Reset settings to the defaults (the old file is kept)",
@@ -2156,6 +2156,8 @@ const MENU_TEXT = {
     shareAsk: (yn) => `  Let friends anywhere join over the internet (free tunnel, bore.pub)? [${yn}]: `,
     restartApply: "  Restart the server ([3]) to apply.",
     shareUnchanged: "  Sharing not changed — answer y or n.",
+    restartAsk: (yn) => `  Restart the server by itself after a crash? [${yn}]: `,
+    restartUnchanged: "  Restart after a crash not changed — answer y or n.",
     javaVerAsk: (n) => `  Java version [${n}]: `,
     updateAsk: (t, v) => `  Update ${t} ${v} to the newest version? The worlds are backed up first. [Y/n] `,
     updateModsAsk: (t, v, n) => `  Update ${t} ${v} to the newest version? Your ${n} mod(s) are made for ${v}: if Minecraft changes, they are moved to\n  mods-before-${v}/ and you put new versions in mods/. The worlds are backed up first. [y/N] `,
@@ -2204,7 +2206,7 @@ const MENU_TEXT = {
     settingsBroken: "الإعدادات: ✗",
     brokenFix: "           أصلحه من [7] الإعدادات، أو [R] لإرجاع كل الإعدادات إلى الافتراضي.",
     m1: "تشغيل السيرفر", m2: "إيقاف السيرفر", m3: "إعادة تشغيل السيرفر", m4: "إرسال أمر",
-    m5: "تثبيت / تغيير الإصدار", m6: "نسخ احتياطي / استرجاع", m7: "الإعدادات (الذاكرة، المنفذ، النسخ، المشاركة)",
+    m5: "تثبيت / تغيير الإصدار", m6: "نسخ احتياطي / استرجاع", m7: "الإعدادات (الذاكرة، المنفذ، النسخ، المشاركة، إعادة التشغيل)",
     m8: "تنزيل Java تلقائياً", m9: "فتح مجلد السيرفر", mP: "اللاعبون (القائمة البيضاء، المشرفون)",
     mU: "التحديث لأحدث ماينكرافت (مع نسخة احتياطية أولاً)", m0: "خروج", mL: "English",
     mR: "إرجاع الإعدادات إلى الافتراضي (يُحفظ الملف القديم)",
@@ -2234,6 +2236,8 @@ const MENU_TEXT = {
     shareAsk: (yn) => `  السماح للأصدقاء في أي مكان بالدخول عبر الإنترنت (نفق مجاني bore.pub)؟ [${yn}]: `,
     restartApply: "  أعد تشغيل السيرفر ([3]) لتطبيق التغييرات.",
     shareUnchanged: "  لم تتغير المشاركة — أجب بـ y أو n (أو نعم / لا).",
+    restartAsk: (yn) => `  إعادة تشغيل الخادم تلقائياً بعد التعطل؟ [${yn}]: `,
+    restartUnchanged: "  لم تتغير إعادة التشغيل بعد التعطل — أجب بـ y أو n (أو نعم / لا).",
     javaVerAsk: (n) => `  إصدار Java [${n}]: `,
     updateAsk: (t, v) => `  تحديث ${t} ${v} إلى أحدث إصدار؟ تُؤخذ نسخة احتياطية من العوالم أولاً. [Y/n] `,
     updateModsAsk: (t, v, n) => `  تحديث ${t} ${v} إلى أحدث إصدار؟ المودات (${n}) مصنوعة لـ ${v}: إن تغيّر إصدار ماينكرافت تُنقل إلى\n  mods-before-${v}/ وتضع نسخاً جديدة منها في mods/. تُؤخذ نسخة احتياطية من العوالم أولاً. [y/N] `,
@@ -2436,10 +2440,13 @@ async function menu(dir) {
         const every = await askLine(t.everyAsk(cfg.backup_every_min));
         const keep = Number(every) > 0 ? await askLine(t.keepAsk(cfg.backup_keep)) : "";
         const share = await askLine(t.shareAsk(cfg.share ? "Y/n" : "y/N"));
+        const restart = await askLine(t.restartAsk(cfg.auto_restart === false ? "y/N" : "Y/n"));
         const args = ["init"];
         // Anything but a yes or a no leaves sharing as it is: "on" used to turn it off.
         if (saidYes(share) || saidNo(share)) args.push("--share", saidYes(share) ? "on" : "off");
         else if (share) console.log(red(t.shareUnchanged));
+        if (saidYes(restart) || saidNo(restart)) args.push("--auto-restart", saidYes(restart) ? "on" : "off");
+        else if (restart) console.log(red(t.restartUnchanged));
         if (ram) args.push("--ram", ram);
         if (port) args.push("--port", port);
         if (every) args.push("--backup-every", every);
