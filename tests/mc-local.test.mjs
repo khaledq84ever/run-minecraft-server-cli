@@ -1377,7 +1377,7 @@ test("menu: shows status, changes settings, exits on 0", async () => {
   menu.stdout.on("data", (d) => (out += d));
   menu.stderr.on("data", (d) => (out += d));
   const exited = new Promise((ok) => menu.on("exit", ok));
-  menu.stdin.write("n\n7\n3072\n25599\n60\n5\n\n\n0\n"); // no first-run setup, then RAM, port, backup every, keep, share (Enter = keep), Enter, exit
+  menu.stdin.write("n\n7\n3072\n25599\n60\n5\n\n\n\n0\n"); // no first-run setup, then RAM, port, backup every, keep, share and crash restart (Enter = keep), Enter, exit
   assert.equal(await exited, 0, out);
   assert.match(out, /MINECRAFT SERVER/);
   assert.match(out, /not installed — choose \[5\]/);
@@ -1532,7 +1532,7 @@ test("menu: broken settings are shown in the menu (it used to close); [7] fixes 
     menu.stdin.write("1\n"); // start with a bad setting: explained, the menu stays
     await waitFor(() => out, /Press Enter/);
     assert.match(out, /"ram_mb" must be/);
-    menu.stdin.write("\n7\n2048\n\n\n\n");
+    menu.stdin.write("\n7\n2048\n\n\n\n\n");
     await waitFor(() => out, /Press Enter[\s\S]*Press Enter/);
     assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).ram_mb, 2048);
     writeFileSync(join(dir, "mc-local.json"), "{ not json"); // broken while the menu is open
@@ -1621,7 +1621,7 @@ test("menu [L]: Arabic menu — saved, shown in Arabic, answers نعم/لا, bac
     assert.match(out, /غير مثبّت — اختر \[5\]/);
     assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).lang, "ar");
     out = "";
-    menu.stdin.write("7\n\n\n\nنعم\n"); // [7]: keep RAM, port, backups; sharing: نعم = yes
+    menu.stdin.write("7\n\n\n\nنعم\n\n"); // [7]: keep RAM, port, backups; sharing: نعم = yes; keep crash restart
     await waitFor(() => out, /اضغط Enter للرجوع/);
     assert.match(out, /الذاكرة بالـ MB/);
     assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).share, true);
@@ -1668,14 +1668,54 @@ test("menu [6]/[7]: a wrong answer changes nothing (in [7] it used to turn shari
     assert.match(out, /Not a valid choice/);
     assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith("backup-")), [], "a typo made a backup");
     out = "";
-    menu.stdin.write("\n7\n\n\n\non\n");
+    menu.stdin.write("\n7\n\n\n\non\n\n");
     await waitFor(() => out, /Press Enter/);
     assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).share, true, "'on' turned sharing off");
     out = "";
-    menu.stdin.write("\n7\n\n\n\nmaybe\n");
+    menu.stdin.write("\n7\n\n\n\nmaybe\n\n");
     await waitFor(() => out, /Press Enter/);
     assert.match(out, /Sharing not changed/);
     assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).share, true, "'maybe' changed sharing");
+    menu.stdin.write("\n0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
+});
+
+test("menu [7]: 'restart after a crash' can be turned off and on; Enter or a wrong answer keeps it", async () => {
+  const dir = join(tmp(), "server");
+  mkdirSync(join(dir, "world"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), "data");
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  const autoRestart = () => JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).auto_restart;
+  try {
+    await waitFor(() => out, /\[Y\/n\]/);
+    menu.stdin.write("n\n");
+    await waitFor(() => out, /Choose/);
+    out = "";
+    menu.stdin.write("7\n\n\n\n\n"); // keep RAM, port, backups, sharing
+    await waitFor(() => out, /Restart the server by itself after a crash\? \[Y\/n\]/); // default on
+    menu.stdin.write("n\n");
+    await waitFor(() => out, /Press Enter/);
+    assert.equal(autoRestart(), false, "'n' did not turn restart-after-crash off");
+    out = "";
+    menu.stdin.write("\n7\n\n\n\n\n");
+    await waitFor(() => out, /after a crash\? \[y\/N\]/); // now shows off
+    menu.stdin.write("\n"); // Enter keeps it
+    await waitFor(() => out, /Press Enter/);
+    assert.equal(autoRestart(), false, "Enter changed restart-after-crash");
+    out = "";
+    menu.stdin.write("\n7\n\n\n\n\nmaybe\n");
+    await waitFor(() => out, /Press Enter/);
+    assert.match(out, /Restart after a crash not changed/);
+    assert.equal(autoRestart(), false, "'maybe' changed restart-after-crash");
+    out = "";
+    menu.stdin.write("\n7\n\n\n\n\nنعم\n"); // Arabic yes works too
+    await waitFor(() => out, /Press Enter/);
+    assert.equal(autoRestart(), true, "'نعم' did not turn restart-after-crash on");
     menu.stdin.write("\n0\n");
     assert.equal(await exited, 0, out);
   } finally { menu.kill(); }
