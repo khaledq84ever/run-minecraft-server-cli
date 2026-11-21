@@ -128,6 +128,7 @@ node mc-local.mjs backup                # .zip of every world — safe while run
 node mc-local.mjs restore               # put the newest backup back (or: restore backup-….zip)
 node mc-local.mjs update                # back up the worlds, then move to the newest Minecraft (+ its Java)
 node mc-local.mjs update --when-empty   # while it runs: wait until nobody plays (told in chat), then save, update, start again; --cancel drops it
+node mc-local.mjs init --restart-daily 04:00   # restart every day at 04:00 (chat warnings 5 min, 1 min, 10 s before; saves first); off = none
 node mc-local.mjs mods                  # Fabric/Forge/NeoForge: list mods/ (on and off)
 node mc-local.mjs mods off 2            # turn mod 2 off (kept as .jar.disabled); `mods on 2` turns it back on
 node mc-local.mjs mods remove sodium    # delete a mod file (by its number or name, with or without .jar)

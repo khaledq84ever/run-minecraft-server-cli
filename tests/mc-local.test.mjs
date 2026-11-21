@@ -2097,6 +2097,84 @@ test("update --when-empty: --cancel drops it; nothing to do or mods refuse at on
   assert.match(again.out, /already the newest/);
 });
 
+/** The local "HH:MM" a few minutes ahead, and an MC_LOCAL_CLOCK that starts mc-local's clock `before` ms ahead of
+ *  that time and runs it `speed` times faster (60: one minute a second). */
+function dailyClock(before, speed = 60) {
+  const t = new Date(Date.now() + 30 * 60_000);
+  t.setSeconds(0, 0);
+  const hhmm = `${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`;
+  return { hhmm, clock: `${t.getTime() - before - Date.now()},${speed}` };
+}
+
+test("restart daily: --restart-daily HH:MM is checked and saved, shown in status, off removes it", async () => {
+  const dir = tmp();
+  await run(["init", dir]);
+  assert.match((await run(["init", dir, "--restart-daily", "4:05"])).out, /restart daily at 04:05/);
+  assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).restart_daily, "04:05");
+  assert.match((await run(["status", dir])).out, /^Restarts:\s+daily at 04:05 \(next in \d+ h \d+ min\)/m);
+  for (const bad of ["25:00", "4pm", "12:60", "x"]) {
+    const r = await run(["init", dir, "--restart-daily", bad]);
+    assert.equal(r.code, 1, bad);
+    assert.match(r.err, /--restart-daily must be a time like 04:00 \(24-hour\), or off/, bad);
+  }
+  await run(["init", dir, "--restart-daily", "off"]);
+  assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).restart_daily, undefined);
+  assert.doesNotMatch((await run(["status", dir])).out, /^Restarts:/m);
+  writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ restart_daily: "noon" }));
+  assert.match((await run(["status", dir])).err, /"restart_daily" must be a time like "04:00".*--restart-daily/);
+});
+
+test("restart daily: players get a 5 min, 1 min and 10 s warning, then it saves, stops and starts again in the same window", async () => {
+  const { dir } = await fakeServer();
+  const { hhmm, clock } = dailyClock(6 * 60_000); // 6 virtual minutes before: about 6 s here
+  await run(["init", dir, "--restart-daily", hhmm]);
+  const s = startBg(["start", dir], { MC_LOCAL_CLOCK: clock });
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    await waitFor(() => s.out, /got: say The server restarts in 5 minutes/, 10_000);
+    await waitFor(() => s.out, /got: say The server restarts in 1 minute/, 10_000);
+    await waitFor(() => s.out, /got: say The server restarts in 10 seconds/, 10_000);
+    await waitFor(() => s.out, /Daily restart \(\d\d:\d\d\): stopping the server \(saving first\)/, 10_000);
+    await waitFor(() => s.out, /got: stop/);
+    await waitFor(() => s.out.split("Daily restart")[1] ?? "", /Done \(/, 10_000); // started again, here
+    for (const w of ["5 minutes", "1 minute", "10 seconds"]) {
+      assert.equal(s.out.split(`restarts in ${w}`).length - 1, 1, `the ${w} warning once`);
+    }
+    assert.match((await run(["status", dir])).out, /^Running:\s+yes/m);
+  } finally { await run(["stop", dir]); killFake(dir); s.proc.kill(); }
+  assert.equal(await s.exited, 0, s.out);
+});
+
+test("restart daily: a time slept through (computer asleep) is skipped to the next day, not done late", async () => {
+  const { dir } = await fakeServer();
+  const { hhmm, clock } = dailyClock(60_000, 100_000); // each check jumps over an hour: the time is missed
+  await run(["init", dir, "--restart-daily", hhmm]);
+  const s = startBg(["start", dir], { MC_LOCAL_CLOCK: clock });
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    await waitFor(() => s.out, /missed the daily restart at \d\d:\d\d .*next one is tomorrow/, 10_000);
+    // judged up to that message: at this speed a whole day passes in under a second after it
+    assert.doesNotMatch(s.out.split("missed the daily restart")[0], /got: stop|Daily restart \(|restarts in/);
+  } finally { await run(["stop", dir]); killFake(dir); s.proc.kill(); }
+});
+
+test("restart daily: an update waiting for everyone to leave is done in the daily restart", async () => {
+  const dir = await oldPaper();
+  const { hhmm, clock } = dailyClock(4 * 60_000); // time to schedule the update before the 1 min warning
+  await run(["init", dir, "--restart-daily", hhmm]);
+  const s = startBg(["start", dir], { MOCK_FAULT: "", MC_LOCAL_RETRY_MS: "5", MC_LOCAL_CLOCK: clock,
+    NODE_OPTIONS: `--import=${pathToFileURL(MOCK).href}` });
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    await run(["command", "--dir", dir, "players", "3"]); // they stay on: only the daily restart can do it
+    assert.equal((await mocked(["update", "--when-empty", "--dir", dir])).code, 0);
+    await waitFor(() => s.out, /got: say The server restarts in 1 minute .*and updates to Minecraft 26\.3/, 10_000);
+    await waitFor(() => s.out, /Updated paper 1\.21\.1 → 26\.3/, 30_000);
+    await waitFor(() => s.out.split("Updated paper")[1] ?? "", /Done \(/, 15_000);
+    assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).version, "26.3");
+  } finally { await run(["stop", dir]); killFake(dir); s.proc.kill(); }
+});
+
 test("menu exits cleanly when its input closes", async () => {
   const menu = spawn(process.execPath, [CLI, "menu", "--dir", join(tmp(), "s")], { stdio: ["pipe", "pipe", "pipe"] });
   const exited = new Promise((ok) => menu.on("exit", ok));
