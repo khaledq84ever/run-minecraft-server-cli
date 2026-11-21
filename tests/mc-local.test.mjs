@@ -45,6 +45,8 @@ function freePort() {
  * exits on "stop" or SIGTERM. FAKE_JAVA_CRASH=1 exits 0 before it is ready (like a bind failure);
  * FAKE_JAVA_SPLIT=1 prints the ready line in two pieces; FAKE_JAVA_SLOW_MS waits that long before it.
  * FAKE_JAVA_HANG=1 never prints the ready line (saves and exits on SIGTERM); FAKE_JAVA_HANG=hard ignores SIGTERM too.
+ * Console "freeze": silent for ever, ignores input and SIGTERM (a hung server); "busy": ignores "list" but keeps
+ * logging (heavy work). SIGQUIT prints a thread dump, as a JVM does. Its pid is in fake-java.pid.
  * Like Minecraft 26.x, a line typed before the ready line fails ("An unexpected error…") and is forgotten.
  */
 function fakeJava(dir) {
@@ -65,13 +67,15 @@ if (process.argv.includes("--installServer")) { // a Forge/NeoForge installer: w
   process.exit(0);
 }
 require("fs").writeFileSync(${JSON.stringify(join(dir, "argv.json"))}, JSON.stringify(process.argv.slice(2)));
+require("fs").writeFileSync("fake-java.pid", String(process.pid));
+let frozen = false, busy = false;
+process.on("SIGQUIT", () => console.log('Full thread dump OpenJDK 64-Bit Server VM (fake):\\n"Server thread" #42 prio=5 RUNNABLE\\n\\tat net.minecraft.server.Fake.tick'));
 if (process.env.FAKE_JAVA_CRASH) { console.log("**** FAILED TO BIND TO PORT!"); process.exit(0); }
 let up = false;
 const ready = () => { up = true; };
 const slow = Number(process.env.FAKE_JAVA_SLOW_MS || 0);
 const hang = process.env.FAKE_JAVA_HANG; // never gets to "Done (" ("hard": ignores SIGTERM too, as a stuck JVM can)
 if (hang) {
-  require("fs").writeFileSync("fake-java.pid", String(process.pid));
   for (let i = 1; i <= 25; i++) console.log("[Server] Preparing spawn area: " + i * 4 + "% (line " + i + ")");
   setInterval(() => {}, 1000);
   if (hang === "hard") process.on("SIGTERM", () => console.log("[Server] (stuck: ignores SIGTERM)"));
@@ -82,10 +86,17 @@ else if (process.env.FAKE_JAVA_SPLIT) { // the ready line arrives in two pieces,
   process.stdout.write("[Server] Do");
   setTimeout(() => { console.log("ne (0.1s)! For help, type \\"help\\""); ready(); }, 300);
 } else { console.log("[Server] Done (0.1s)! For help, type \\"help\\""); ready(); }
-if (process.env.FAKE_JAVA_HANG !== "hard") process.on("SIGTERM", () => { console.log("[Server] Saving worlds"); process.exit(143); });
+process.on("SIGTERM", () => {
+  if (frozen || process.env.FAKE_JAVA_HANG === "hard") return console.log("[Server] (stuck: ignores SIGTERM)");
+  console.log("[Server] Saving worlds"); process.exit(143);
+});
 require("readline").createInterface({ input: process.stdin }).on("line", (l) => {
+  if (frozen) return;
   if (!up) return console.log("[Server] System chat: An unexpected error occurred while trying to execute that command");
+  if (busy && l === "list") return;
   console.log("got: " + l);
+  if (l === "freeze") frozen = true;
+  if (l === "busy") { busy = true; setInterval(() => console.log("[Server] Preparing chunks… (busy)"), 300); }
   if (l === "save-all flush") console.log("[Server] Saved the game");
   if (l === "stop") process.exit(0);
   if (l === "crash") { console.log("[Server] ---- Minecraft Crash Report ----"); process.exit(1); } // as a mod or the watchdog does
@@ -1801,6 +1812,70 @@ test("start timeout: a slow start under the limit is left alone; 0 = no limit; b
   writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ ...cfg, start_timeout_min: "soon" }));
   const st = await run(["status", dir]);
   assert.match(st.out + st.err, /start_timeout_min[\s\S]*mc-local init --start-timeout/);
+});
+
+/** Watchdog clocks: 1 s = 20 ms, so "quiet 2 min → list" is 2.4 s and "5 min silent → hung" is 6 s. */
+const WATCH_ENV = { MC_LOCAL_WATCH_MS_PER_S: "20", MC_LOCAL_RESTART_MS_PER_S: "20" };
+const killFake = (dir) => { try { process.kill(Number(readFileSync(join(dir, "fake-java.pid"), "utf-8")), "SIGKILL"); } catch {} };
+
+test("watchdog: a server that stops answering gets a thread dump, is ended and started again", { skip: WIN && "thread dump via SIGQUIT is Unix only" }, async () => {
+  const { dir } = await fakeServer();
+  const s = startBg(["start", dir], WATCH_ENV);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    await run(["command", "--dir", dir, "freeze"]);
+    await waitFor(() => s.out, /stopped answering/, 20_000);
+    await waitFor(() => s.out, /did not stop by itself, so it was ended/, 10_000); // it ignores SIGTERM
+    await waitFor(() => s.out.split("Starting it again")[1] ?? "", /Done \(/, 10_000); // up again
+    const dumps = readdirSync(join(dir, "logs")).filter((f) => /^hang-.*\.txt$/.test(f));
+    assert.equal(dumps.length, 1, s.out);
+    assert.match(readFileSync(join(dir, "logs", dumps[0]), "utf-8"), /Full thread dump[\s\S]*Server thread/);
+    assert.match(s.out, new RegExp("logs[\\\\/]" + dumps[0].replace(/[.]/g, "\\.")), "the message names the dump file");
+    assert.doesNotMatch(s.out, /"Server thread" #42/, "the dump goes to the file, not over the console");
+    assert.match(s.out, /Starting it again in 5 s/);
+    assert.match((await run(["status", dir])).out, /^Running:\s+yes/m);
+  } finally { await run(["stop", dir]); killFake(dir); s.proc.kill(); }
+});
+
+test("watchdog: a quiet server that answers 'list', and a busy one that keeps logging, are left alone", async () => {
+  const { dir } = await fakeServer();
+  const s = startBg(["start", dir], WATCH_ENV);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    await sleep(8000); // past the 6 s "silent" limit: it was asked "list" and answered
+    assert.match(s.out, /got: list/, "a quiet server is asked 'list'");
+    await run(["command", "--dir", dir, "busy"]); // from now on it ignores "list" but keeps printing
+    await sleep(8000);
+    assert.doesNotMatch(s.out, /stopped answering/);
+    assert.match((await run(["status", dir])).out, /^Running:\s+yes/m);
+  } finally { await run(["stop", dir]); killFake(dir); s.proc.kill(); }
+  assert.equal(await s.exited, 0, s.out);
+});
+
+test("watchdog: --watchdog off leaves a frozen server alone; with restart off a frozen one is ended, not restarted", { skip: WIN && "fake freeze ignores SIGTERM; Unix signals" }, async () => {
+  const { dir } = await fakeServer();
+  assert.match((await run(["init", dir, "--watchdog", "off"])).out, /freeze watch off/);
+  assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).watchdog, false);
+  const s = startBg(["start", dir], WATCH_ENV);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    await run(["command", "--dir", dir, "freeze"]);
+    await sleep(8000);
+    assert.doesNotMatch(s.out, /stopped answering|got: list/);
+    assert.match((await run(["status", dir])).out, /^Running:\s+yes/m);
+  } finally { killFake(dir); await Promise.race([s.exited, sleep(5000)]); s.proc.kill("SIGKILL"); }
+  await run(["init", dir, "--watchdog", "on", "--auto-restart", "off"]);
+  const t = startBg(["start", dir], WATCH_ENV);
+  try {
+    await waitFor(() => t.out, /Done \(/);
+    await run(["command", "--dir", dir, "freeze"]);
+    const code = await Promise.race([t.exited, sleep(20_000).then(() => "still running")]);
+    assert.equal(code, 1, t.out);
+    assert.match(t.out, /stopped answering/);
+    assert.doesNotMatch(t.out, /Starting it again/);
+  } finally { killFake(dir); t.proc.kill("SIGKILL"); }
+  const b = await run(["init", dir, "--watchdog", "maybe"]);
+  assert.match(b.out + b.err, /--watchdog must be on or off/);
 });
 
 test("menu exits cleanly when its input closes", async () => {
