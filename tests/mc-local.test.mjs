@@ -1377,7 +1377,7 @@ test("menu: shows status, changes settings, exits on 0", async () => {
   menu.stdout.on("data", (d) => (out += d));
   menu.stderr.on("data", (d) => (out += d));
   const exited = new Promise((ok) => menu.on("exit", ok));
-  menu.stdin.write("n\n7\n3072\n25599\n60\n5\n\n\n0\n"); // no first-run setup, then RAM, port, backup every, keep, share (Enter = keep), Enter, exit
+  menu.stdin.write("n\n7\n3072\n25599\n60\n5\n\n\n\n0\n"); // no first-run setup, then RAM, port, backup every, keep, share and crash restart (Enter = keep), Enter, exit
   assert.equal(await exited, 0, out);
   assert.match(out, /MINECRAFT SERVER/);
   assert.match(out, /not installed — choose \[5\]/);
@@ -1532,7 +1532,7 @@ test("menu: broken settings are shown in the menu (it used to close); [7] fixes 
     menu.stdin.write("1\n"); // start with a bad setting: explained, the menu stays
     await waitFor(() => out, /Press Enter/);
     assert.match(out, /"ram_mb" must be/);
-    menu.stdin.write("\n7\n2048\n\n\n\n");
+    menu.stdin.write("\n7\n2048\n\n\n\n\n");
     await waitFor(() => out, /Press Enter[\s\S]*Press Enter/);
     assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).ram_mb, 2048);
     writeFileSync(join(dir, "mc-local.json"), "{ not json"); // broken while the menu is open
