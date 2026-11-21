@@ -22,6 +22,8 @@ function run(args, { eula = true, ...opts } = {}) {
     (e, out, err) => ok({ code: e ? e.code : 0, out, err })));
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 function waitFor(getText, re, ms = 15000) {
   const deadline = Date.now() + ms;
   return new Promise((ok, fail) => {
@@ -42,6 +44,7 @@ function freePort() {
  * prints Minecraft's ready line, echoes console input, says "Saved the game" on a flush, and
  * exits on "stop" or SIGTERM. FAKE_JAVA_CRASH=1 exits 0 before it is ready (like a bind failure);
  * FAKE_JAVA_SPLIT=1 prints the ready line in two pieces; FAKE_JAVA_SLOW_MS waits that long before it.
+ * FAKE_JAVA_HANG=1 never prints the ready line (saves and exits on SIGTERM); FAKE_JAVA_HANG=hard ignores SIGTERM too.
  * Like Minecraft 26.x, a line typed before the ready line fails ("An unexpected error…") and is forgotten.
  */
 function fakeJava(dir) {
@@ -66,13 +69,20 @@ if (process.env.FAKE_JAVA_CRASH) { console.log("**** FAILED TO BIND TO PORT!"); 
 let up = false;
 const ready = () => { up = true; };
 const slow = Number(process.env.FAKE_JAVA_SLOW_MS || 0);
-if (slow) setTimeout(() => { console.log("[Server] Done (9.9s)! For help, type \\"help\\""); ready(); }, slow);
+const hang = process.env.FAKE_JAVA_HANG; // never gets to "Done (" ("hard": ignores SIGTERM too, as a stuck JVM can)
+if (hang) {
+  require("fs").writeFileSync("fake-java.pid", String(process.pid));
+  for (let i = 1; i <= 25; i++) console.log("[Server] Preparing spawn area: " + i * 4 + "% (line " + i + ")");
+  setInterval(() => {}, 1000);
+  if (hang === "hard") process.on("SIGTERM", () => console.log("[Server] (stuck: ignores SIGTERM)"));
+}
+else if (slow) setTimeout(() => { console.log("[Server] Done (9.9s)! For help, type \\"help\\""); ready(); }, slow);
 else if (process.env.FAKE_JAVA_NOISY) { ready(); process.stdout.write("x".repeat(4000) + "\\n[Server] Done (0.1s)! For help\\n" + "y".repeat(4000) + "\\n"); }
 else if (process.env.FAKE_JAVA_SPLIT) { // the ready line arrives in two pieces, as it can through a pipe
   process.stdout.write("[Server] Do");
   setTimeout(() => { console.log("ne (0.1s)! For help, type \\"help\\""); ready(); }, 300);
 } else { console.log("[Server] Done (0.1s)! For help, type \\"help\\""); ready(); }
-process.on("SIGTERM", () => { console.log("[Server] Saving worlds"); process.exit(143); });
+if (process.env.FAKE_JAVA_HANG !== "hard") process.on("SIGTERM", () => { console.log("[Server] Saving worlds"); process.exit(143); });
 require("readline").createInterface({ input: process.stdin }).on("line", (l) => {
   if (!up) return console.log("[Server] System chat: An unexpected error occurred while trying to execute that command");
   console.log("got: " + l);
@@ -1719,6 +1729,78 @@ test("menu [7]: 'restart after a crash' can be turned off and on; Enter or a wro
     menu.stdin.write("\n0\n");
     assert.equal(await exited, 0, out);
   } finally { menu.kill(); }
+});
+
+/** `start` with a fake Java that never gets ready. Ends it all after 20 s, so a broken timeout fails the test
+ *  instead of hanging the run (the stuck Java holds mc-local's stderr open). */
+async function hungStart(dir, mode) {
+  const s = startBg(["start", dir], { FAKE_JAVA_HANG: mode, MC_LOCAL_START_MS_PER_S: "20" });
+  const code = await Promise.race([s.exited, sleep(20_000).then(() => "still running after 20 s")]);
+  if (typeof code === "string") {
+    try { process.kill(Number(readFileSync(join(dir, "fake-java.pid"), "utf-8")), "SIGKILL"); } catch {}
+    s.proc.kill("SIGKILL");
+  }
+  return { code, out: s.out };
+}
+
+test("start timeout: a server that never finishes starting is stopped (saved first), with its last lines and no restart", async () => {
+  const { dir } = await fakeServer();
+  assert.match((await run(["init", dir, "--start-timeout", "1"])).out, /Settings saved/);
+  assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).start_timeout_min, 1);
+  const { code, out } = await hungStart(dir, "1"); // 1 min → 1.2 s here
+  assert.equal(code, 1, out);
+  assert.match(out, /did not finish starting within 1 min/);
+  assert.match(out, /Last lines from the server:[\s\S]*line 25/);
+  assert.doesNotMatch(out, /Last lines from the server:[\s\S]*\(line 5\)/, "only the last 20 lines");
+  assert.match(out, /Saving worlds/, "asked to stop and save (SIGTERM) before any kill");
+  assert.match(out, /--start-timeout/);
+  assert.doesNotMatch(out, /Starting it again/);
+  assert.match((await run(["status", dir])).out, /^Running:\s+no/m);
+});
+
+test("start timeout: a server that ignores the stop is ended after the grace period", { skip: WIN && "SIGTERM is already a hard kill on Windows" }, async () => {
+  const { dir } = await fakeServer();
+  await run(["init", dir, "--start-timeout", "1"]);
+  const { code, out } = await hungStart(dir, "hard");
+  assert.equal(code, 1, out);
+  assert.match(out, /ignores SIGTERM/);
+  assert.match(out, /did not stop by itself, so it was ended/);
+  const pid = Number(readFileSync(join(dir, "fake-java.pid"), "utf-8"));
+  assert.throws(() => process.kill(pid, 0), "the stuck Java is gone");
+});
+
+test("start timeout: a slow start under the limit is left alone; 0 = no limit; bad values are refused in words", async () => {
+  const { dir } = await fakeServer();
+  await run(["init", dir, "--start-timeout", "1"]);
+  const s = startBg(["start", dir], { FAKE_JAVA_SLOW_MS: "600", MC_LOCAL_START_MS_PER_S: "20" }); // ready at 0.6 s, limit 1.2 s
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    await sleep(1500); // past the limit: it must still run
+    assert.match((await run(["status", dir])).out, /^Running:\s+yes/m);
+    assert.doesNotMatch(s.out, /did not finish starting/);
+  } finally { await run(["stop", dir]); s.proc.kill(); }
+  assert.equal(await s.exited, 0, s.out);
+  await run(["init", dir, "--start-timeout", "0"]);
+  const off = startBg(["start", dir], { FAKE_JAVA_HANG: "1", MC_LOCAL_START_MS_PER_S: "1" }); // 10 min → 0.6 s if it were on
+  try {
+    await sleep(2000);
+    assert.doesNotMatch(off.out, /did not finish starting/);
+    assert.match((await run(["status", dir])).out, /^Running:\s+yes/m);
+  } finally { // it never got ready: end the fake Java itself, then mc-local exits on its own
+    try { process.kill(Number(readFileSync(join(dir, "fake-java.pid"), "utf-8")), "SIGKILL"); } catch {}
+    await Promise.race([off.exited, sleep(5000)]);
+    off.proc.kill("SIGKILL");
+  }
+  for (const bad of ["abc", "-5", "1.5", "99999"]) { // "=" form: a value starting with "-" is otherwise taken for an option
+    const b = await run(["init", dir, `--start-timeout=${bad}`]);
+    assert.notEqual(b.code, 0, bad);
+    assert.match(b.out + b.err, /--start-timeout must be a whole number/, bad);
+    assert.doesNotMatch(b.out + b.err, /RangeError|at .*\.mjs/, bad);
+  }
+  const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ ...cfg, start_timeout_min: "soon" }));
+  const st = await run(["status", dir]);
+  assert.match(st.out + st.err, /start_timeout_min[\s\S]*mc-local init --start-timeout/);
 });
 
 test("menu exits cleanly when its input closes", async () => {
