@@ -176,13 +176,19 @@ re-download).
   server runs (the program is downloaded once into `<folder>/tools`, checksum-verified). Anyone who has the address
   can try to join: keep `online-mode=true`, and for friends only type `whitelist on` and `whitelist add <name>`
   in the console. The address changes each start; `status` and the menu show the current one.
+- **When a download host is down**, mc-local uses the same file from its official second source, checked with
+  the same hash: Java from Adoptium's releases on GitHub when api.adoptium.net fails, vanilla's version files from
+  launchermeta.mojang.com and its jar from launcher.mojang.com when piston-meta / piston-data fail. It says which
+  host it switched to. Paper, Purpur, Fabric, Forge and NeoForge have no official second source, so there it says
+  plainly "<host> is not answering right now (HTTP 503). Nothing was changed; try again later." — never an
+  unofficial mirror.
 - `start` checks Java before booting: Minecraft 26.1+ needs **Java 25**, 1.20.5–1.21.x **Java 21**, 1.18–1.20.4
   **Java 17** — and tells you how to get it (`mc-local java`). It also refuses a port that's already taken.
 
 **Install stress test:** `npm run stress:install` runs every way a server gets installed 100 times each — all six
 types (Forge/NeoForge through a stand-in installer, including one killed half-way or failing), `latest` and exact versions, re-installs, the Java download, the menu's first run, `start` fetching Java —
 over hosts and connections that misbehave (drops, corrupt files, HTTP 500, web pages instead of jars, no
-connection, two installs at once, an install killed half-way). It uses stand-ins for the download hosts, so it is
+connection, one host down while its second source works, two installs at once, an install killed half-way). It uses stand-ins for the download hosts, so it is
 safe to loop.
 
 **Real stress test of the menu:** `npm run stress` sets up a real Paper server with the project's own `install` and
