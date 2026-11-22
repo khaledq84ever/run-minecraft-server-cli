@@ -87,7 +87,7 @@ Works the same on **Windows, macOS and Linux**. Download this repo (Code → Dow
   ──────────────────────────────────────────────────
   [1] Start server          [5] Install / change version
   [2] Stop server           [6] Back up / restore
-  [3] Restart server        [7] Settings (RAM, port, backups, sharing, crash restart)
+  [3] Restart server        [7] Settings (RAM, port, backups, sharing, restarts)
   [4] Send a command        [8] Get Java automatically
   [9] Open server folder    [P] Players (whitelist, operators)
   [M] Mods (turn on/off, remove)         ← only on a Fabric, Forge or NeoForge server
@@ -142,6 +142,8 @@ node mc-local.mjs status                # running? version, port, join addresses
 node mc-local.mjs stop                  # saves the world, waits for exit
 node mc-local.mjs menu                  # the interactive menu
 ```
+
+In the menu, **[7] Settings** asks the same at the end: answer **y** to "More settings" to set the start time limit, the freeze watch and the daily restart.
 
 **Newest by default:** a new folder is set up for the newest Minecraft (26.3 today), and the menu's first screen
 offers to install it — newest Paper plus **Java 25** — with one Enter. `start` also fetches the Java a server

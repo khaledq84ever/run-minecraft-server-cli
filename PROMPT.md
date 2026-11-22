@@ -16,7 +16,7 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
 - Double-click launchers that open the interactive menu: Minecraft-Server.bat (Windows),
   Minecraft-Server.command (macOS), minecraft-server.sh (Linux); the server lives in ./server.
   Menu: [1] Start [2] Stop [3] Restart [4] Send command [5] Install/change version [6] Backup/restore
-  [7] Settings (RAM, port, backups, sharing, crash restart) [8] Get Java [9] Open folder [P] Players (whitelist, ops)
+  [7] Settings (RAM, port, backups, sharing, restarts) [8] Get Java [9] Open folder [P] Players (whitelist, ops)
   [U] Update to the newest (backs up first) [L] Arabic/English [0] Exit; [M] Mods appears only on a
   Fabric/Forge/NeoForge server; [R] Repair settings appears only when
   mc-local.json is broken (the menu shows the problem and stays open; [R] or `mc-local init` keeps what can still be read and copies the old file to mc-local.json.bad-<time>).

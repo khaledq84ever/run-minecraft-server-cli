@@ -1536,7 +1536,7 @@ test("menu: shows status, changes settings, exits on 0", async () => {
   menu.stdout.on("data", (d) => (out += d));
   menu.stderr.on("data", (d) => (out += d));
   const exited = new Promise((ok) => menu.on("exit", ok));
-  menu.stdin.write("n\n7\n3072\n25599\n60\n5\n\n\n\n0\n"); // no first-run setup, then RAM, port, backup every, keep, share and crash restart (Enter = keep), Enter, exit
+  menu.stdin.write("n\n7\n3072\n25599\n60\n5\n\n\n\n\n0\n"); // no first-run setup, then RAM, port, backup every, keep, share, crash restart and more settings (Enter = keep), Enter, exit
   assert.equal(await exited, 0, out);
   assert.match(out, /MINECRAFT SERVER/);
   assert.match(out, /not installed — choose \[5\]/);
@@ -1691,7 +1691,7 @@ test("menu: broken settings are shown in the menu (it used to close); [7] fixes 
     menu.stdin.write("1\n"); // start with a bad setting: explained, the menu stays
     await waitFor(() => out, /Press Enter/);
     assert.match(out, /"ram_mb" must be/);
-    menu.stdin.write("\n7\n2048\n\n\n\n\n");
+    menu.stdin.write("\n7\n2048\n\n\n\n\n\n");
     await waitFor(() => out, /Press Enter[\s\S]*Press Enter/);
     assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).ram_mb, 2048);
     writeFileSync(join(dir, "mc-local.json"), '{ "ram_mb": 3072, "port": 2'); // cut off while the menu is open
@@ -1783,7 +1783,7 @@ test("menu [L]: Arabic menu — saved, shown in Arabic, answers نعم/لا, bac
     assert.match(out, /غير مثبّت — اختر \[5\]/);
     assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).lang, "ar");
     out = "";
-    menu.stdin.write("7\n\n\n\nنعم\n\n"); // [7]: keep RAM, port, backups; sharing: نعم = yes; keep crash restart
+    menu.stdin.write("7\n\n\n\nنعم\n\n\n"); // [7]: keep RAM, port, backups; sharing: نعم = yes; keep crash restart; no more
     await waitFor(() => out, /اضغط Enter للرجوع/);
     assert.match(out, /الذاكرة بالـ MB/);
     assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).share, true);
@@ -1830,11 +1830,11 @@ test("menu [6]/[7]: a wrong answer changes nothing (in [7] it used to turn shari
     assert.match(out, /Not a valid choice/);
     assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith("backup-")), [], "a typo made a backup");
     out = "";
-    menu.stdin.write("\n7\n\n\n\non\n\n");
+    menu.stdin.write("\n7\n\n\n\non\n\n\n");
     await waitFor(() => out, /Press Enter/);
     assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).share, true, "'on' turned sharing off");
     out = "";
-    menu.stdin.write("\n7\n\n\n\nmaybe\n\n");
+    menu.stdin.write("\n7\n\n\n\nmaybe\n\n\n");
     await waitFor(() => out, /Press Enter/);
     assert.match(out, /Sharing not changed/);
     assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).share, true, "'maybe' changed sharing");
@@ -1860,24 +1860,107 @@ test("menu [7]: 'restart after a crash' can be turned off and on; Enter or a wro
     out = "";
     menu.stdin.write("7\n\n\n\n\n"); // keep RAM, port, backups, sharing
     await waitFor(() => out, /Restart the server by itself after a crash\? \[Y\/n\]/); // default on
-    menu.stdin.write("n\n");
+    menu.stdin.write("n\n\n");
     await waitFor(() => out, /Press Enter/);
     assert.equal(autoRestart(), false, "'n' did not turn restart-after-crash off");
     out = "";
     menu.stdin.write("\n7\n\n\n\n\n");
     await waitFor(() => out, /after a crash\? \[y\/N\]/); // now shows off
-    menu.stdin.write("\n"); // Enter keeps it
+    menu.stdin.write("\n\n"); // Enter keeps it
     await waitFor(() => out, /Press Enter/);
     assert.equal(autoRestart(), false, "Enter changed restart-after-crash");
     out = "";
-    menu.stdin.write("\n7\n\n\n\n\nmaybe\n");
+    menu.stdin.write("\n7\n\n\n\n\nmaybe\n\n");
     await waitFor(() => out, /Press Enter/);
     assert.match(out, /Restart after a crash not changed/);
     assert.equal(autoRestart(), false, "'maybe' changed restart-after-crash");
     out = "";
-    menu.stdin.write("\n7\n\n\n\n\nنعم\n"); // Arabic yes works too
+    menu.stdin.write("\n7\n\n\n\n\nنعم\n\n"); // Arabic yes works too
     await waitFor(() => out, /Press Enter/);
     assert.equal(autoRestart(), true, "'نعم' did not turn restart-after-crash on");
+    menu.stdin.write("\n0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
+});
+
+test("menu [7] more settings: start time limit, freeze watch and daily restart are set, checked and turned off", async () => {
+  const dir = join(tmp(), "server");
+  mkdirSync(join(dir, "world"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), "data");
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  const cfg = () => JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  const more = async (answers) => { // keep RAM, port, backups, sharing, crash restart; then "more" = yes
+    out = "";
+    menu.stdin.write("7\n\n\n\n\n\n");
+    await waitFor(() => out, /More settings \(start time limit, freeze watch, daily restart\)\? \[y\/N\]/);
+    menu.stdin.write("y\n");
+    await waitFor(() => out, /never finishes starting/);
+    menu.stdin.write(answers.join("\n") + "\n");
+    await waitFor(() => out, /Press Enter/);
+  };
+  try {
+    await waitFor(() => out, /\[Y\/n\]/);
+    menu.stdin.write("n\n");
+    await waitFor(() => out, /Choose/);
+    await more(["15", "n", "4:30"]);
+    assert.equal(cfg().start_timeout_min, 15, out);
+    assert.equal(cfg().watchdog, false, out);
+    assert.equal(cfg().restart_daily, "04:30", out);
+    menu.stdin.write("\n");
+    await waitFor(() => out, /every day at 04:30/); // the menu header shows it
+    await waitFor(() => out, /Choose/);
+    await more(["", "", "25:00"]); // a wrong time: said in menu words, nothing changed
+    assert.match(out, /Daily restart time must be a time like 04:00/);
+    assert.doesNotMatch(out, /--restart-daily/);
+    assert.equal(cfg().restart_daily, "04:30");
+    menu.stdin.write("\n");
+    await waitFor(() => out, /Choose/);
+    await more(["lots", "", ""]);
+    assert.match(out, /Start time limit must be a whole number/);
+    assert.equal(cfg().start_timeout_min, 15);
+    menu.stdin.write("\n");
+    await waitFor(() => out, /Choose/);
+    await more(["0", "نعم", "off"]); // 0 = no limit, Arabic yes, off = no daily restart
+    assert.equal(cfg().start_timeout_min, 0);
+    assert.equal(cfg().watchdog, true);
+    assert.equal(cfg().restart_daily, undefined);
+    menu.stdin.write("\n");
+    await waitFor(() => out, /Choose/);
+    out = "";
+    menu.stdin.write("7\n\n\n\n\n\n\n"); // Enter on "more" skips it
+    await waitFor(() => out, /Press Enter|Choose/);
+    assert.doesNotMatch(out, /never finishes starting/);
+    menu.stdin.write("\n0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
+});
+
+test("menu [7] more settings in Arabic: the questions are in Arabic", async () => {
+  const dir = join(tmp(), "server");
+  mkdirSync(join(dir, "world"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), "data");
+  assert.equal((await run(["init", dir, "--lang", "ar"])).code, 0);
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /\[Y\/n\]/);
+    menu.stdin.write("n\n");
+    await waitFor(() => out, /اختر/);
+    out = "";
+    menu.stdin.write("7\n\n\n\n\n\nنعم\n");
+    await waitFor(() => out, /إعدادات أخرى/);
+    await waitFor(() => out, /لم يكتمل تشغيله/);
+    menu.stdin.write("12\nلا\n06:00\n");
+    await waitFor(() => out, /اضغط Enter|Press Enter/);
+    const c = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+    assert.deepEqual([c.start_timeout_min, c.watchdog, c.restart_daily], [12, false, "06:00"], out);
     menu.stdin.write("\n0\n");
     assert.equal(await exited, 0, out);
   } finally { menu.kill(); }

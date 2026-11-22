@@ -80,7 +80,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.18.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.18.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -248,7 +248,7 @@ function loadConfigForMenu(dir) {
 }
 
 /** What the menu calls each setting: someone using the menu never typed a --flag. */
-const MENU_NAMES = { ram: "RAM", port: "Port", "backup-every": "Automatic backup minutes", keep: "Backups to keep", "java version": "Java version" };
+const MENU_NAMES = { ram: "RAM", port: "Port", "backup-every": "Automatic backup minutes", keep: "Backups to keep", "start-timeout": "Start time limit", "java version": "Java version" };
 function positiveInt(name, value, max, min = 1) {
   const n = Number(value);
   if (!Number.isInteger(n) || n < min || n > max) {
@@ -281,7 +281,7 @@ function applyFlags(dir, cfg, flags) {
     const m = /^(\d{1,2}):(\d{2})$/.exec(flags["restart-daily"].trim());
     if (/^off$/i.test(flags["restart-daily"].trim())) delete cfg.restart_daily;
     else if (m && Number(m[1]) < 24 && Number(m[2]) < 60) cfg.restart_daily = `${m[1].padStart(2, "0")}:${m[2]}`;
-    else throw new Error("--restart-daily must be a time like 04:00 (24-hour), or off");
+    else throw new Error(`${hint("Daily restart time", "--restart-daily")} must be a time like 04:00 (24-hour), or off`);
     changed = true;
   }
   if (flags.watchdog !== undefined) {
@@ -2492,7 +2492,7 @@ const MENU_TEXT = {
     settingsBroken: "Settings: ✗",
     brokenFix: "           Fix it in [7] Settings, or [R] to reset all settings to the defaults.",
     m1: "Start server", m2: "Stop server", m3: "Restart server", m4: "Send a command",
-    m5: "Install / change version", m6: "Back up / restore", m7: "Settings (RAM, port, backups, sharing, crash restart)",
+    m5: "Install / change version", m6: "Back up / restore", m7: "Settings (RAM, port, backups, sharing, restarts)",
     m8: "Get Java automatically", m9: "Open server folder", mP: "Players (whitelist, operators)",
     mU: "Update to the newest Minecraft (backs up first)", m0: "Exit", mL: "العربية",
     mR: "Repair the settings (what can be read is kept; the old file too)",
@@ -2525,6 +2525,12 @@ const MENU_TEXT = {
     shareUnchanged: "  Sharing not changed — answer y or n.",
     restartAsk: (yn) => `  Restart the server by itself after a crash? [${yn}]: `,
     restartUnchanged: "  Restart after a crash not changed — answer y or n.",
+    moreAsk: "  More settings (start time limit, freeze watch, daily restart)? [y/N]: ",
+    timeoutAsk: (cur) => `  Stop a server that never finishes starting after N minutes, 0 = no limit [${cur}]: `,
+    watchAsk: (yn) => `  Restart a server that stops answering (frozen)? [${yn}]: `,
+    watchUnchanged: "  Freeze watch not changed — answer y or n.",
+    dailyAsk: (cur) => `  Restart every day at HH:MM (24-hour), off = never [${cur || "off"}]: `,
+    dailyAt: (at) => `  Restarts every day at ${at}`,
     javaVerAsk: (n) => `  Java version [${n}]: `,
     updateAsk: (t, v) => `  Update ${t} ${v} to the newest version? The worlds are backed up first. [Y/n] `,
     updateModsAsk: (t, v, n) => `  Update ${t} ${v} to the newest version? Your ${n} mod(s) are made for ${v}: if Minecraft changes, they are moved to\n  mods-before-${v}/ and you put new versions in mods/. The worlds are backed up first. [y/N] `,
@@ -2607,6 +2613,12 @@ const MENU_TEXT = {
     shareUnchanged: "  لم تتغير المشاركة — أجب بـ y أو n (أو نعم / لا).",
     restartAsk: (yn) => `  إعادة تشغيل الخادم تلقائياً بعد التعطل؟ [${yn}]: `,
     restartUnchanged: "  لم تتغير إعادة التشغيل بعد التعطل — أجب بـ y أو n (أو نعم / لا).",
+    moreAsk: "  إعدادات أخرى (مهلة بدء التشغيل، مراقبة التجمّد، إعادة تشغيل يومية)؟ [y/N]: ",
+    timeoutAsk: (cur) => `  إيقاف خادم لم يكتمل تشغيله بعد N دقيقة، 0 = بلا حد [${cur}]: `,
+    watchAsk: (yn) => `  إعادة تشغيل خادم توقف عن الاستجابة (متجمّد)؟ [${yn}]: `,
+    watchUnchanged: "  لم تتغير مراقبة التجمّد — أجب بـ y أو n (أو نعم / لا).",
+    dailyAsk: (cur) => `  إعادة التشغيل كل يوم الساعة HH:MM (نظام 24 ساعة)، off = أبداً [${cur || "off"}]: `,
+    dailyAt: (at) => `  يُعاد التشغيل كل يوم الساعة ${at}`,
     javaVerAsk: (n) => `  إصدار Java [${n}]: `,
     updateAsk: (t, v) => `  تحديث ${t} ${v} إلى أحدث إصدار؟ تُؤخذ نسخة احتياطية من العوالم أولاً. [Y/n] `,
     updateModsAsk: (t, v, n) => `  تحديث ${t} ${v} إلى أحدث إصدار؟ المودات (${n}) مصنوعة لـ ${v}: إن تغيّر إصدار ماينكرافت تُنقل إلى\n  mods-before-${v}/ وتضع نسخاً جديدة منها في mods/. تُؤخذ نسخة احتياطية من العوالم أولاً. [y/N] `,
@@ -2723,6 +2735,7 @@ async function menu(dir) {
       if (shared) console.log(`  ${t.friends} ${amber(shared)}${dim(t.anywhere)}`);
       else console.log(dim(cfg.share ? t.tunnelWait : t.shareOff));
     }
+    if (cfg.restart_daily && !broken) console.log(dim(t.dailyAt(cfg.restart_daily)));
     if (broken) {
       console.log(red(`  ${t.settingsBroken} ${broken}`));
       console.log(dim(t.brokenFix));
@@ -2817,6 +2830,15 @@ async function menu(dir) {
         else if (share) console.log(red(t.shareUnchanged));
         if (saidYes(restart) || saidNo(restart)) args.push("--auto-restart", saidYes(restart) ? "on" : "off");
         else if (restart) console.log(red(t.restartUnchanged));
+        if (saidYes(await askLine(t.moreAsk))) { // the self-healing settings, kept out of the everyday questions
+          const limit = await askLine(t.timeoutAsk(startTimeoutMin(cfg)));
+          const watch = await askLine(t.watchAsk(cfg.watchdog === false ? "y/N" : "Y/n"));
+          const daily = (await askLine(t.dailyAsk(cfg.restart_daily))).trim();
+          if (limit) args.push("--start-timeout", limit);
+          if (saidYes(watch) || saidNo(watch)) args.push("--watchdog", saidYes(watch) ? "on" : "off");
+          else if (watch) console.log(red(t.watchUnchanged));
+          if (daily) args.push("--restart-daily", saidNo(daily) || /^(off|إيقاف)$/i.test(daily) ? "off" : daily);
+        }
         if (ram) args.push("--ram", ram);
         if (port) args.push("--port", port);
         if (every) args.push("--backup-every", every);
