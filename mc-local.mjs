@@ -80,7 +80,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.18.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.18.2 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -315,6 +315,10 @@ const restartFile = (dir) => join(dir, ".mc-local.restart");
 const stoppingFile = (dir) => join(dir, ".mc-local.stopping");
 /** Written by `start` while an `update --when-empty` waits for everyone to leave: the version it goes to. */
 const pendingUpdateFile = (dir) => join(dir, ".mc-local.update");
+/** The version a running server waits to update to (update --when-empty), or null. */
+function pendingUpdate(dir) {
+  try { return readFileSync(pendingUpdateFile(dir), "utf-8").trim() || null; } catch { return null; } // none waiting
+}
 const RESTART_WAIT_S = [5, 30, 120];
 const MS_PER_S = Number(process.env.MC_LOCAL_RESTART_MS_PER_S) || 1000; // tests shorten the waits
 /** The start time limit's own clock, so tests that shorten the restart waits don't also shorten it. */
@@ -1460,8 +1464,7 @@ function serverStatus(dir) {
     : "N/A";
   console.log(`Directory: ${dir}`);
   console.log(`Running:   ${running ? "yes" : restartWaiter(dir) ? "no — it crashed and starts again in a moment (mc-local stop cancels)" : "no"}`);
-  let pending = null;
-  try { if (running) pending = readFileSync(pendingUpdateFile(dir), "utf-8").trim(); } catch {}
+  const pending = running ? pendingUpdate(dir) : null;
   if (pending) console.log(`Update:    to ${pending} waiting for everyone to leave (mc-local update --cancel)`);
   if (cfg.restart_daily) {
     const min = Math.ceil((nextDaily(cfg.restart_daily, clockNow()) - clockNow()) / 60_000);
@@ -2531,6 +2534,12 @@ const MENU_TEXT = {
     watchUnchanged: "  Freeze watch not changed — answer y or n.",
     dailyAsk: (cur) => `  Restart every day at HH:MM (24-hour), off = never [${cur || "off"}]: `,
     dailyAt: (at) => `  Restarts every day at ${at}`,
+    updateRunning: "\n  The server is running. Update it:",
+    updateEmpty: "Update when nobody is playing (players are told in chat; it saves, backs up, updates and starts again)",
+    updateStopNow: "Stop it now and update (players are disconnected)",
+    updateWaiting: (v) => `\n  An update to ${v} waits until nobody is playing.`,
+    updateCancelAsk: "  Cancel the waiting update? [y/N]: ",
+    updateWaitHeader: (v) => `  Update to ${v} waits until nobody is playing ([U] to cancel)`,
     javaVerAsk: (n) => `  Java version [${n}]: `,
     updateAsk: (t, v) => `  Update ${t} ${v} to the newest version? The worlds are backed up first. [Y/n] `,
     updateModsAsk: (t, v, n) => `  Update ${t} ${v} to the newest version? Your ${n} mod(s) are made for ${v}: if Minecraft changes, they are moved to\n  mods-before-${v}/ and you put new versions in mods/. The worlds are backed up first. [y/N] `,
@@ -2619,6 +2628,12 @@ const MENU_TEXT = {
     watchUnchanged: "  لم تتغير مراقبة التجمّد — أجب بـ y أو n (أو نعم / لا).",
     dailyAsk: (cur) => `  إعادة التشغيل كل يوم الساعة HH:MM (نظام 24 ساعة)، off = أبداً [${cur || "off"}]: `,
     dailyAt: (at) => `  يُعاد التشغيل كل يوم الساعة ${at}`,
+    updateRunning: "\n  الخادم يعمل. تحديثه:",
+    updateEmpty: "التحديث عندما لا يلعب أحد (يُبلَّغ اللاعبون في الدردشة؛ يحفظ وينسخ احتياطياً ويحدّث ثم يعيد التشغيل)",
+    updateStopNow: "إيقافه الآن ثم التحديث (يُفصل اللاعبون)",
+    updateWaiting: (v) => `\n  تحديث إلى ${v} ينتظر حتى لا يلعب أحد.`,
+    updateCancelAsk: "  إلغاء التحديث المنتظر؟ [y/N]: ",
+    updateWaitHeader: (v) => `  تحديث إلى ${v} ينتظر حتى لا يلعب أحد ([U] للإلغاء)`,
     javaVerAsk: (n) => `  إصدار Java [${n}]: `,
     updateAsk: (t, v) => `  تحديث ${t} ${v} إلى أحدث إصدار؟ تُؤخذ نسخة احتياطية من العوالم أولاً. [Y/n] `,
     updateModsAsk: (t, v, n) => `  تحديث ${t} ${v} إلى أحدث إصدار؟ المودات (${n}) مصنوعة لـ ${v}: إن تغيّر إصدار ماينكرافت تُنقل إلى\n  mods-before-${v}/ وتضع نسخاً جديدة منها في mods/. تُؤخذ نسخة احتياطية من العوالم أولاً. [y/N] `,
@@ -2736,6 +2751,8 @@ async function menu(dir) {
       else console.log(dim(cfg.share ? t.tunnelWait : t.shareOff));
     }
     if (cfg.restart_daily && !broken) console.log(dim(t.dailyAt(cfg.restart_daily)));
+    const waitingUpdate = running ? pendingUpdate(dir) : null;
+    if (waitingUpdate) console.log(amber(t.updateWaitHeader(waitingUpdate)));
     if (broken) {
       console.log(red(`  ${t.settingsBroken} ${broken}`));
       console.log(dim(t.brokenFix));
@@ -2854,16 +2871,35 @@ async function menu(dir) {
         break;
       }
       case "u": {
-        if (isRunning(dir)) { console.log(t.stopFirst); break; }
         if (!serverInstalled(dir, cfg)) { console.log(red(t.noServerShort)); break; }
-        const mods = modFiles(dir, cfg);
-        if (mods.length) { // they are for this Minecraft version; the update moves them aside (only if the version changes)
-          const ok = await askLine(t.updateModsAsk(cfg.type, cfg.version, mods.length));
-          if (saidYes(ok)) await run("update", "--force");
+        // Asked first, so a "no" changes nothing. Mods are for this Minecraft version: the update moves them aside.
+        // `picked`: the update was already chosen from a list, so only the mods warning is asked.
+        const confirm = async (picked = false) => {
+          const mods = modFiles(dir, cfg);
+          if (mods.length) return saidYes(await askLine(t.updateModsAsk(cfg.type, cfg.version, mods.length))) ? ["--force"] : null;
+          return picked || !saidNo(await askLine(t.updateAsk(cfg.type, cfg.version))) ? [] : null;
+        };
+        if (isRunning(dir)) {
+          const waiting = pendingUpdate(dir);
+          if (waiting) {
+            console.log(t.updateWaiting(waiting));
+            if (saidYes(await askLine(t.updateCancelAsk))) await run("update", "--cancel");
+            break;
+          }
+          console.log(t.updateRunning);
+          console.log(`  ${item(1, t.updateEmpty)}`);
+          console.log(`  ${item(2, t.updateStopNow)}   ${dim(t.back)}`);
+          const act = await askLine(t.choosePlain);
+          if (!act) continue;
+          if (act !== "1" && act !== "2") { console.log(red(t.invalid)); break; }
+          const extra = await confirm(true);
+          if (!extra) break;
+          if (act === "1") await run("update", "--when-empty", ...extra);
+          else if ((await run("stop")) === 0) await run("update", ...extra);
           break;
         }
-        const ok = await askLine(t.updateAsk(cfg.type, cfg.version));
-        if (!saidNo(ok)) await run("update");
+        const extra = await confirm();
+        if (extra) await run("update", ...extra);
         break;
       }
       case "m": {
