@@ -81,7 +81,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.19.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.19.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -396,6 +396,26 @@ function isServerProcess(pid, { cheapOnly = false } = {}) {
   return r.status === 0 ? /(^|\s)nogui(\s|$)/.test(r.stdout.trim()) : false;
 }
 
+/** Is this pid an mc-local run (the install that wrote the lock)? Its command line names mc-local.mjs (or the
+ *  `mc-local` command). false = another program now has that number; null = this OS won't say (Windows only
+ *  gives the image name: node.exe could be it). */
+function isMcLocalProcess(pid) {
+  const named = (args) => args.some((a) => /(^|[\\/])mc-local(\.mjs)?$/i.test(a));
+  if (process.platform === "linux") {
+    try { return named(readFileSync(`/proc/${pid}/cmdline`, "utf-8").split("\0")); }
+    catch (err) { return err.code === "ENOENT" ? false : null; }
+  }
+  if (IS_WIN) {
+    const r = spawnSync("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { encoding: "utf-8", windowsHide: true, timeout: 10_000 });
+    if (r.status !== 0 || !r.stdout) return null;
+    const name = r.stdout.match(/^"([^"]+)"/m)?.[1]?.toLowerCase();
+    return name ? (name === "node.exe" ? null : false) : false;
+  }
+  const r = spawnSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf-8", timeout: 10_000 });
+  if (r.error) return null;
+  return r.status === 0 ? /(^|[\s/])mc-local(\.mjs)?(\s|$)/i.test(r.stdout.trim()) : false;
+}
+
 function isRunning(dir) {
   const pid = readPid(dir);
   if (pid === null) return false;
@@ -635,8 +655,14 @@ async function withInstallLock(dir, fn) {
       await sleep(100);
       continue;
     }
+    // Alive only if that process is still an mc-local run: a lock written before this boot (power cut) or one
+    // whose number now belongs to another program would otherwise block every install for good.
     let alive = false;
-    if (pid > 0 && pid !== process.pid) try { process.kill(pid, 0); alive = true; } catch (e) { alive = e.code === "EPERM"; }
+    const beforeBoot = mtimeMs < Date.now() - uptime() * 1000 - 600_000; // 10 min margin: a clock that jumps after boot
+    if (pid > 0 && pid !== process.pid && !beforeBoot) {
+      try { process.kill(pid, 0); alive = true; } catch (e) { alive = e.code === "EPERM"; }
+      if (alive && isMcLocalProcess(pid) === false) alive = false;
+    }
     if (alive || ++takeovers > 3) throw new Error(`Another install is already running in this folder (pid ${pid}). Wait for it to finish, then try again.`);
     // Stale. Remove it only if it is still the same file: another install may have just replaced it with its own.
     try { if (readFileSync(lock, "utf-8").trim() === text) unlinkSync(lock); } catch {}
