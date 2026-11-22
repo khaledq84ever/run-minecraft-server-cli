@@ -72,6 +72,29 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   with Fabric API: 42 mods loaded on, 4 off); off/on renames, remove deletes (the menu asks [y/N] first). A mod is
   picked by its list number or a name that is in mods/, so a typed path can't reach another file. Changes are refused
   while the server runs (it loads mods at start; Windows locks the files). Paper/Purpur/vanilla get "use plugins/".
+- Self-healing, all inside `start` (each also in the menu: [7] Settings → "More settings"):
+  - crash auto-restart (5 s / 30 s / 2 min, gives up after 3 in 10 min; `--auto-restart on|off`); crashCause() turns
+    the log + crash report into plain advice;
+  - `--start-timeout <min>` (default 10, Forge/NeoForge 20, 0 = none): a server that never prints "Done (" is stopped
+    the saving way and the likely cause is named;
+  - `--watchdog on|off` (default on): quiet 2 min → `list`; silent 5 min → thread dump in logs/hang-*.txt, ended,
+    started again;
+  - `--restart-daily HH:MM|off`: chat warnings 5 min / 1 min / 10 s before, saving stop, start again; a time missed
+    (still starting, computer asleep) is skipped, never a restart nobody was warned of;
+  - `update --when-empty` (menu [U] while running): nobody is kicked; players are told in chat; once nobody was on
+    for a minute it saves, updates (backup first) and starts again in the same window; `update --cancel` drops it.
+    The waiting version is in .mc-local.update while the server runs.
+- State files that can't be deleted (Windows antivirus lock, read-only folder) are emptied instead; every reader
+  treats an empty file as none, so a cancelled update or a finished run is never shown as still there.
+- Damaged mc-local.json (cut off, bad hand edit): `init` or menu [R] repairs it, keeping what can be read; the old
+  file is copied to mc-local.json.bad-<time>. `--motd` sets the server-list name (asked at first run, neutral default).
+- Works without internet once installed: start/stop/status/command/backup/restore/menu make no network call;
+  sharing waits for the internet and opens the tunnel when it is back.
+- Install lock (.mc-local.install) counts only if written since this boot AND its pid is an mc-local run, so a lock
+  left by a killed install never blocks for good.
+- Download fallback: Java from Adoptium's GitHub releases when api.adoptium.net fails; vanilla from
+  launchermeta/launcher.mojang.com when piston-meta/piston-data fail (same hash, the switch is said). Other hosts
+  have no official second source: a plain "<host> is not answering right now" — never an unofficial mirror.
 - Arabic menu: every menu word is in MENU_TEXT (en, ar); yes/no also accepts نعم/لا; commands' own messages stay
   English. Opt-in because the Windows console / Windows Terminal don't lay out right-to-left text (unverified there).
 
@@ -79,7 +102,7 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
 - npm test — offline: fake Java (fake-java.cjs), mock CraftHost API, a --import fetch preload (flaky-fetch.mjs)
   that simulates broken downloads, Windows-only .bat tests.
 - npm run test:live — real downloads + real Paper boot (RUN_NETWORK_TESTS=1, RUN_BOOT_TEST=1, RUN_JAVA_DOWNLOAD_TEST=1).
-- npm run stress:install — offline install stress: 94 scenarios x100 over stand-in download hosts
+- npm run stress:install — offline install stress: every install scenario x100 over stand-in download hosts
   (tests/helpers/mock-hosts.mjs, MOCK_FAULT modes). Never loop real downloads.
 - npm run stress — REAL menu stress: every menu command x100 against a real Paper server set up with the project's
   own install + java; on Windows the menu is opened through Minecraft-Server.bat.

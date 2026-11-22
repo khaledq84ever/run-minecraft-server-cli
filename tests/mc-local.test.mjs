@@ -2396,6 +2396,23 @@ test("update --when-empty: waits while players are on (told in chat), then saves
   assert.equal(await s.exited, 0, s.out);
 });
 
+test("update --cancel: a cancelled update is not shown as waiting even when its file can't be deleted", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async () => {
+  const dir = await oldPaper();
+  const s = startForUpdate(dir);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    await run(["command", "--dir", dir, "players", "1"]);
+    assert.equal((await mocked(["update", "--when-empty", "--dir", dir])).code, 0);
+    assert.match((await run(["status", dir])).out, /Update: +to 26\.3 waiting/);
+    chmodSync(dir, 0o555); // the folder refuses deletes (Windows: the file is held open by an antivirus)
+    let r;
+    try { r = await run(["update", "--cancel", "--dir", dir]); } finally { chmodSync(dir, 0o755); }
+    assert.match(r.out, /The waiting update is cancelled/);
+    assert.doesNotMatch((await run(["status", dir])).out, /Update: +to/, "status must not show a cancelled update");
+  } finally { await run(["stop", dir]); killFake(dir); s.proc.kill(); }
+  assert.equal(await s.exited, 0, s.out);
+});
+
 test("update --when-empty: --cancel drops it; nothing to do or mods refuse at once; with the server stopped it updates now", async () => {
   const dir = await oldPaper();
   const s = startForUpdate(dir);

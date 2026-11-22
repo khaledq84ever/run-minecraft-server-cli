@@ -147,6 +147,12 @@ In the menu, **[7] Settings** asks the same at the end: answer **y** to "More se
 
 While the server runs, **[U]** offers **[1] Update when nobody is playing** (the same as `update --when-empty`) or **[2] Stop it now and update**; a waiting update shows at the top of the menu, and [U] cancels it.
 
+**بالعربية — السيرفر يصلح نفسه:** أثناء التشغيل (`start`) يعيد mc-local تشغيل السيرفر بعد الانهيار ويشرح السبب
+(`--auto-restart`)، ويوقف سيرفراً لا يكتمل تشغيله بعد مهلة مع حفظ العالم (`--start-timeout`)، ويراقب السيرفر
+المتجمّد ويعيد تشغيله (`--watchdog`)، ويعيد التشغيل يومياً في ساعة تختارها مع تنبيه اللاعبين في الدردشة
+(`--restart-daily 04:00`)، ويحدّث عندما لا يلعب أحد دون طرد أي لاعب (`update --when-empty`، والإلغاء بـ `--cancel`).
+كل ذلك متاح من القائمة أيضاً: **[7]** الإعدادات ← "إعدادات أخرى"، و **[U]** أثناء التشغيل.
+
 **Newest by default:** a new folder is set up for the newest Minecraft (26.3 today), and the menu's first screen
 offers to install it — newest Paper plus **Java 25** — with one Enter. `start` also fetches the Java a server
 needs by itself (into `<folder>/java`) when none is set up; a Java you chose with `--java` is never swapped.
