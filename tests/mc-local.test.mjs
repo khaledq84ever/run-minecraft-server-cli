@@ -2180,6 +2180,94 @@ test("update --when-empty: --cancel drops it; nothing to do or mods refuse at on
   assert.match(again.out, /already the newest/);
 });
 
+test("menu [U] while it runs: update when nobody is playing, see it waiting, cancel it, or stop now and update", async () => {
+  const dir = await oldPaper();
+  const s = startForUpdate(dir);
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, MOCK_FAULT: "", MC_LOCAL_RETRY_MS: "5", NODE_OPTIONS: `--import=${pathToFileURL(MOCK).href}` } });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  const version = () => JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).version;
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    await run(["command", "--dir", dir, "players", "2"]);
+    await waitFor(() => out, /Choose/);
+    out = "";
+    menu.stdin.write("u\n");
+    await waitFor(() => out, /\[1\] Update when nobody is playing/);
+    assert.match(out, /\[2\] Stop it now and update/);
+    menu.stdin.write("1\n");
+    await waitFor(() => out, /as soon as nobody is playing/);
+    await waitFor(() => out, /Press Enter/);
+    assert.match((await run(["status", dir])).out, /^Update:\s+to 26\.3 waiting/m);
+    out = "";
+    menu.stdin.write("\n");
+    await waitFor(() => out, /Update to 26\.3 waits until nobody is playing/); // the header says so
+    await waitFor(() => out, /Choose/);
+    out = "";
+    menu.stdin.write("u\n");
+    await waitFor(() => out, /Cancel the waiting update\? \[y\/N\]/);
+    menu.stdin.write("y\n");
+    await waitFor(() => out, /The waiting update is cancelled/);
+    await waitFor(() => out, /Press Enter/);
+    assert.doesNotMatch((await run(["status", dir])).out, /^Update:/m);
+    out = "";
+    menu.stdin.write("\nu\n");
+    await waitFor(() => out, /\[2\] Stop it now and update/);
+    menu.stdin.write("x\n"); // a wrong choice changes nothing
+    await waitFor(() => out, /Not a valid choice/);
+    await waitFor(() => out, /Press Enter/);
+    out = "";
+    menu.stdin.write("\nu\n");
+    await waitFor(() => out, /\[2\] Stop it now and update/);
+    menu.stdin.write("2\n"); // picking it is the yes: no second question
+    await waitFor(() => out, /Updated paper 1\.21\.1 → 26\.3/, 30_000);
+    await waitFor(() => out, /Press Enter/);
+    assert.equal(version(), "26.3");
+    assert.equal(readdirSync(dir).filter((f) => /^backup-.*\.zip$/.test(f)).length, 1, "backed up first");
+    assert.match((await run(["status", dir])).out, /^Running:\s+no/m);
+    menu.stdin.write("\n0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); await run(["stop", dir]); killFake(dir); s.proc.kill(); }
+});
+
+test("menu [U] while it runs, with mods: warned first; Enter = no, y waits for everyone to leave (mods moved later)", async () => {
+  const dir = await oldPaper();
+  mkdirSync(join(dir, "mods"));
+  writeFileSync(join(dir, "mods", "old-mod.jar"), "x");
+  const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ ...cfg, type: "fabric" })); // mods count on fabric
+  const s = startForUpdate(dir);
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, MOCK_FAULT: "", MC_LOCAL_RETRY_MS: "5", NODE_OPTIONS: `--import=${pathToFileURL(MOCK).href}` } });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    await waitFor(() => out, /Choose/);
+    out = "";
+    menu.stdin.write("u\n1\n");
+    await waitFor(() => out, /Your 1 mod\(s\) are made for 1\.21\.1/);
+    menu.stdin.write("\n"); // Enter = no
+    await waitFor(() => out, /Press Enter/);
+    assert.doesNotMatch((await run(["status", dir])).out, /^Update:/m, "Enter planned an update");
+    out = "";
+    menu.stdin.write("\nu\n1\n");
+    await waitFor(() => out, /Your 1 mod\(s\)/);
+    menu.stdin.write("y\n");
+    await waitFor(() => out, /as soon as nobody is playing/);
+    await waitFor(() => out, /Press Enter/);
+    assert.match((await run(["status", dir])).out, /^Update:\s+to 26\.3 waiting/m);
+    assert.ok(existsSync(join(dir, "mods", "old-mod.jar")), "mods moved before anyone left");
+    menu.stdin.write("\n0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); await run(["update", "--cancel", "--dir", dir]); await run(["stop", dir]); killFake(dir); s.proc.kill(); }
+});
+
 /** The local "HH:MM" a few minutes ahead, and an MC_LOCAL_CLOCK that starts mc-local's clock `before` ms ahead of
  *  that time and runs it `speed` times faster (60: one minute a second). */
 function dailyClock(before, speed = 60) {

@@ -145,6 +145,8 @@ node mc-local.mjs menu                  # the interactive menu
 
 In the menu, **[7] Settings** asks the same at the end: answer **y** to "More settings" to set the start time limit, the freeze watch and the daily restart.
 
+While the server runs, **[U]** offers **[1] Update when nobody is playing** (the same as `update --when-empty`) or **[2] Stop it now and update**; a waiting update shows at the top of the menu, and [U] cancels it.
+
 **Newest by default:** a new folder is set up for the newest Minecraft (26.3 today), and the menu's first screen
 offers to install it — newest Paper plus **Java 25** — with one Enter. `start` also fetches the Java a server
 needs by itself (into `<folder>/java`) when none is set up; a Java you chose with `--java` is never swapped.
