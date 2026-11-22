@@ -202,6 +202,7 @@ async function settingsOnce(ctx) {
     if (every > 0) { await waitFor(m.since(i), /Keep how many/, 10_000); m.send(String(keep)); }
     await waitFor(m.since(i), /Let friends anywhere join/, 10_000); m.send("");
     await waitFor(m.since(i), /after a crash\?/, 10_000); m.send("");
+    await waitFor(m.since(i), /More settings/, 10_000); m.send("");
     await waitFor(m.since(i), /Press Enter/, 30_000);
     i = m.mark(); m.send(""); await m.prompt(i);
     const cfg = JSON.parse(readFileSync(join(ctx.dir, "mc-local.json"), "utf-8"));
@@ -215,6 +216,7 @@ async function settingsOnce(ctx) {
     await waitFor(m.since(i), /Automatic backup every/, 10_000); m.send("");
     await waitFor(m.since(i), /Let friends anywhere join/, 10_000); m.send("");
     await waitFor(m.since(i), /after a crash\?/, 10_000); m.send("");
+    await waitFor(m.since(i), /More settings/, 10_000); m.send("");
     await waitFor(m.since(i), /Press Enter/, 30_000);
     if (!/must be a whole number/.test(m.since(i)())) throw new Error("invalid settings not rejected:\n" + m.since(i)());
     const cfg2 = JSON.parse(readFileSync(join(ctx.dir, "mc-local.json"), "utf-8"));
