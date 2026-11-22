@@ -1063,6 +1063,100 @@ test("--share on: an address left behind by a killed run is not shown as the cur
   assert.equal(await s.exited, 0);
 });
 
+const NO_NET = fileURLToPath(new URL("./helpers/no-network.mjs", import.meta.url));
+/** Env for a run with no internet; every network attempt is written to `log`. */
+const noNet = (log, extra = {}) => ({ ...process.env, MC_LOCAL_RETRY_MS: "5", NODE_OPTIONS: `--import=${pathToFileURL(NO_NET).href}`, NO_NET_LOG: log, ...extra });
+const netCalls = (log) => (existsSync(log) ? readFileSync(log, "utf-8").trim() : "");
+
+test("offline: with the server and its Java here, start, status, command, backup, stop, restore and the menu make no network call", async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "world"));
+  writeFileSync(join(dir, "world", "level.dat"), "data");
+  const log = join(dir, "net.log");
+  const env = noNet(log);
+  const s = startBg(["start", dir], env);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    assert.match((await run(["status", dir], { env })).out, /^Running:\s+yes/m);
+    assert.equal((await run(["command", "--dir", dir, "say", "hi"], { env })).code, 0);
+    assert.match((await run(["backup", dir], { env })).out, /Backup saved/);
+    assert.equal((await run(["stop", dir], { env })).code, 0);
+    assert.equal(await s.exited, 0, s.out);
+  } finally { killFake(dir); s.proc.kill(); }
+  const r = await run(["restore", "--dir", dir], { env });
+  assert.equal(r.code, 0, r.out + r.err);
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"], env });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /Choose/);
+    menu.stdin.write("0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
+  assert.equal(netCalls(log), "", "a network call was made");
+  // the control: a command that does need the internet is caught by the same preload
+  const u = await run(["update", dir], { env });
+  assert.equal(u.code, 1);
+  assert.match(netCalls(log), /^\d+ fetch https:\/\//);
+  assert.match(u.err, /No internet/, u.err);
+});
+
+test("offline + --share on: no tunnel program and no internet — said in words, the server still starts, LAN still works", { skip: WIN && "uses the Unix fake Java" }, async () => {
+  const { dir } = await fakeServer();
+  await run(["init", dir, "--share", "on"]);
+  const log = join(dir, "net.log");
+  const s = startBg(["start", dir], noNet(log));
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    await waitFor(() => s.out, /No internet/);
+    assert.match(s.out, /No internet: friends anywhere can't join through the tunnel until it is back\. Friends on your Wi-Fi\/LAN still can/);
+    assert.doesNotMatch(s.out, /ENOTFOUND|fetch failed|https:\/\//, "raw network error shown");
+    assert.match((await run(["status", dir], { env: noNet(log) })).out, /^Running:\s+yes/m);
+  } finally { await run(["stop", dir]); killFake(dir); s.proc.kill(); }
+  assert.equal(await s.exited, 0, s.out);
+});
+
+test("offline + --share on: when the internet is back the tunnel opens by itself", { skip: WIN && "the stand-in tunnel program is a shell script" }, async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "tools"));
+  const backFile = join(dir, "internet-back");
+  const bore = join(dir, "tools", "bore"); // fails like bore with no connection until the internet is "back"
+  writeFileSync(bore, `#!/bin/sh\nif [ -e "${backFile}" ]; then echo "INFO bore_cli::client: listening at bore.pub:40404"; exec sleep 300; fi\necho "Error: could not connect to bore.pub:7835" >&2\nexit 1\n`);
+  chmodSync(bore, 0o755);
+  await run(["init", dir, "--share", "on"]);
+  const s = startBg(["start", dir], noNet(join(dir, "net.log"), { MC_LOCAL_SHARE_RETRY_MS: "200", NO_NET_BACK: backFile }));
+  try {
+    await waitFor(() => s.out, /No internet/);
+    assert.doesNotMatch(s.out, /Friends anywhere can join/);
+    writeFileSync(backFile, "");
+    await waitFor(() => s.out, /The internet is back: opening the tunnel/, 5000);
+    await waitFor(() => s.out, /Friends anywhere can join:\s+bore\.pub:40404/, 5000);
+    assert.match((await run(["status", dir])).out, /Internet:\s+bore\.pub:40404/);
+  } finally { await run(["stop", dir]); killFake(dir); s.proc.kill(); }
+  assert.equal(await s.exited, 0, s.out);
+});
+
+test("offline + --share on: the tunnel can't reach bore.pub — said once in words, not five reconnect lines", { skip: WIN && "the stand-in tunnel program is a shell script" }, async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "tools"));
+  const bore = join(dir, "tools", "bore"); // what bore prints with no connection, then it gives up
+  writeFileSync(bore, `#!/bin/sh\necho "Error: could not connect to bore.pub:7835" >&2\necho "Caused by: failed to lookup address information" >&2\nexit 1\n`);
+  chmodSync(bore, 0o755);
+  await run(["init", dir, "--share", "on"]);
+  const log = join(dir, "net.log");
+  const s = startBg(["start", dir], noNet(log, { MC_LOCAL_SHARE_RETRY_MS: "200" }));
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    await waitFor(() => s.out, /No internet/);
+    await sleep(1500); // several offline checks
+    assert.equal(s.out.match(/No internet/g).length, 1, s.out);
+    assert.doesNotMatch(s.out, /reconnecting \(\d\/5\)|keeps dropping/, s.out);
+  } finally { await run(["stop", dir]); killFake(dir); s.proc.kill(); }
+  assert.equal(await s.exited, 0, s.out);
+});
+
 test("a hand-edited mc-local.json with a wrong value is named with its fix, not a raw error", async () => {
   const cases = [
     ['{"port":"abc"}', /"port" must be a whole number between 1 and 65535, but it is "abc".*init --port/],
