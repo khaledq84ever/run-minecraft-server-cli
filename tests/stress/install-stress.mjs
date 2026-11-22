@@ -321,11 +321,16 @@ scenarios["folder that can't be written → clear error"] = async () => {
 };
 scenarios["install while the server runs → refused"] = async () => {
   const { dir, untouched } = await withOldServer();
-  writeFileSync(join(dir, ".mc-local.pid"), String(process.pid));
-  const r = await run(["install", "paper", "latest", "--dir", dir]);
-  invariants(dir, r);
-  check(r.code === 1 && /Stop the server first/.test(r.err), r.all);
-  untouched();
+  // A live process that looks like a server (its command line ends in "nogui"): since v1.12.4 mc-local does not
+  // trust a pid file naming any other program, so this runner's own pid no longer counts as a running server.
+  const server = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "nogui"], { stdio: "ignore" });
+  try {
+    writeFileSync(join(dir, ".mc-local.pid"), String(server.pid));
+    const r = await run(["install", "paper", "latest", "--dir", dir]);
+    invariants(dir, r);
+    check(r.code === 1 && /Stop the server first/.test(r.err), r.all);
+    untouched();
+  } finally { server.kill(); }
 };
 
 // ---- Java
