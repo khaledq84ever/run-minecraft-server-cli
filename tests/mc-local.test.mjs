@@ -729,12 +729,42 @@ test("install: something that is not a jar never replaces server.jar (fabric pub
   }
 });
 
+/** A live process that looks like an mc-local run (its command line names mc-local.mjs), as an install holding the lock. */
+function installerLike() {
+  const p = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", join(tmp(), "mc-local.mjs"), "install"], { stdio: "ignore" });
+  p.unref();
+  process.on("exit", () => p.kill());
+  return p;
+}
+
+test("install lock: a pid that now belongs to another program, or a lock from before this boot, is stale — never a permanent block", { skip: WIN && "reads /proc or ps; Windows only knows the image name" }, async () => {
+  const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }); // alive, not mc-local
+  try {
+    const dir = tmp();
+    writeFileSync(join(dir, ".mc-local.install"), String(other.pid)); // the killed install's number, given to another program
+    const r = await mocked(["install", "paper", "latest", "--dir", dir]);
+    assert.equal(r.code, 0, r.out + r.err);
+    assert.equal(existsSync(join(dir, ".mc-local.install")), false);
+  } finally { other.kill(); }
+  const installer = installerLike();
+  try {
+    const dir = tmp(); // written before the last boot (power cut): whatever has that number now, it is not that install
+    writeFileSync(join(dir, ".mc-local.install"), String(installer.pid));
+    const old = new Date(Date.now() - uptime() * 1000 - 3_600_000);
+    utimesSync(join(dir, ".mc-local.install"), old, old);
+    const r = await mocked(["install", "paper", "latest", "--dir", dir]);
+    assert.equal(r.code, 0, r.out + r.err);
+  } finally { installer.kill(); }
+});
+
 test("install: a second install in the same folder waits its turn; a dead one's lock and part file are cleared", async () => {
   const dir = tmp();
-  writeFileSync(join(dir, ".mc-local.install"), String(process.pid)); // "another install", alive
+  const installer = installerLike();
+  writeFileSync(join(dir, ".mc-local.install"), String(installer.pid)); // another install, alive
   const busy = await mocked(["install", "paper", "latest", "--dir", dir]);
   assert.equal(busy.code, 1);
   assert.match(busy.err, /Another install is already running in this folder/);
+  installer.kill();
   writeFileSync(join(dir, ".mc-local.install"), "2147483646"); // its process is gone
   writeFileSync(join(dir, "server.jar.part"), "half a download");
   const r = await mocked(["install", "paper", "latest", "--dir", dir]);
