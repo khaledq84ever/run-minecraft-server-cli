@@ -81,7 +81,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.20.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.20.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -241,7 +241,7 @@ function saveConfig(dir, cfg) {
 function loadConfigForMenu(dir) {
   try { return { cfg: loadConfig(dir, [], { menu: true }), broken: null }; } catch (err) {
     let saved = {};
-    try { const s = JSON.parse(readConfigText(join(dir, "mc-local.json"))); if (s && typeof s === "object" && !Array.isArray(s)) saved = s; } catch {}
+    try { const s = JSON.parse(readConfigText(join(dir, "mc-local.json"))); if (s && typeof s === "object" && !Array.isArray(s)) saved = s; } catch {} // unreadable or not JSON: all defaults, err.message says why
     const cfg = { ...DEFAULT_CONFIG, ...saved };
     for (const [key, [ok]] of Object.entries(CONFIG_RULES)) if (!ok(cfg[key])) cfg[key] = DEFAULT_CONFIG[key];
     return { cfg, broken: err.message };
@@ -371,8 +371,18 @@ function readPid(dir) {
   return Number.isInteger(pid) && pid > 0 ? pid : null;
 }
 
+/** Removes a state file. One that can't be deleted (a folder that refuses deletes, or on Windows a file an
+ *  antivirus holds open) is emptied instead: every reader treats an empty file as none, so a cancelled update
+ *  or a finished run is never shown as still there. Already gone is the goal, not an error. */
+function forgetFile(f) {
+  try { unlinkSync(f); } catch (err) {
+    if (err.code === "ENOENT") return;
+    try { writeFileSync(f, ""); } catch { console.error(`[mc-local] Could not remove ${f} — delete it by hand if a stopped server still shows as running or updating.`); }
+  }
+}
+
 function clearState(dir) {
-  for (const f of [pidFile(dir), controlFile(dir), pendingUpdateFile(dir)]) try { unlinkSync(f); } catch {}
+  for (const f of [pidFile(dir), controlFile(dir), pendingUpdateFile(dir)]) forgetFile(f);
 }
 
 /** Is this pid still the server mc-local started? Its command line ends in "nogui" (every server mc-local starts
@@ -1292,7 +1302,7 @@ async function startServer(dir, flags, crashes = []) {
     if (msg.op === "update-cancel") {
       if (!pendingUpdate) return "NONE";
       pendingUpdate = null;
-      try { unlinkSync(pendingUpdateFile(dir)); } catch {}
+      forgetFile(pendingUpdateFile(dir));
       tell("The update is cancelled. Keep playing!");
       console.log("[mc-local] The waiting update is cancelled.");
       return "OK";
