@@ -213,3 +213,36 @@ require("readline").createInterface({ input: process.stdin }).on("line", (l) => 
   assert.equal(await exited, 0, out.slice(-2000));
   assert.equal(existsSync(join(dir, ".mc-local.share")), false, "address forgotten when the server stops");
 });
+
+// v1.20.0: the official second sources mc-local falls back to must keep serving the same files as the first ones.
+const live = async (url) => {
+  for (let attempt = 1; ; attempt++) {
+    try { return await fetch(url, { headers: { "User-Agent": "run-minecraft-server-cli-ci" } }); }
+    catch (err) { if (attempt === 3) throw err; await new Promise((r) => setTimeout(r, 2000 * attempt)); }
+  }
+};
+
+test("Mojang's second hosts: launchermeta serves the same manifest and version file, launcher.mojang.com the same jar", { skip: !NET && "set RUN_NETWORK_TESTS=1" }, async () => {
+  const [a, b] = await Promise.all(["piston-meta", "launchermeta"].map(async (h) => (await live(`https://${h}.mojang.com/mc/game/version_manifest_v2.json`)).json()));
+  assert.equal(b.latest.release, a.latest.release);
+  const ver = a.versions.find((v) => v.id === a.latest.release);
+  const viaOther = await live(ver.url.replace("piston-meta.mojang.com", "launchermeta.mojang.com"));
+  assert.equal(viaOther.status, 200);
+  const pkg = await viaOther.json();
+  assert.match(pkg.downloads.server.url, /^https:\/\/piston-data\.mojang\.com\/v1\/objects\/[0-9a-f]{40}\/server\.jar$/);
+  const jar = await live(`https://launcher.mojang.com/v1/objects/${pkg.downloads.server.sha1}/server.jar`);
+  assert.equal(jar.status, 200);
+  await jar.body.cancel();
+});
+
+test("Adoptium's GitHub releases: the newest JRE for linux x64 has the same sha256 as Adoptium's API", { skip: !NET && "set RUN_NETWORK_TESTS=1" }, async () => {
+  const api = await (await live("https://api.adoptium.net/v3/assets/feature_releases/25/ga?os=linux&architecture=x64&image_type=jre&jvm_impl=hotspot&vendor=eclipse&page_size=1&sort_order=DESC")).json();
+  const res = await live("https://api.github.com/repos/adoptium/temurin25-binaries/releases/latest");
+  if (res.status === 403) return; // GitHub's 60-an-hour limit for shared CI addresses: not a change on Adoptium's side
+  const rel = await res.json();
+  const asset = rel.assets.find((x) => /^OpenJDK25U-jre_x64_linux_hotspot_.*\.tar\.gz$/.test(x.name));
+  assert.ok(asset, "no linux x64 JRE .tar.gz in the newest temurin25 release");
+  const sum = (await (await live(`${asset.browser_download_url}.sha256.txt`)).text()).trim().split(/\s/)[0];
+  assert.equal(rel.tag_name, api[0].release_name, "GitHub's newest release is the one the API names");
+  assert.equal(sum, api[0].binaries[0].package.checksum);
+});

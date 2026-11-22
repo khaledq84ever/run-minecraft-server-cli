@@ -256,6 +256,35 @@ scenarios["fabric: download arrives as garbage → refused"] = async () => {
   untouched();
 };
 
+// v1.20.0: a failing host with an official second source (Mojang's two metadata hosts and two jar URLs, Adoptium's
+// API and its GitHub releases) still installs; a host without one says so in plain words and changes nothing.
+for (const [fault, other] of [["down:piston-meta.mojang.com", "launchermeta.mojang.com"], ["down:piston-data.mojang.com", "launcher.mojang.com"],
+  ["garbage:piston-meta.mojang.com", "launchermeta.mojang.com"]]) {
+  scenarios[`vanilla: ${fault} → ${other}, same jar`] = async () => {
+    const { dir } = await withOldServer("vanilla");
+    const r = await run(["install", "vanilla", "latest", "--dir", dir], { fault });
+    invariants(dir, r);
+    check(r.code === 0 && r.err.includes(`using ${other} instead`), r.all);
+    installed(dir, "vanilla", LATEST);
+  };
+}
+scenarios["vanilla: every Mojang host down → plain words, old server kept"] = async () => {
+  const { dir, untouched } = await withOldServer("vanilla");
+  const r = await run(["install", "vanilla", "latest", "--dir", dir], { fault: "down:piston-meta.mojang.com,launchermeta.mojang.com" });
+  invariants(dir, r);
+  check(r.code === 1 && /is not answering right now \(HTTP 503\)\. Nothing was changed; try again later\./.test(r.err), r.all);
+  untouched();
+};
+for (const [type, host] of [["paper", "fill.papermc.io"], ["purpur", "api.purpurmc.org"], ["fabric", "meta.fabricmc.net"]]) {
+  scenarios[`${type}: ${host} down → plain words, old server kept`] = async () => {
+    const { dir, untouched } = await withOldServer(type);
+    const r = await run(["install", type, "latest", "--dir", dir, "--force"], { fault: `down:${host}` });
+    invariants(dir, r);
+    check(r.code === 1 && r.err.includes(`${host} is not answering right now (HTTP 503). Nothing was changed; try again later.`), r.all);
+    untouched();
+  };
+}
+
 scenarios["different installs at once in one folder → jar and settings still match"] = async () => {
   const dir = newDir();
   const rs = await Promise.all([...TYPES.map((t) => run(["install", t, "latest", "--dir", dir])), run(["java", "25", "--dir", dir])]);
@@ -411,6 +440,25 @@ for (const fault of ["java-corrupt-always", "java-bad-archive", "http500-always"
     check(!existsSync(join(fresh, "mc-local.json")) || cfgOf(fresh).java === "java", "config points at a Java that was never installed");
   };
 }
+for (const fault of ["down:api.adoptium.net", "garbage:api.adoptium.net"]) {
+  scenarios[`java: ${fault} → Adoptium's releases on GitHub`] = async () => {
+    const dir = newDir();
+    const r = await run(["java", "25", "--dir", dir], { fault });
+    invariants(dir, r);
+    check(r.code === 0 && /Adoptium's releases on GitHub instead/.test(r.err) && /Java 25 ready/.test(r.out), r.all);
+    javaOk(dir, 25);
+    const again = await run(["java", "25", "--dir", dir]); // the same release from either source
+    check(again.code === 0 && /already installed and up to date/.test(again.out), again.all);
+  };
+}
+scenarios["java: Adoptium and GitHub both down → plain words, working Java kept"] = async () => {
+  const dir = newDir();
+  check((await run(["java", "25", "--dir", dir])).code === 0, "setup java failed");
+  const r = await run(["java", "25", "--dir", dir, "--force"], { fault: "down:api.adoptium.net,api.github.com" });
+  invariants(dir, r);
+  check(r.code === 1 && /Nothing was changed; try again later\./.test(r.err), r.all);
+  javaOk(dir, 25);
+};
 scenarios["java: bad version argument"] = async () => {
   const dir = newDir();
   for (const v of ["abc", "0", "-5", "25.5", "999"]) {

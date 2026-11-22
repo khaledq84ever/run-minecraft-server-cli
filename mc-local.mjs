@@ -81,7 +81,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.19.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.20.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -685,12 +685,8 @@ async function installJava(dir, wanted, flags) {
   return withInstallLock(dir, () => fetchJava(dir, feature, flags));
 }
 
-async function fetchJava(dir, wanted, flags) {
-  const cfg = loadConfig(dir, ["java"]);
-  const feature = wanted || requiredJava(cfg.version) || 21;
-  const os = adoptiumOs();
-  const arch = ADOPTIUM_ARCH[process.arch];
-  if (!os || !arch) throw new Error(`No ready-made Java for ${process.platform}/${process.arch}. Install Java ${feature} yourself and pass --java <path>.`);
+/** The newest Temurin JRE from Adoptium's API: { pkg: { link, name, size, checksum (sha256) }, releaseName }. */
+async function javaFromAdoptium(feature, os, arch) {
   const api = `https://api.adoptium.net/v3/assets/feature_releases/${feature}/ga?os=${os}&architecture=${arch}` +
     "&image_type=jre&jvm_impl=hotspot&vendor=eclipse&page_size=1&sort_order=DESC";
   const releases = await getFrom(api, (d) => (Array.isArray(d) ? d : null)).catch((err) => {
@@ -698,6 +694,41 @@ async function fetchJava(dir, wanted, flags) {
   });
   const pkg = releases[0]?.binaries?.[0]?.package;
   if (!pkg?.link || !pkg.name) throw new Error(`Adoptium has no Java ${feature} for ${os}/${arch}.`);
+  return { pkg, releaseName: releases[0].release_name };
+}
+
+/** Adoptium's file names spell two architectures differently from its API. */
+const GITHUB_ARCH = { x86: "x86-32" };
+
+/**
+ * The same release from Adoptium's own GitHub repository (temurin<N>-binaries), for when its API is failing: the
+ * newest release's JRE archive for this OS/arch, picked by name, and the sha256 Adoptium publishes beside it.
+ * (Without a token GitHub allows 60 API requests an hour per address: one install needs one.)
+ */
+async function javaFromGitHub(feature, os, arch) {
+  const api = `https://api.github.com/repos/adoptium/temurin${feature}-binaries/releases/latest`;
+  const release = await getFrom(api, (d) => (Array.isArray(d.assets) && typeof d.tag_name === "string" ? d : null)).catch((err) => {
+    if (err.status === 404) throw new Error(`Adoptium has no Java ${feature}.`);
+    if (err.status === 403) throw Object.assign(new Error("GitHub turned the request down (it allows 60 an hour per internet address without an account). Try again in an hour."), { hostDown: true });
+    throw err;
+  });
+  const prefix = `OpenJDK${feature}U-jre_${GITHUB_ARCH[arch] || arch}_${os}_hotspot_`;
+  const ext = os === "windows" ? ".zip" : ".tar.gz"; // not the .msi/.pkg installers
+  const asset = release.assets.find((a) => typeof a?.name === "string" && a.name.startsWith(prefix) && a.name.endsWith(ext) &&
+    typeof a.browser_download_url === "string" && a.browser_download_url.startsWith("https://github.com/adoptium/"));
+  if (!asset) throw new Error(`Adoptium has no Java ${feature} for ${os}/${arch}.`);
+  const checksum = await getHash(`${asset.browser_download_url}.sha256.txt`, 64);
+  return { pkg: { link: asset.browser_download_url, name: asset.name, size: Number(asset.size) || 0, checksum }, releaseName: release.tag_name };
+}
+
+async function fetchJava(dir, wanted, flags) {
+  const cfg = loadConfig(dir, ["java"]);
+  const feature = wanted || requiredJava(cfg.version) || 21;
+  const os = adoptiumOs();
+  const arch = ADOPTIUM_ARCH[process.arch];
+  if (!os || !arch) throw new Error(`No ready-made Java for ${process.platform}/${process.arch}. Install Java ${feature} yourself and pass --java <path>.`);
+  const { pkg, releaseName } = await firstAnswering([() => javaFromAdoptium(feature, os, arch), () => javaFromGitHub(feature, os, arch)],
+    (i) => ["api.adoptium.net", "api.github.com"][i], () => "Adoptium's releases on GitHub");
   if (flags["print-url"]) return console.log(pkg.link);
 
   const dest = join(dir, "java", `jre-${feature}`);
@@ -716,7 +747,7 @@ async function fetchJava(dir, wanted, flags) {
     const probe = bin && probeJava(bin);
     if (probe && !probe.error) {
       useJava(bin, probe);
-      return console.log(`Java ${probe.major ?? feature} (${releases[0].release_name}) is already installed and up to date: ${bin}`);
+      return console.log(`Java ${probe.major ?? feature} (${releaseName}) is already installed and up to date: ${bin}`);
     } // broken install: download it again below
   }
 
@@ -728,7 +759,7 @@ async function fetchJava(dir, wanted, flags) {
     throw new Error(`Stop the server first (${hint("[2]", "mc-local stop")}) — it is running from this Java (${relative(dir, dest)}).`);
   }
   const archive = join(dir, pkg.name.replace(/[^\w.+-]/g, "_"));
-  console.log(`Downloading Java ${feature} (${releases[0].release_name}, ${os} ${arch}, ${(pkg.size / 1048576).toFixed(0)} MB)…`);
+  console.log(`Downloading Java ${feature} (${releaseName}, ${os} ${arch}, ${(pkg.size / 1048576).toFixed(0)} MB)…`);
   await download(pkg.link, archive, { sha256: pkg.checksum }, "Java download");
   // Unpack next to the target and swap it in only once it runs: a Java that works is never traded for a broken one.
   const fresh = `${dest}.new-${process.pid}`;
@@ -1577,15 +1608,44 @@ async function fetchRetry(url, { tries = 3, timeoutMs = 30_000 } = {}) {
       if (attempt >= tries && NO_CONNECTION.test(err.cause?.code ?? "")) {
         throw Object.assign(new Error(`No internet connection? ${new URL(url).host} can't be reached (${err.cause.code}). Check the connection, then try again.`), { offline: true });
       }
-      if (attempt >= tries) throw new Error(`${url} → ${reason}`);
+      if (attempt >= tries) throw notAnswering(url, reason);
       await sleep(RETRY_MS * attempt);
+    }
+  }
+}
+
+/**
+ * A host that is failing itself (HTTP 5xx/429 after the retries, no answer, a dropped connection, an answer that is
+ * not its API's): err.hostDown is set, so a caller with an official second source can switch to it. Not set for
+ * "no internet" (every host would fail) or a 404 (what was asked for isn't there).
+ */
+function notAnswering(url, why) {
+  return Object.assign(new Error(`${new URL(url).host} is not answering right now (${why}). Nothing was changed; try again later.`), { hostDown: true });
+}
+
+/** An HTTP error status as an Error: plain words when the host is failing, the URL and status otherwise. */
+function httpError(url, status) {
+  if (status === 429 || status >= 500) return Object.assign(notAnswering(url, `HTTP ${status}`), { status });
+  return Object.assign(new Error(`${url} → HTTP ${status}`), { status });
+}
+
+/** Tries `sources` (each a function asking one host) in order, moving on only while a host is failing; `name` says
+ *  which host a source asks, for the note. The last host's error is the one shown. */
+async function firstAnswering(sources, name, other) {
+  for (let i = 0; ; i++) {
+    try {
+      return await sources[i]();
+    } catch (err) {
+      if (!err.hostDown || i + 1 >= sources.length) throw err;
+      // stderr: --print-url's stdout stays just the URL
+      console.warn(`${name(i)} is not answering right now; using ${other ? other(i + 1) : name(i + 1)} instead…`);
     }
   }
 }
 
 async function getJson(url) {
   const res = await fetchRetry(url);
-  if (!res.ok) throw new Error(`${url} → HTTP ${res.status}`);
+  if (!res.ok) throw httpError(url, res.status);
   try {
     return await res.json();
   } catch {
@@ -1595,7 +1655,7 @@ async function getJson(url) {
 
 /** The host answered, but not with what its API promises: say which host, not "x is undefined". */
 function unexpectedAnswer(url) {
-  return new Error(`${new URL(url).hostname} sent an answer mc-local doesn't understand (${url}). Try again in a few minutes; if it keeps happening, update mc-local.`);
+  return Object.assign(new Error(`${new URL(url).hostname} sent an answer mc-local doesn't understand (${url}). Try again in a few minutes; if it keeps happening, update mc-local.`), { hostDown: true });
 }
 
 /** getJson, then `pick` the needed part; a missing part or a wrong shape is an unexpected answer. */
@@ -1620,9 +1680,12 @@ async function download(url, dest, expected = {}, what = "download", tries = 3) 
     try {
       res = await fetchRetry(url, { timeoutMs: 15 * 60_000 }); // the whole file must arrive in 15 min
     } catch (err) {
-      throw Object.assign(new Error(`Download failed: ${err.message}`), { offline: err.offline });
+      throw Object.assign(new Error(`Download failed: ${err.message}`), { offline: err.offline, hostDown: err.hostDown });
     }
-    if (!res.ok || !res.body) throw new Error(`Download failed: HTTP ${res.status} (${url})`); // retrying won't help
+    if (!res.ok || !res.body) { // retrying won't help
+      const err = httpError(url, res.status);
+      throw Object.assign(new Error(err.hostDown ? `Download failed: ${err.message}` : `Download failed: HTTP ${res.status} (${url})`), { hostDown: err.hostDown });
+    }
     const length = Number(res.headers.get("content-length"));
     if (length > 0) {
       try { needSpace(dirname(dest), length, what); } catch (err) { await res.body.cancel().catch(() => {}); throw err; }
@@ -1659,10 +1722,17 @@ async function download(url, dest, expected = {}, what = "download", tries = 3) 
       return bytes;
     }
     try { unlinkSync(part); } catch {}
-    if (attempt >= tries) throw new Error(`The ${what} failed ${tries} times — last time ${problem}; nothing was installed. Check your connection and try again.`);
+    // hostDown: what this host sends keeps breaking, so a second source of the same (hash-checked) file is worth a try
+    if (attempt >= tries) throw Object.assign(new Error(`The ${what} failed ${tries} times — last time ${problem}; nothing was installed. Check your connection and try again.`), { hostDown: true });
     console.log(`The ${what} failed (${problem}); trying again (${attempt + 1}/${tries})…`);
     await sleep(2 * RETRY_MS * attempt);
   }
+}
+
+/** download() from the first of `urls` whose host works: the others are official second sources of the same file
+ *  (checked with the same hash), tried only when a host is failing. */
+function downloadFrom(urls, dest, expected, what) {
+  return firstAnswering(urls.map((url) => () => download(url, dest, expected, what)), (i) => new URL(urls[i]).host);
 }
 
 /** Free MB on the drive that holds `path` (or its nearest existing parent); Infinity when the OS can't say. */
@@ -1738,13 +1808,30 @@ const forgePromos = () => getFrom("https://files.minecraftforge.net/net/minecraf
 /** The Minecraft versions Forge has a promoted build for, from 1.17 on. */
 const forgeMinecrafts = (promos) => [...new Set(Object.keys(promos).map((k) => /^(\d+\.\d+(?:\.\d+)?)-(?:recommended|latest)$/.exec(k)?.[1]).filter(Boolean))]
   .filter((v) => compareVersions(v, FORGE_OLDEST) >= 0);
-/** A maven .sha1 file: 40 hex digits. */
-async function getSha1(url) {
+/** A checksum file (maven .sha1: 40 hex digits; Adoptium's .sha256.txt: 64, then the file name). */
+async function getHash(url, digits = 40) {
   const res = await fetchRetry(url);
-  if (!res.ok) throw new Error(`${url} → HTTP ${res.status}`);
+  if (!res.ok) throw httpError(url, res.status);
   const text = (await res.text()).trim().split(/\s/)[0].toLowerCase();
-  if (!/^[0-9a-f]{40}$/.test(text)) throw unexpectedAnswer(url);
+  if (text.length !== digits || !/^[0-9a-f]+$/.test(text)) throw unexpectedAnswer(url);
   return text;
+}
+const getSha1 = (url) => getHash(url, 40);
+
+/** Mojang serves its version files from two official hosts (launchermeta is the older name of the same service). */
+const MOJANG_META = ["piston-meta.mojang.com", "launchermeta.mojang.com"];
+let mojangMetaFrom = 0; // once a host failed, the rest of this run asks the other one first
+
+/** getFrom a Mojang metadata URL, from piston-meta or else launchermeta (same path, byte-identical files). */
+async function fromMojang(url, pick) {
+  const u = new URL(url);
+  if (!MOJANG_META.includes(u.host)) return getFrom(url, pick);
+  const hosts = [...MOJANG_META.slice(mojangMetaFrom), ...MOJANG_META.slice(0, mojangMetaFrom)];
+  return firstAnswering(hosts.map((host, i) => async () => {
+    const data = await getFrom(`https://${host}${u.pathname}${u.search}`, pick);
+    mojangMetaFrom = MOJANG_META.indexOf(host);
+    return data;
+  }), (i) => hosts[i]);
 }
 
 async function latestVersion(type) {
@@ -1790,13 +1877,17 @@ async function resolveExact(type, version) {
       return { url: dl.url, sha256: dl.checksums?.sha256 };
     }
     case "vanilla": {
-      const manifest = await getFrom("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json", (d) => (Array.isArray(d.versions) && d.latest.release ? d : null));
+      const manifest = await fromMojang("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json", (d) => (Array.isArray(d.versions) && d.latest.release ? d : null));
       const id = version === "latest" ? manifest.latest.release : version;
       const ver = manifest.versions.find((v) => v?.id === id);
       if (!ver?.url) throw new Error(`Unknown vanilla version: ${version}`);
-      const pkg = await getFrom(ver.url, (d) => d.downloads);
+      const pkg = await fromMojang(ver.url, (d) => d.downloads);
       if (!pkg.server?.url) throw new Error(`Vanilla ${id} has no server jar`);
-      return { url: pkg.server.url, sha1: pkg.server.sha1, version: id };
+      const { url, sha1 } = pkg.server;
+      // The same object (by its sha1) is also at Mojang's older official URL: the second source when piston-data fails.
+      const mirrors = /^[0-9a-f]{40}$/.test(sha1 || "") && new URL(url).host === "piston-data.mojang.com"
+        ? [`https://launcher.mojang.com/v1/objects/${sha1}/server.jar`] : [];
+      return { url, sha1, version: id, mirrors };
     }
     case "fabric": {
       const newest = (url) => getFrom(url, (d) => (d.find((x) => x.stable) || d[0]).version);
@@ -2083,7 +2174,7 @@ async function fetchJar(dir, type, target, flags, versionHint) {
   console.log("From:", target.url);
   let bytes;
   try {
-    bytes = await download(target.url, jarPath, { ...target, jar: true }, "downloaded jar");
+    bytes = await downloadFrom([target.url, ...(target.mirrors || [])], jarPath, { sha256: target.sha256, sha1: target.sha1, md5: target.md5, jar: true }, "downloaded jar");
   } catch (err) {
     throw versionHint(err);
   }

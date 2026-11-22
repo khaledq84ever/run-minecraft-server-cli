@@ -709,7 +709,8 @@ test("install: a host answering with an unexpected shape or a web page is named,
       const dir = tmp();
       const r = await mocked(["install", type, "latest", "--dir", dir], fault);
       assert.equal(r.code, 1, `${type} ${fault}: ${r.out}${r.err}`);
-      assert.match(r.err, /^Error: (\S+ sent an answer mc-local doesn't understand|No Paper build found)/, `${type} ${fault}`);
+      // m: vanilla first says it tries Mojang's second host (which answers the same way here), then the error
+      assert.match(r.err, /^Error: (\S+ sent an answer mc-local doesn't understand|No Paper build found)/m, `${type} ${fault}`);
       assert.doesNotMatch(r.err, /undefined|is not valid JSON|Cannot/);
     }
   }
@@ -844,6 +845,131 @@ test("java: a download that can't be unpacked leaves the Java that worked in pla
   assert.equal(existsSync(join(dir, java)), true, "the working Java was deleted");
   assert.deepEqual(readdirSync(join(dir, "java")), ["jre-25"]);
   assert.deepEqual(readdirSync(dir).filter((f) => /\.tar\.gz$|\.part$|^\.mc-local\.install$/.test(f)), []);
+});
+
+// ---- v1.20.0: when a download host is down, its official second source is used; the rest say so in plain words.
+/** The bytes the mocked hosts serve as a type+version's jar (same as jarFor in helpers/mock-hosts.mjs, which can't be
+ *  imported here: loading it replaces this process's fetch). */
+function jarFor(type, version) {
+  const jar = Buffer.alloc(300_000, `${type}-${version};`);
+  jar.set([0x50, 0x4b, 0x03, 0x04]);
+  return jar;
+}
+/** A .tar.gz with a stand-in Java <ver> inside, as the mocked Adoptium hands it out. */
+function jreTgz(ver = "25.0.1") {
+  const base = tmp();
+  const bin = join(base, "pack", "jdk-fake-jre", "bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "java"), `#!/bin/sh\necho 'openjdk version "${ver}"' >&2\n`);
+  chmodSync(join(bin, "java"), 0o755);
+  execFileSync("tar", ["-czf", join(base, "jre.tar.gz"), "-C", join(base, "pack"), "jdk-fake-jre"]);
+  return join(base, "jre.tar.gz");
+}
+
+test("java: api.adoptium.net down → Adoptium's releases on GitHub, checksum-checked, and it says so", { skip: WIN && "the stand-in Java is a shell script" }, async () => {
+  const dir = tmp();
+  const env = { MOCK_JAVA_TGZ: jreTgz() };
+  const r = await mocked(["java", "25", "--dir", dir], "down:api.adoptium.net", { env });
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.err, /api\.adoptium\.net is not answering.*Adoptium's releases on GitHub instead/);
+  assert.match(r.out, /Downloading Java 25 \(jdk-25\.0\.1\+9,/);
+  assert.match(r.out, /Java 25 ready/);
+  assert.match(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).java, /^java\/jre-25\//);
+  // The same release from either source: once Adoptium is back, nothing is downloaded again.
+  const again = await mocked(["java", "25", "--dir", dir], "", { env });
+  assert.equal(again.code, 0, again.out + again.err);
+  assert.match(again.out, /already installed and up to date/);
+});
+
+test("java: --print-url while api.adoptium.net is down prints only the GitHub link", async () => {
+  const r = await mocked(["java", "25", "--print-url", "--dir", tmp()], "down:api.adoptium.net", { env: { MOCK_JAVA_TGZ: jreTgz() } });
+  assert.equal(r.code, 0, r.out + r.err);
+  const os = WIN ? "windows" : process.platform === "darwin" ? "mac" : existsSync("/etc/alpine-release") ? "alpine-linux" : "linux";
+  const arch = { x64: "x64", arm64: "aarch64" }[process.arch];
+  assert.equal(r.out.trim(), `https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.1%2B9/OpenJDK25U-jre_${arch}_${os}_hotspot_25.0.1_9.${WIN ? "zip" : "tar.gz"}`);
+});
+
+test("java: Adoptium answering with a web page also falls back to GitHub", { skip: WIN && "the stand-in Java is a shell script" }, async () => {
+  const r = await mocked(["java", "25", "--dir", tmp()], "garbage:api.adoptium.net", { env: { MOCK_JAVA_TGZ: jreTgz() } });
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.err, /Adoptium's releases on GitHub instead/);
+});
+
+test("java: Adoptium and GitHub both down → plain words, nothing changed", { skip: WIN && "the stand-in Java is a shell script" }, async () => {
+  const dir = tmp();
+  const env = { MOCK_JAVA_TGZ: jreTgz() };
+  assert.equal((await mocked(["java", "25", "--dir", dir], "", { env })).code, 0);
+  const before = readFileSync(join(dir, "mc-local.json"), "utf-8");
+  const r = await mocked(["java", "25", "--force", "--dir", dir], "down:api.adoptium.net,api.github.com", { env });
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.err, /api\.github\.com is not answering right now \(HTTP 503\)\. Nothing was changed; try again later\./);
+  assert.doesNotMatch(r.err, /→ HTTP/);
+  assert.equal(readFileSync(join(dir, "mc-local.json"), "utf-8"), before);
+});
+
+test("java: Adoptium has no such Java → no GitHub detour (only a failing host falls back)", async () => {
+  const r = await mocked(["java", "25", "--dir", tmp()], "api-empty", { env: { MOCK_JAVA_TGZ: jreTgz() } });
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.err, /Adoptium has no Java 25/);
+  assert.doesNotMatch(r.err, /GitHub/);
+});
+
+test("vanilla: piston-meta down → launchermeta.mojang.com, same sha1-checked jar, and it says so", async () => {
+  const dir = tmp();
+  await run(["init", dir, "--java", fakeJava(dir)]);
+  const r = await mocked(["install", "vanilla", "1.21.11", "--dir", dir], "down:piston-meta.mojang.com");
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.err, /piston-meta\.mojang\.com is not answering.*launchermeta\.mojang\.com instead/);
+  assert.equal((r.err.match(/is not answering/g) || []).length, 1, "said once, not for every request");
+  assert.equal(readFileSync(join(dir, "server.jar")).equals(jarFor("vanilla", "1.21.11")), true);
+  assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).version, "1.21.11");
+});
+
+test("vanilla: latest still resolves while piston-meta is down", async () => {
+  const r = await mocked(["install", "vanilla", "latest", "--print-url", "--dir", tmp()], "down:piston-meta.mojang.com");
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out.trim(), /^https:\/\/piston-data\.mojang\.com\/v1\/objects\/[0-9a-f]{40}\/server\.jar$/);
+});
+
+test("vanilla: piston-data down → the jar from launcher.mojang.com, checked with the same sha1", async () => {
+  const dir = tmp();
+  await run(["init", dir, "--java", fakeJava(dir)]);
+  const r = await mocked(["install", "vanilla", "26.3", "--dir", dir], "down:piston-data.mojang.com");
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.err, /piston-data\.mojang\.com is not answering.*launcher\.mojang\.com instead/);
+  assert.equal(readFileSync(join(dir, "server.jar")).equals(jarFor("vanilla", "26.3")), true);
+});
+
+test("vanilla: both Mojang metadata hosts down → plain words, old server kept", async () => {
+  const dir = tmp();
+  await run(["init", dir, "--java", fakeJava(dir)]);
+  assert.equal((await mocked(["install", "vanilla", "1.21.1", "--dir", dir])).code, 0);
+  const r = await mocked(["install", "vanilla", "26.3", "--dir", dir], "down:piston-meta.mojang.com,launchermeta.mojang.com");
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.err, /launchermeta\.mojang\.com is not answering right now \(HTTP 503\)\. Nothing was changed; try again later\./);
+  assert.equal(readFileSync(join(dir, "server.jar")).equals(jarFor("vanilla", "1.21.1")), true);
+});
+
+for (const [type, host] of [["paper", "fill.papermc.io"], ["purpur", "api.purpurmc.org"], ["fabric", "meta.fabricmc.net"],
+  ["neoforge", "maven.neoforged.net"], ["forge", "files.minecraftforge.net"]]) {
+  test(`${type}: ${host} down (no official second source) → plain words, not a URL and a status`, async () => {
+    const dir = tmp();
+    const r = await mocked(["install", type, "latest", "--dir", dir], `down:${host}`);
+    assert.equal(r.code, 1, r.out + r.err);
+    assert.match(r.err, new RegExp(`${host.replaceAll(".", "\\.")} is not answering right now \\(HTTP 503\\)\\. Nothing was changed; try again later\\.`));
+    assert.doesNotMatch(r.err, /→ HTTP|https:\/\//);
+    assert.equal(existsSync(join(dir, "server.jar")), false);
+  });
+}
+
+test("a jar host down mid-install (Paper's jar URL) → plain words, the old server kept", async () => {
+  const dir = tmp();
+  await run(["init", dir, "--java", fakeJava(dir)]);
+  assert.equal((await mocked(["install", "paper", "1.21.1", "--dir", dir])).code, 0);
+  const r = await mocked(["install", "paper", "26.3", "--dir", dir], "down:jars.invalid");
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.err, /jars\.invalid is not answering right now \(HTTP 503\)\. Nothing was changed; try again later\./);
+  assert.equal(readFileSync(join(dir, "server.jar")).equals(jarFor("paper", "1.21.1")), true);
 });
 
 test("start without Java installed explains the problem", async () => {

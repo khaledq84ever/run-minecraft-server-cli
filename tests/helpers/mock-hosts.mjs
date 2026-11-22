@@ -11,6 +11,8 @@
 //   empty-jar                      the jar URL answers 200 with no bytes
 //   offline                        every request fails like a missing connection
 //   java-drop-once / java-corrupt-always / java-bad-archive   the same for the Java archive
+//   down:<host>[,<host>…]          those hosts answer HTTP 503 to everything (one host down, its official second source up)
+//   garbage:<host>[,<host>…]       those hosts answer 200 with an HTML page (a proxy or a broken front-end)
 // MOCK_JAVA_TGZ is the archive handed out as "Java" (a .tar.gz with bin/java inside).
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -23,6 +25,9 @@ export const NEOFORGE = ["21.1.208", "21.1.209", "21.11.48", "26.3.0.0-alpha.1+s
 /** Forge promotions: 1.16.5 is too old for mc-local; 1.21.1 has a recommended build older than its latest. */
 export const FORGE = { "1.16.5-recommended": "36.2.34", "1.21.1-latest": "52.1.5", "1.21.1-recommended": "52.1.0", "1.21.11-latest": "61.2.5", "26.3-latest": "66.1.9" };
 const hash = (algo, buf) => createHash(algo).update(buf).digest("hex");
+const hostsOf = (prefix) => (fault.startsWith(prefix) ? fault.slice(prefix.length).split(",") : []);
+const down = hostsOf("down:");
+const garbage = hostsOf("garbage:");
 
 /** The jar a type+version serves: a real zip signature, then bytes that differ per type and version. */
 export function jarFor(type, version) {
@@ -62,6 +67,8 @@ globalThis.fetch = async (input) => {
   requests++;
   if (fault === "offline") throw new TypeError("fetch failed", { cause: Object.assign(new Error("getaddrinfo ENOTFOUND " + u.hostname), { code: "ENOTFOUND" }) });
   if (fault === "http500-always" || (fault === "http500-once" && requests === 1)) return new Response("oops", { status: 500 });
+  if (down.includes(u.hostname)) return new Response("<html>503 Service Unavailable</html>", { status: 503 });
+  if (garbage.includes(u.hostname)) return new Response("<html><body>Bad Gateway</body></html>", { status: 200 });
   const empty = fault === "api-empty";
   let m;
 
@@ -73,13 +80,20 @@ globalThis.fetch = async (input) => {
       return json(empty ? [] : [{ channel: "STABLE", downloads: { "server:default": { url: `https://jars.invalid/paper/${v}`, checksums: { sha256: hash("sha256", jarFor("paper", v)) } } } }]);
     }
   }
-  if (u.hostname === "piston-meta.mojang.com") {
+  // Mojang serves the same files from two metadata hosts; the manifest's links name piston-meta either way.
+  if (u.hostname === "piston-meta.mojang.com" || u.hostname === "launchermeta.mojang.com") {
     if (path === "/mc/game/version_manifest_v2.json") {
       return json(empty ? {} : { latest: { release: LATEST, snapshot: "26.4-snapshot-1" }, versions: VERSIONS.map((id) => ({ id, url: `https://piston-meta.mojang.com/v1/packages/${id}.json` })) });
     }
     if ((m = /^\/v1\/packages\/(.+)\.json$/.exec(path))) {
-      return json(empty ? {} : { downloads: { server: { url: `https://jars.invalid/vanilla/${m[1]}`, sha1: hash("sha1", jarFor("vanilla", m[1])) } } });
+      const sha1 = hash("sha1", jarFor("vanilla", m[1]));
+      return json(empty ? {} : { downloads: { server: { url: `https://piston-data.mojang.com/v1/objects/${sha1}/server.jar`, sha1 } } });
     }
+  }
+  // The jar by its sha1: piston-data today, launcher.mojang.com the older official URL for the same object.
+  if ((u.hostname === "piston-data.mojang.com" || u.hostname === "launcher.mojang.com") && (m = /^\/v1\/objects\/([0-9a-f]{40})\/server\.jar$/.exec(path))) {
+    const id = VERSIONS.find((v) => hash("sha1", jarFor("vanilla", v)) === m[1]);
+    return id ? fileResponse(jarFor("vanilla", id), "") : notFound();
   }
   if (u.hostname === "meta.fabricmc.net") {
     if (path === "/v2/versions/game") return json(empty ? [] : [{ version: "26.4-snapshot-1", stable: false }, ...VERSIONS.toReversed().map((version) => ({ version, stable: true }))]);
@@ -113,12 +127,32 @@ globalThis.fetch = async (input) => {
     const jar = jarFor("forge", m[1]);
     return m[2] ? new Response(fault === "api-garbage" ? "<html>oops</html>" : hash("sha1", jar)) : fileResponse(jar, "");
   }
-  if (u.hostname === "jars.invalid" && (m = /^\/(paper|vanilla)\/(.+)$/.exec(path))) return fileResponse(jarFor(m[1], m[2]), "");
+  if (u.hostname === "jars.invalid" && (m = /^\/(paper)\/(.+)$/.exec(path))) return fileResponse(jarFor(m[1], m[2]), "");
 
   if (u.hostname === "api.adoptium.net" && (m = /feature_releases\/(\d+)\//.exec(path))) {
     if (empty) return json([]);
     const tgz = readFileSync(process.env.MOCK_JAVA_TGZ);
     return json([{ release_name: `jdk-${m[1]}.0.1+9`, binaries: [{ package: { link: `https://java.invalid/jre-${m[1]}.tar.gz`, name: `OpenJDK${m[1]}U-jre_fake.tar.gz`, size: tgz.length, checksum: hash("sha256", fault === "java-bad-archive" ? Buffer.from("this is not an archive") : tgz) } }] }]);
+  }
+  // Adoptium's releases on GitHub (the second source for Java): the newest release, and every OS/arch's files —
+  // jdk and jre, installers and signatures — so mc-local has to pick the right one by its name.
+  if (u.hostname === "api.github.com" && (m = /^\/repos\/adoptium\/temurin(\d+)-binaries\/releases\/latest$/.exec(path))) {
+    const n = m[1];
+    const tag = `jdk-${n}.0.1+9`;
+    const base = `https://github.com/adoptium/temurin${n}-binaries/releases/download/${encodeURIComponent(tag)}`;
+    const assets = [];
+    for (const kind of ["jdk", "jre"]) for (const [arch, os, ext] of [["aarch64", "linux", "tar.gz"], ["x64", "alpine-linux", "tar.gz"], ["x64", "linux", "tar.gz"],
+      ["x64", "mac", "pkg"], ["x64", "mac", "tar.gz"], ["aarch64", "mac", "tar.gz"], ["x64", "windows", "msi"], ["x64", "windows", "zip"], ["x86-32", "windows", "zip"]]) {
+      const name = `OpenJDK${n}U-${kind}_${arch}_${os}_hotspot_${n}.0.1_9.${ext}`;
+      for (const extra of ["", ".sha256.txt", ".sig", ".json"]) assets.push({ name: name + extra, size: 1000, browser_download_url: `${base}/${name}${extra}` });
+    }
+    return json(empty ? { tag_name: tag, assets: [] } : { tag_name: tag, prerelease: false, assets });
+  }
+  if (u.hostname === "github.com" && (m = /^\/adoptium\/temurin\d+-binaries\/releases\/download\/[^/]+\/(OpenJDK\d+U-jre_[^/]+)$/.exec(path))) {
+    const tgz = readFileSync(process.env.MOCK_JAVA_TGZ);
+    const bytes = fault === "java-bad-archive" ? Buffer.from("this is not an archive") : tgz;
+    if (m[1].endsWith(".sha256.txt")) return new Response(`${hash("sha256", bytes)}  ${m[1].slice(0, -".sha256.txt".length)}\n`);
+    return fileResponse(bytes, "java-");
   }
   if (u.hostname === "java.invalid") {
     return fileResponse(fault === "java-bad-archive" ? Buffer.from("this is not an archive") : readFileSync(process.env.MOCK_JAVA_TGZ), "java-");
