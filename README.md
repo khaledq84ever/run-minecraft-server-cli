@@ -245,6 +245,8 @@ runs the live suite, so a change on Paper's, Mojang's, Fabric's or Purpur's side
 
 **Does CraftHost cost money?** No. Free by design — cosmetic plan tiers only.
 
+**Does my local server work without internet?** Yes, once it is installed (the server and its Java are in the `server` folder): start, stop, status, console commands, backups, restore and the menu make no network call. Install, update and the first Java download need the internet. With sharing on and no internet, the server still starts and friends on your Wi-Fi/LAN can still join; mc-local says so once and opens the tunnel by itself when the internet is back.
+
 ---
 
 ## Community & contact

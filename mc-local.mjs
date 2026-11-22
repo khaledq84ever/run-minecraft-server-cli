@@ -7,6 +7,7 @@ import {
   readFileSync, writeFileSync, existsSync, mkdirSync, statSync, unlinkSync, renameSync, rmSync, chmodSync,
   createWriteStream, copyFileSync, readdirSync, openSync, readSync, writeSync, closeSync, fstatSync, statfsSync,
 } from "fs";
+import { promises as dnsp } from "dns";
 import { createConnection, createServer } from "net";
 import { freemem, networkInterfaces, totalmem, uptime } from "os";
 import { Readable, Transform } from "stream";
@@ -80,7 +81,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.18.2 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.19.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -781,15 +782,35 @@ async function ensureBore(dir) {
  * Keeps a bore tunnel to the server's port open while the server runs; reconnects if it drops.
  * Prints the public address and keeps it in .mc-local.share for `status` and the menu.
  */
+const SHARE_RETRY_MS = Number(process.env.MC_LOCAL_SHARE_RETRY_MS) || 30_000;
 function startShare(dir, port, isRunning) {
   let child = null;
   let stopped = false;
   let tries = 0;
   const say = (m) => console.log(`[mc-local] ${m}`);
   try { unlinkSync(shareFile(dir)); } catch {} // an address left by a run that was killed is no longer valid
+  // No internet: said once, then checked quietly; the tunnel opens by itself when it is back (no reconnect tries used).
+  let offlineSaid = false;
+  const waitForInternet = () => {
+    if (!offlineSaid) {
+      offlineSaid = true;
+      const lan = lanAddress();
+      say("No internet: friends anywhere can't join through the tunnel until it is back. " +
+        `Friends on your Wi-Fi/LAN still can${lan ? ` (${lan}:${port})` : ""}. The tunnel opens by itself when the internet is back.`);
+    }
+    setTimeout(async () => {
+      if (stopped || !isRunning()) return;
+      if (!(await online("bore.pub"))) return waitForInternet();
+      if (stopped || !isRunning()) return;
+      offlineSaid = false;
+      tries = 0;
+      say("The internet is back: opening the tunnel…");
+      connect();
+    }, SHARE_RETRY_MS).unref();
+  };
   const connect = async () => {
     let bin;
-    try { bin = await ensureBore(dir); } catch (err) { return say(`Sharing is off: ${err.message}`); }
+    try { bin = await ensureBore(dir); } catch (err) { return err.offline ? waitForInternet() : say(`Sharing is off: ${err.message}`); }
     if (stopped || !isRunning()) return;
     child = spawn(bin, ["local", String(port), "--to", "bore.pub"], { stdio: ["ignore", "pipe", "pipe"] });
     let announced = false;
@@ -805,8 +826,10 @@ function startShare(dir, port, isRunning) {
     child.stdout.on("data", scan);
     child.stderr.on("data", scan);
     child.on("error", (err) => say(`Sharing is off: ${err.message}`));
-    child.on("exit", () => {
+    child.on("exit", async () => {
       try { unlinkSync(shareFile(dir)); } catch {}
+      if (stopped || !isRunning()) return;
+      if (!(await online("bore.pub"))) return waitForInternet();
       if (stopped || !isRunning()) return;
       if (++tries > 5) return say("The tunnel keeps dropping (bore.pub unreachable?); friends outside can't join until the next start.");
       say(`Tunnel closed; reconnecting (${tries}/5)…`);
@@ -1506,6 +1529,11 @@ async function sendCommand(dir, cmd) {
 
 // ---------------------------------------------------------------- downloads
 
+/** Error codes meaning this computer can't reach the internet (or a name can't be looked up), not a host's fault. */
+const NO_CONNECTION = /^(ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ENETDOWN)$/;
+/** True when a host name can be looked up: a cheap "is there internet" check (gives up after 10 s). */
+const online = (host) => Promise.race([dnsp.lookup(host).then(() => true, () => false), new Promise((r) => setTimeout(r, 10_000, false).unref())]);
+
 /** fetch with retries for network errors, 429 and 5xx (download hosts blip now and then). */
 async function fetchRetry(url, { tries = 3, timeoutMs = 30_000 } = {}) {
   for (let attempt = 1; ; attempt++) {
@@ -1515,6 +1543,9 @@ async function fetchRetry(url, { tries = 3, timeoutMs = 30_000 } = {}) {
       return res;
     } catch (err) {
       const reason = err.name === "TimeoutError" ? `no response in ${timeoutMs / 1000}s` : err.cause?.code || err.cause?.message || err.message;
+      if (attempt >= tries && NO_CONNECTION.test(err.cause?.code ?? "")) {
+        throw Object.assign(new Error(`No internet connection? ${new URL(url).host} can't be reached (${err.cause.code}). Check the connection, then try again.`), { offline: true });
+      }
       if (attempt >= tries) throw new Error(`${url} → ${reason}`);
       await sleep(RETRY_MS * attempt);
     }
@@ -1558,7 +1589,7 @@ async function download(url, dest, expected = {}, what = "download", tries = 3) 
     try {
       res = await fetchRetry(url, { timeoutMs: 15 * 60_000 }); // the whole file must arrive in 15 min
     } catch (err) {
-      throw new Error(`Download failed: ${err.message}`);
+      throw Object.assign(new Error(`Download failed: ${err.message}`), { offline: err.offline });
     }
     if (!res.ok || !res.body) throw new Error(`Download failed: HTTP ${res.status} (${url})`); // retrying won't help
     const length = Number(res.headers.get("content-length"));
