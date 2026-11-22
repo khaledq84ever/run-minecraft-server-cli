@@ -319,6 +319,27 @@ scenarios["folder that can't be written → clear error"] = async () => {
     }
   } finally { chmodSync(dir, 0o755); }
 };
+// Three installs at once over a lock left by a killed install: at most one may hold the folder at a time. Each
+// install writes "in <pid>" / "out <pid>" to a trace (MC_LOCAL_LOCK_TRACE); an "in" while another is in = two winners.
+scenarios["three installs at once over a stale lock → never two holders"] = async () => {
+  const dir = newDir();
+  mkdirSync(dir);
+  writeFileSync(join(dir, ".mc-local.install"), "2147483646"); // its process is gone
+  const trace = join(dir, "lock-trace.txt");
+  const n = Number(process.env.STRESS_LOCK_N) || 3;
+  const rs = await Promise.all(Array.from({ length: n }, () => run(["install", "paper", "latest", "--dir", dir], { extra: { MC_LOCAL_LOCK_TRACE: trace } })));
+  for (const r of rs) check(r.code === 0 || /Another install is (already running|starting)/.test(r.err), r.all);
+  check(rs.some((r) => r.code === 0), "no install succeeded:\n" + rs.map((r) => r.all).join("---\n"));
+  let holder = null;
+  for (const line of readFileSync(trace, "utf-8").trim().split("\n")) {
+    const [what, pid] = line.split(" ");
+    if (what === "in") { check(holder === null, `two holders at once: ${holder} and ${pid}\n${readFileSync(trace, "utf-8")}`); holder = pid; }
+    else { check(holder === pid, `out ${pid} while ${holder} held it`); holder = null; }
+  }
+  check(!existsSync(join(dir, ".mc-local.install")), "lock left behind");
+  installed(dir, "paper", LATEST);
+};
+
 scenarios["install while the server runs → refused"] = async () => {
   const { dir, untouched } = await withOldServer();
   // A live process that looks like a server (its command line ends in "nogui"): since v1.12.4 mc-local does not

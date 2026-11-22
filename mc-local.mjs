@@ -5,7 +5,7 @@ import { spawn, spawnSync } from "child_process";
 import { createHash, randomBytes, timingSafeEqual } from "crypto";
 import {
   readFileSync, writeFileSync, existsSync, mkdirSync, statSync, unlinkSync, renameSync, rmSync, chmodSync,
-  createWriteStream, copyFileSync, readdirSync, openSync, readSync, writeSync, closeSync, fstatSync, statfsSync,
+  createWriteStream, copyFileSync, appendFileSync, linkSync, readdirSync, openSync, readSync, writeSync, closeSync, fstatSync, statfsSync,
 } from "fs";
 import { promises as dnsp } from "dns";
 import { createConnection, createServer } from "net";
@@ -641,9 +641,14 @@ async function withInstallLock(dir, fn) {
     // Stale. Remove it only if it is still the same file: another install may have just replaced it with its own.
     try { if (readFileSync(lock, "utf-8").trim() === text) unlinkSync(lock); } catch {}
   }
+  // Tests only: MC_LOCAL_LOCK_TRACE names a file that gets "in <pid>" / "out <pid>" lines (appends are atomic), so a
+  // race test can prove two installs never held the lock at the same time.
+  const trace = (what) => { if (process.env.MC_LOCAL_LOCK_TRACE) appendFileSync(process.env.MC_LOCAL_LOCK_TRACE, `${what} ${process.pid}\n`); };
+  trace("in");
   try {
     return await fn();
   } finally {
+    trace("out");
     try { if (readFileSync(lock, "utf-8").trim() === String(process.pid)) unlinkSync(lock); } catch {}
   }
 }
