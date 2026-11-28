@@ -27,6 +27,7 @@ Commands:
   menu                    Interactive menu (what the double-click launchers open)
   init [dir]              Create server directory with default files
   install <type> <ver>    Install a server: paper, vanilla, fabric, purpur, forge, neoforge, quilt; <ver> may be 'latest'
+  install custom <file.jar>  Run a server jar you already have (nothing is downloaded; copied in as server.jar)'
   java [version]          Download a private Java into <dir>/java (default: what the server needs;
                           start does this by itself when no suitable Java is found)
   start [dir]             Start the server; this terminal becomes its console
@@ -104,7 +105,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.32.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.33.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -133,6 +134,10 @@ function jvmFlags(ramMb) {
 const LATEST_JAVA = 25;
 const DEFAULT_CONFIG = { java: "java", ram_mb: 1024, port: 25565, type: "paper", version: "latest", backup_every_min: 0, backup_keep: 10, share: false, auto_restart: true };
 const SERVER_TYPES = ["paper", "vanilla", "fabric", "purpur", "forge", "neoforge", "quilt"];
+/** A server started from a jar the owner already has: it is run as-is, and nothing is downloaded for it. */
+const CUSTOM_TYPE = "custom";
+/** How a server is named in status, the menu and lists: the custom one has no version mc-local knows. */
+const typeLabel = (cfg) => (cfg.type === CUSTOM_TYPE ? "custom (your own jar)" : `${cfg.type} ${cfg.version}`);
 /** Installed by their own installer (a Java program) and started through the argument file it writes. */
 const MODDED = ["forge", "neoforge"]; // started through an argument file their installer writes
 /** Server types that load mods from mods/ (Quilt loads Fabric mods too, so it takes both kinds). */
@@ -167,7 +172,7 @@ const CONFIG_RULES = {
   restart_daily: [(v) => v === undefined || (typeof v === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(v)), 'a time like "04:00" (24-hour)', "mc-local init --restart-daily HH:MM|off"],
   start_timeout_min: [(v) => v === undefined || (Number.isInteger(v) && v >= 0 && v <= 1440), "a whole number of minutes, 0 to 1440", "mc-local init --start-timeout <minutes>"],
   java: [(v) => typeof v === "string" && v !== "" && !/["\r\n]/.test(v), "the path of the java program", "mc-local java"],
-  type: [(v) => SERVER_TYPES.includes(v), `one of ${SERVER_TYPES.join(", ")}`, "mc-local install <type> <version>"],
+  type: [(v) => v === CUSTOM_TYPE || SERVER_TYPES.includes(v), `one of ${SERVER_TYPES.join(", ")} (or ${CUSTOM_TYPE})`, "mc-local install <type> <version>"],
   // Part of a path under libraries/: digits first, no slashes.
   lang: [(v) => v === undefined || v === "en" || v === "ar", '"en" or "ar"', "mc-local init --lang en|ar"],
   loader: [(v) => v === undefined || (typeof v === "string" && /^\d[\w.+-]*$/.test(v)), 'a Forge/NeoForge version like "26.3.0.113"', "mc-local install <type> <version>"],
@@ -1719,7 +1724,7 @@ function serverStatus(dir) {
     const min = Math.ceil((nextDaily(cfg.restart_daily, clockNow()) - clockNow()) / 60_000);
     console.log(`Restarts:  daily at ${cfg.restart_daily} (next in ${Math.floor(min / 60)} h ${min % 60} min)`);
   }
-  console.log(`Type:      ${cfg.type} ${cfg.version}`);
+  console.log(`Type:      ${typeLabel(cfg)}`);
   console.log(`RAM:       ${cfg.ram_mb}MB`);
   console.log(`Port:      ${cfg.port}`);
   console.log(`Java:      ${cfg.java}`);
@@ -2224,10 +2229,46 @@ async function offerFabricApi(dir, type, version, flags = {}) {
   }
 }
 
+/** `install custom <file.jar>` — run a server jar the owner already has (a build from elsewhere, a modpack's jar,
+ *  an older version kept on disk) instead of downloading one. The file is checked to be a jar, copied beside a
+ *  temp name, and renamed into place, so a failed copy never leaves a half-written server.jar. */
+async function installCustomJar(dir, file, flags = {}) {
+  if (!file) throw new Error("Which jar? Give the file: mc-local install custom <path to server.jar>");
+  const from = resolve(dir, file);
+  if (!existsSync(from)) throw new Error(`${from} not found`);
+  const st = statSync(from);
+  if (!st.isFile()) throw new Error(`${from} is not a file: give the server .jar itself, not a folder`);
+  if (!/\.jar$/i.test(from)) throw new Error(`${basename(from)} is not a .jar file`);
+  if (isRunning(dir)) throw new Error(`Stop the server first (${hint("[2]", "mc-local stop")}) — it is using the jar an install replaces.`);
+  // A jar is a zip: read the first bytes rather than trusting the name (a truncated download is the usual mistake).
+  const head = Buffer.alloc(4);
+  const fd = openSync(from, "r");
+  try { readSync(fd, head, 0, 4, 0); } finally { closeSync(fd); }
+  if (head.readUInt32LE(0) !== 0x04034b50) {
+    throw new Error(`${basename(from)} is not a jar file (its first bytes are not a zip header, so it is damaged or not a jar). Download it again, or pick the real server jar.`);
+  }
+  needSpace(dir, st.size, "server jar");
+  const dest = join(dir, "server.jar");
+  const part = `${dest}.${process.pid}.part`;
+  try {
+    copyFileSync(from, part);
+    renameSync(part, dest);
+  } catch (err) {
+    try { unlinkSync(part); } catch {}
+    throw new Error(`Could not copy ${basename(from)} into ${dir} (${err.message}). The previous server.jar was left as it was.`);
+  }
+  const saved = loadConfig(dir, ["type", "version"]);
+  saveConfig(dir, { ...saved, type: CUSTOM_TYPE, version: CUSTOM_TYPE });
+  console.log(`Installed ${basename(from)} as this folder's server.jar (${(st.size / 1048576).toFixed(1)} MB).`);
+  console.log(`Note: mc-local cannot check which Java your jar needs, so it will not warn about the Java version. If the server fails with a Java error, run ${hint("[8]", "mc-local java 21")} (or 17 / 25) and pass --java.`);
+  console.log(`Start it: ${hint("[1]", "mc-local start")}. Mods, worlds, backups and the rest work as usual.`);
+}
+
 async function install(dir, type, version, flags) {
-  if (!type || !version) throw new Error(`Usage: mc-local install <${SERVER_TYPES.join("|")}> <version|latest>`);
+  if (!type || !version) throw new Error(`Usage: mc-local install <${SERVER_TYPES.join("|")}|${CUSTOM_TYPE}> <version|latest|path to a .jar>`);
   type = type.toLowerCase(); // "Paper" is how the name is written
-  if (!SERVER_TYPES.includes(type)) throw new Error(`Unknown type: ${type} (use ${SERVER_TYPES.join(", ")})`);
+  if (type === CUSTOM_TYPE) return installCustomJar(dir, version, flags);
+  if (!SERVER_TYPES.includes(type)) throw new Error(`Unknown type: ${type} (use ${SERVER_TYPES.join(", ")}, or ${CUSTOM_TYPE} <file.jar>)`);
   if (!flags["print-url"] && isRunning(dir)) throw new Error(`Stop the server first (${hint("[2]", "mc-local stop")}) — it is using the files an install replaces.`);
   const versionHint = (err) => /HTTP 40[04]/.test(err.message) ? new Error(`${err.message} — is ${version} a valid ${type} version?`) : err;
   const target = await resolveDownload(type, version).catch((err) => { throw versionHint(err); });
@@ -2503,6 +2544,9 @@ async function update(dir, flags) {
       "Or let it update by itself once nobody is playing: mc-local update --when-empty");
   }
   const cfg = loadConfig(dir);
+  if (cfg.type === CUSTOM_TYPE) {
+    throw new Error(`This server runs a jar you supplied (${hint("type custom", "mc-local install custom")}), so mc-local does not know where a newer one would come from. Get the new jar yourself, then run: ${hint("[5] Install", "mc-local install custom <new-server.jar>")} — worlds, mods and settings are kept.`);
+  }
   const target = await resolveDownload(cfg.type, "latest");
   if (flags["print-url"]) return console.log(target.url);
   if (cfg.version === target.version && cfg.loader === target.loader && !flags.force) {
@@ -3632,7 +3676,7 @@ function servers(root) {
   if (!names.length) {
     if (existsSync(join(root, "mc-local.json"))) {
       const cfg = loadConfigForMenu(root).cfg;
-      return console.log(`This folder is a server: ${cfg.type} ${cfg.version}, port ${cfg.port}, ${isRunning(root) ? "running" : "stopped"} (${root}).`);
+      return console.log(`This folder is a server: ${typeLabel(cfg)}, port ${cfg.port}, ${isRunning(root) ? "running" : "stopped"} (${root}).`);
     }
     return console.log(`No servers here (${root}). A server is a folder holding mc-local.json. Make one: mc-local menu --dir ${root}`);
   }
@@ -3641,7 +3685,7 @@ function servers(root) {
     const dir = join(root, name);
     const { cfg, broken } = loadConfigForMenu(dir);
     const state = broken ? "settings damaged" : isRunning(dir) ? `running (pid ${readPid(dir)})` : "stopped";
-    console.log(`  ${name.padEnd(20)} ${`${cfg.type} ${cfg.version}`.padEnd(16)} port ${String(cfg.port).padEnd(6)} ${state}`);
+    console.log(`  ${name.padEnd(20)} ${typeLabel(cfg).padEnd(24)} port ${String(cfg.port).padEnd(6)} ${state}`);
   }
   console.log(dim(`  Open one: mc-local menu --dir ${join(root, names[0])}   (or: mc-local menu --dir ${root} to pick)`));
 }
@@ -4052,7 +4096,7 @@ async function menu(dir) {
       const d = join(dir, n);
       const { cfg, broken } = loadConfigForMenu(d);
       const state = broken ? "settings damaged" : isRunning(d) ? `running (pid ${readPid(d)})` : "stopped";
-      console.log(`  ${amber(`[${i + 1}]`)} ${n.padEnd(20)} ${dim(`${cfg.type} ${cfg.version}`)}  port ${cfg.port}  ${state}`);
+      console.log(`  ${amber(`[${i + 1}]`)} ${n.padEnd(20)} ${dim(typeLabel(cfg))}  port ${cfg.port}  ${state}`);
     });
     console.log(`  ${amber("[N]")} ${t.pickNew}   ${amber("[0]")} ${t.m0}`);
     const pick = await ask(`\n  ${t.choose} ${amber(`1-${names.length}, N`)}: `);
@@ -4329,7 +4373,7 @@ async function menuFor(dir, { fromRoot = false } = {}) {
     console.log(`\n${line}\n  ${amber(t.title)}  ${dim("· mc-local")}\n${line}`);
     console.log(`  ${t.folder} ${dir}`);
     console.log(`  ${t.status} ${running ? green(t.running(readPid(dir))) : dim(t.stopped)}`);
-    console.log(`  ${t.server} ${hasJar ? `${cfg.type} ${cfg.version}` : red(t.notInstalled)}   ${t.ram} ${cfg.ram_mb} MB   ${t.port} ${cfg.port}`);
+    console.log(`  ${t.server} ${hasJar ? typeLabel(cfg) : red(t.notInstalled)}   ${t.ram} ${cfg.ram_mb} MB   ${t.port} ${cfg.port}`);
     console.log(`  ${t.java} ${cfg.java}${problem ? red(t.needsJava(problem.need || "?")) : hasJar ? green("  ✓") : ""}`);
     if (running) {
       console.log(`  ${t.join} ${amber(`localhost:${cfg.port}`)}${lan ? dim(t.lan(`${lan}:${cfg.port}`)) : ""}`);

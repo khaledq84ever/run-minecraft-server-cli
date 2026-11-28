@@ -225,6 +225,12 @@ running. A server folder still opens straight into its own menu, so the one-clic
 and its libraries and leaves `quilt-server-launch.jar`; `start` boots from that jar. Quilt loads Fabric mods as well as
 Quilt ones, so `mods/`, `[M]` and Modrinth work the same way, and Modrinth's `quilt` loader is used when searching or
 checking for updates. Verified against the live installer on Minecraft 26.3 (loader 0.30.2, "Done (4.109s)").
+**Your own jar.** `mc-local install custom <file.jar>` runs a server jar you already have — a build from another machine,
+an older version you kept, a modpack's included server jar. Nothing is downloaded: the file is checked to be a real jar
+(its zip header, not just its name), copied beside a temporary name and renamed into place, so a failed copy leaves the
+previous `server.jar` untouched. mc-local cannot know which Java such a jar needs, so it says so instead of guessing —
+pick one with `--java` or `mc-local java 21`. Worlds, mods, backups and every other command work as usual, and `update`
+explains that a newer jar has to come from you.
 A **Fabric** install offers **[Fabric API](https://modrinth.com/mod/fabric-api)** (`--fabric-api` on the command line, or
 `[Y/n]` in the menu) — most Fabric mods need it, and a server missing it fails with a mod-loading error that never names
 the reason. It is never added silently, and if it cannot be fetched the server itself still installs.

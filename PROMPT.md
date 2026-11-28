@@ -70,6 +70,12 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   close() (removes its own data/end listeners and pauses stdin): the picker must call it before handing the keyboard to
   a server's menu, and menuFor must call it before returning, or the process stays alive with stdin resumed. [B] is only
   offered when fromRoot.
+- install custom <file.jar>: installCustomJar() — CUSTOM_TYPE is deliberately NOT in SERVER_TYPES (those are the
+  downloadable engines), but CONFIG_RULES.type accepts it and typeLabel() shows "custom (your own jar)". It verifies the
+  zip header (0x04034b50) instead of the name, copies to server.jar.<pid>.part then renames, and refuses while running.
+  start needs no change: a custom server is not MODDED/quilt, so it takes the "-jar server.jar" path. requiredJava()
+  returns null for it, which javaProblem() treats as "no version check" — the install message says so rather than
+  guessing. update() refuses with advice instead of hitting the unknown-type error.
 - Quilt: INSTALLER_TYPES = forge/neoforge/quilt share installModded, but the commands differ. Quilt's installer is
   `install server <mc> <loader> --install-dir=. --download-server`, and its marker of success is quilt-server-launch.jar
   (not an argument file): an installer that exits 0 without writing it is a failure. The loader is the newest STABLE one

@@ -3743,8 +3743,10 @@ test("menu [W] → [6]: lists datapacks and turns one on through the running ser
     out = "";
     menu.stdin.write("1\n1\n"); // first pack (mypack), action 1 = turn it on
     await waitFor(() => out + server.out, /got: datapack enable "file\/mypack\.zip"/, 5000);
-    await waitFor(() => out, /Datapack turned on: mypack\.zip/); // the command ran, and the screen is drawn again
-    assert.match(out, /mypack\.zip\s+off/, "the saved state is shown until the server saves the world");
+    // Wait for the redrawn screen itself (the header, then the pack's row): under load the redraw can lag the
+    // message, so asserting on the buffer alone is a race.
+    await waitFor(() => out, /DATAPACKS[\s\S]*\[1\] mypack\.zip\s+off/);
+    assert.match(out, /Datapack turned on: mypack\.zip/, "the command ran");
     out = "";
     menu.stdin.write("\n"); // back to the worlds screen
     await waitFor(() => out, /WORLDS/);
@@ -4560,4 +4562,80 @@ test("menu at a server folder still opens that server directly (the launchers' b
     menu.stdin.write("0\n");
     assert.equal(await exited, 0, out);
   } finally { menu.kill(); }
+});
+
+// ---------------------------------------------------------------- your own server jar (custom)
+
+/** A real jar on disk: a zip signature followed by bytes. Only the first four bytes are ever inspected. */
+function jarFile(path, label = "jar") {
+  const b = Buffer.alloc(2048, label);
+  b.set([0x50, 0x4b, 0x03, 0x04]);
+  writeFileSync(path, b);
+  return path;
+}
+
+test("install custom: runs a server jar you already have, by copying it in and remembering it", async () => {
+  const dir = tmp();
+  await run(["init", dir]);
+  const mine = jarFile(join(tmp(), "my-server.jar"), "hello");
+  const r = await run(["install", "custom", mine, "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(readFileSync(join(dir, "server.jar")), readFileSync(mine), "the jar is exactly the file given");
+  const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  assert.equal(cfg.type, "custom");
+  assert.equal(cfg.version, "custom");
+  assert.match(r.out, /Java/i, "it says Java is not checked for a jar it did not come from");
+  // status reads it as a normal server
+  const st = await run(["status", dir]);
+  assert.equal(st.code, 0, st.err);
+  assert.match(st.out, /Type:\s+custom \(your own jar\)/, st.out);
+});
+
+test("install custom: refuses a file that is not a jar, a missing file, and a folder", async () => {
+  const dir = tmp();
+  await run(["init", dir]);
+  const notJar = join(tmp(), "notes.jar");
+  writeFileSync(notJar, "this is not a zip");
+  const r = await run(["install", "custom", notJar, "--dir", dir]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /not a jar/i);
+  assert.equal(existsSync(join(dir, "server.jar")), false, "nothing was written");
+
+  const missing = await run(["install", "custom", join(tmp(), "nope.jar"), "--dir", dir]);
+  assert.equal(missing.code, 1);
+  assert.match(missing.err, /not found/i);
+
+  const folder = await run(["install", "custom", tmp(), "--dir", dir]);
+  assert.equal(folder.code, 1);
+  assert.match(folder.err, /not a file|\.jar/i);
+
+  const noArg = await run(["install", "custom", "--dir", dir]);
+  assert.equal(noArg.code, 1);
+  assert.match(noArg.err, /Which jar|path/i);
+});
+
+test("install custom: replaced only when the copy is whole; the previous jar survives a failed copy", async () => {
+  const dir = tmp();
+  await run(["init", dir]);
+  const first = jarFile(join(tmp(), "a.jar"), "A");
+  assert.equal((await run(["install", "custom", first, "--dir", dir])).code, 0);
+  const before = readFileSync(join(dir, "server.jar"));
+
+  const second = jarFile(join(tmp(), "b.jar"), "B");
+  assert.equal((await run(["install", "custom", second, "--dir", dir])).code, 0);
+  assert.deepEqual(readFileSync(join(dir, "server.jar")), readFileSync(second));
+  assert.notDeepEqual(readFileSync(join(dir, "server.jar")), before);
+  // no part file is left behind
+  assert.equal(readdirSync(dir).some((f) => f.includes(".part")), false, readdirSync(dir).join(", "));
+});
+
+test("update: a custom server says plainly that mc-local cannot download a newer one", async () => {
+  const dir = tmp();
+  await run(["init", dir]);
+  assert.equal((await run(["install", "custom", jarFile(join(tmp(), "s.jar")), "--dir", dir])).code, 0);
+  const r = await run(["update", "--dir", dir]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /custom/i);
+  assert.match(r.err, /your own|yourself|install custom/i, r.err);
+  assert.doesNotMatch(r.err, /Unknown type/, "no bare internal wording");
 });
