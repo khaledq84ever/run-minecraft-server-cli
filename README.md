@@ -69,11 +69,15 @@ Plain-text replies on purpose — `cmd.exe` + `curl` can parse them with zero de
 
 Works the same on **Windows, macOS and Linux**. Download this repo (Code → Download ZIP), unzip it, then:
 
-| OS | Double-click | or in a terminal |
-|---|---|---|
-| Windows 10/11 | `Minecraft-Server.bat` | `Minecraft-Server.bat` |
-| macOS | `Minecraft-Server.command` (first time: right-click → Open) | `./minecraft-server.sh` |
-| Linux | `minecraft-server.sh` (run in terminal) | `./minecraft-server.sh` |
+| OS | Double-click (menu) | Double-click (start now) | or in a terminal |
+|---|---|---|---|
+| Windows 10/11 | `Minecraft-Server.bat` | `Minecraft-Server-Start.bat` | `Minecraft-Server.bat` |
+| macOS | `Minecraft-Server.command` (first time: right-click → Open) | `./minecraft-server.sh --start` | `./minecraft-server.sh` |
+| Linux | `minecraft-server.sh` (run in terminal) | `./minecraft-server.sh --start` | `./minecraft-server.sh` |
+
+`--start` (or `mc-local menu --start`) skips the menu and makes the window the **server console** straight away: type
+server commands there, and `stop` saves the world and shuts it down. With no server installed yet it says so in one
+line rather than opening a menu.
 
 ```
   ══════════════════════════════════════════════════

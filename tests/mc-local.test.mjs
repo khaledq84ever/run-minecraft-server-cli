@@ -4639,3 +4639,47 @@ test("update: a custom server says plainly that mc-local cannot download a newer
   assert.match(r.err, /your own|yourself|install custom/i, r.err);
   assert.doesNotMatch(r.err, /Unknown type/, "no bare internal wording");
 });
+
+// ---------------------------------------------------------------- auto-start into the console
+
+test("menu --start: goes straight into the server console, and leaves when the server stops", async () => {
+  const { dir } = await fakeServer();
+  const menu = spawn(process.execPath, [CLI, "menu", "--start", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /Done \(/); // started without any menu being drawn
+    assert.doesNotMatch(out, /MINECRAFT SERVER/, "no menu screen");
+    assert.doesNotMatch(out, /Choose 0-9/, "no prompt");
+    menu.stdin.write("stop\n"); // the console takes commands directly
+    await waitFor(() => out, /Server stopped\./);
+    assert.equal(await exited, 0, out);
+    assert.doesNotMatch(out, /Press Enter/, "it does not return to a menu it never showed");
+    assert.doesNotMatch(out, /return to the menu/, "its console hint does not promise a menu");
+  } finally { menu.kill(); }
+});
+
+test("menu --start: refuses in words when there is no server, instead of opening the menu", async () => {
+  const dir = tmp();
+  const menu = spawn(process.execPath, [CLI, "menu", "--start", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  const code = await exited;
+  assert.match(out, /No server installed yet/i, out);
+  assert.doesNotMatch(out, /MINECRAFT SERVER/);
+  assert.equal(code, 0);
+});
+
+test("the launchers can start the server straight away (--start), and the menu stays the default", () => {
+  const read = (f) => readFileSync(fileURLToPath(new URL(`../${f}`, import.meta.url)), "utf8");
+  // Windows: a second, clearly named launcher that goes straight into the console.
+  assert.match(read("Minecraft-Server-Start.bat"), /mc-local\.mjs" menu --start --dir "%~dp0server"/);
+  assert.match(read("Minecraft-Server.bat"), /mc-local\.mjs" menu --dir "%~dp0server"/, "the plain launcher still opens the menu");
+  // Linux/macOS: the same script, with --start passed through.
+  assert.match(read("minecraft-server.sh"), /menu \$\{1:\+--start\} --dir/);
+  assert.match(read("Minecraft-Server.command"), /minecraft-server\.sh" "\$@"/, "macOS forwards its arguments, so --start works there too");
+});

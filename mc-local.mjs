@@ -25,6 +25,7 @@ Usage: mc-local <command> [args] [options]
 
 Commands:
   menu                    Interactive menu (what the double-click launchers open)
+  menu --start            Run the server straight away in this window (the console), no menu
   init [dir]              Create server directory with default files
   install <type> <ver>    Install a server: paper, vanilla, fabric, purpur, forge, neoforge, quilt; <ver> may be 'latest'
   install custom <file.jar>  Run a server jar you already have (nothing is downloaded; copied in as server.jar)'
@@ -105,7 +106,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.33.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.34.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -3746,6 +3747,7 @@ const MENU_TEXT = {
     noServer: "\n  No server installed yet — choose [5] first.",
     noServerShort: "  No server installed yet — choose [5] first.",
     consoleHint: "\n  Server console — type 'stop' to save and return to the menu.\n",
+    consoleHintNoMenu: "\n  Server console — type server commands here; 'stop' saves the world and shuts it down.\n",
     welcome: "\n  Welcome! There's no Minecraft server in this folder yet.",
     setupAsk: "  Set up the newest Minecraft server (Paper) and its Java now? [Y/n] ",
     shareAskFirst: "\n  Let friends anywhere join over the internet (free tunnel, bore.pub — no router setup)? [Y/n] ",
@@ -3915,6 +3917,7 @@ const MENU_TEXT = {
     noServer: "\n  لا يوجد سيرفر مثبّت بعد — اختر [5] أولاً.",
     noServerShort: "  لا يوجد سيرفر مثبّت بعد — اختر [5] أولاً.",
     consoleHint: "\n  وحدة تحكم السيرفر — اكتب stop للحفظ والرجوع إلى القائمة.\n",
+    consoleHintNoMenu: "\n  وحدة تحكم السيرفر — اكتب أوامر السيرفر هنا؛ و stop يحفظ العالم ويوقفه.\n",
     welcome: "\n  أهلاً! لا يوجد سيرفر ماينكرافت في هذا المجلد بعد.",
     setupAsk: "  تجهيز أحدث سيرفر ماينكرافت (Paper) مع Java الخاص به الآن؟ [Y/n] ",
     shareAskFirst: "\n  السماح للأصدقاء في أي مكان بالدخول عبر الإنترنت (نفق مجاني bore.pub — بدون إعداد الراوتر)؟ [Y/n] ",
@@ -4083,8 +4086,8 @@ const saidNo = (a) => /^(n|off$|ل)/i.test(a);
 const saidYes = (a) => /^(y|on$|ن)/i.test(a);
 
 /** `menu` — one server, or a launcher root holding several: then it asks which one first. */
-async function menu(dir) {
-  if (!isLauncherRoot(dir)) return void await menuFor(dir);
+async function menu(dir, { autoStart = false } = {}) {
+  if (!isLauncherRoot(dir)) return void await menuFor(dir, { autoStart });
   let input = lineInput();
   const ask = async (q) => { const a = await input.ask(q); if (a === null) process.exit(0); return a.trim(); };
   for (;;) {
@@ -4126,7 +4129,7 @@ async function menu(dir) {
 }
 
 /** The menu for one server. Returns true when the user asked to go back to the server picker (a launcher root). */
-async function menuFor(dir, { fromRoot = false } = {}) {
+async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
   mkdirSync(dir, { recursive: true });
   if (!existsSync(join(dir, "mc-local.json"))) await init(dir, {}, { quiet: true });
   const input = lineInput();
@@ -4171,7 +4174,7 @@ async function menuFor(dir, { fromRoot = false } = {}) {
       if (!saidYes(await askLine(T().eulaAsk2))) return console.log(red(T().eulaNo));
       args = [...args, "--accept-eula"];
     }
-    console.log(amber(T().consoleHint));
+    console.log(amber(autoStart ? T().consoleHintNoMenu : T().consoleHint));
     await run(...args);
   };
 
@@ -4342,6 +4345,20 @@ async function menuFor(dir, { fromRoot = false } = {}) {
       await run("gamerules", "set", name, typed);
     }
   };
+
+  if (autoStart) {
+    // --start: straight into the console (the launcher's "just run my server"), and out when it stops.
+    // Checked before the first-run offer, so a folder with no server is refused in words, not asked a question
+    // the person did not come for.
+    if (!serverInstalled(dir, loadConfigForMenu(dir).cfg)) {
+      console.log(red(T().noServer));
+      input.close();
+      return false;
+    }
+    await startHere();
+    input.close();
+    return false;
+  }
 
   // First run: one Enter sets up the newest Paper server and the Java it needs.
   if (!serverInstalled(dir, loadConfigForMenu(dir).cfg) && !isRunning(dir)) {
@@ -4682,7 +4699,7 @@ const OPTIONS = {
   "accept-eula": { type: "boolean" }, "auto-restart": { type: "string" }, "start-timeout": { type: "string" }, watchdog: { type: "string" }, motd: { type: "string" },
   "when-empty": { type: "boolean" }, cancel: { type: "boolean" }, "restart-daily": { type: "string" },
   seed: { type: "string" }, type: { type: "string" }, yes: { type: "boolean" }, name: { type: "string" },
-  update: { type: "boolean" }, "fabric-api": { type: "boolean" },
+  update: { type: "boolean" }, "fabric-api": { type: "boolean" }, start: { type: "boolean" },
 };
 
 /** `command` sends the rest of the line exactly as typed. Minecraft commands are full of negative numbers
@@ -4734,7 +4751,7 @@ const dir = resolve(flags.dir || (DIR_COMMANDS.includes(cmd) && positionals[1]) 
 try {
   switch (cmd) {
     case "menu":
-      await menu(dir);
+      await menu(dir, { autoStart: Boolean(flags.start) });
       break;
     case "servers":
       servers(dir);

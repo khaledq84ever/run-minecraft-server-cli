@@ -63,6 +63,12 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
 - ch-cli: options a command does not have, or without a value, are errors; ids copied from `list` with their …
   work; non-JSON error replies are reported by HTTP status.
 
+- menu --start (v1.34.0): menuFor(dir, {autoStart}) goes straight to startHere() — the Java offer, the EULA question
+  and the console — then returns and closes stdin. The check for "no server installed" sits BEFORE the first-run
+  "set up Paper?" offer, so a folder with no server is refused in words instead of waiting for an answer. Its console
+  hint is consoleHintNoMenu ("stop saves and shuts down") because there is no menu to return to. Launchers:
+  Minecraft-Server-Start.bat (Windows, same node checks as the menu one), minecraft-server.sh --start, and
+  Minecraft-Server.command forwards "$@". The menu remains the default everywhere.
 - several servers / item 44: isLauncherRoot(dir) is true only when dir has NO mc-local.json and at least one child
   folder does — a server folder never counts, so `menu --dir <root>/server` from the launchers is unchanged. servers()
   lists them (serverDirs: child folders holding mc-local.json, sorted). menu() shows the picker, then calls

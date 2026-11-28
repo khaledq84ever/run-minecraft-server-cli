@@ -158,6 +158,11 @@ test("Minecraft-Server.bat without mc-local.mjs next to it (opened inside a zip)
   assert.match(out, /Extract All/);
 });
 
+test("Minecraft-Server-Start.bat has CRLF line endings too", () => {
+  const text = readFileSync(fileURLToPath(new URL("../Minecraft-Server-Start.bat", import.meta.url)), "latin1");
+  assert.equal(text.split("\n").length, text.split("\r\n").length, "every line ends in CRLF");
+});
+
 test("Minecraft-Server.bat has CRLF line endings (cmd.exe misreads LF-only labels)", () => {
   const text = readFileSync(LOCAL_BAT, "latin1");
   assert.equal(text.split("\n").length, text.split("\r\n").length, "every line ends in CRLF");

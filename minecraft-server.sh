@@ -18,4 +18,6 @@ if ! node -e 'process.exit(+process.versions.node.split(".")[0] >= 22 ? 0 : 1)';
   exit 1
 fi
 
-exec node ./mc-local.mjs menu --dir "$(pwd)/server"
+# ./minecraft-server.sh          the menu
+# ./minecraft-server.sh --start  straight into the server console (no menu)
+exec node ./mc-local.mjs menu ${1:+--start} --dir "$(pwd)/server"
