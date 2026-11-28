@@ -99,6 +99,7 @@ Options:
   --type <kind>           worlds new: default, flat, amplified or large_biomes (written the 1.16+ way)
   --yes                   worlds delete: skip the typed confirmation (scripts; the world is kept aside anyway)
   --name <name>           worlds import: the folder name to import it as (default: from the folder or zip name)
+  --copy-to <folder>      backup/init: also copy each backup to this folder (another disk); off = stop copying
   --fabric-api            install fabric: also add Fabric API to mods/ (most Fabric mods need it)
 
   --java/--ram/--port/--share/--backup-every/--keep/--auto-restart/--start-timeout/--watchdog/--restart-daily are saved to mc-local.json and used from then on.
@@ -109,7 +110,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.40.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.42.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -176,13 +177,14 @@ const CONFIG_RULES = {
   restart_daily: [(v) => v === undefined || (typeof v === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(v)), 'a time like "04:00" (24-hour)', "mc-local init --restart-daily HH:MM|off"],
   start_timeout_min: [(v) => v === undefined || (Number.isInteger(v) && v >= 0 && v <= 1440), "a whole number of minutes, 0 to 1440", "mc-local init --start-timeout <minutes>"],
   java: [(v) => typeof v === "string" && v !== "" && !/["\r\n]/.test(v), "the path of the java program", "mc-local java"],
+  backup_copy_to: [(v) => v === undefined || (typeof v === "string" && v.trim() !== "" && !/["\r\n]/.test(v)), "a folder path, or leave it out", "mc-local init --copy-to <folder>|off"],
   type: [(v) => v === CUSTOM_TYPE || SERVER_TYPES.includes(v), `one of ${SERVER_TYPES.join(", ")} (or ${CUSTOM_TYPE})`, "mc-local install <type> <version>"],
   // Part of a path under libraries/: digits first, no slashes.
   lang: [(v) => v === undefined || v === "en" || v === "ar", '"en" or "ar"', "mc-local init --lang en|ar"],
   loader: [(v) => v === undefined || (typeof v === "string" && /^\d[\w.+-]*$/.test(v)), 'a Forge/NeoForge version like "26.3.0.113"', "mc-local install <type> <version>"],
   version: [(v) => typeof v === "string" && v !== "", 'a version in quotes, like "1.21.1"', "mc-local install <type> <version>"],
 };
-const FLAG_KEYS = { ram: "ram_mb", port: "port", "backup-every": "backup_every_min", keep: "backup_keep", share: "share", java: "java", lang: "lang", "auto-restart": "auto_restart", "start-timeout": "start_timeout_min", watchdog: "watchdog", "restart-daily": "restart_daily" };
+const FLAG_KEYS = { ram: "ram_mb", port: "port", "backup-every": "backup_every_min", keep: "backup_keep", share: "share", java: "java", lang: "lang", "auto-restart": "auto_restart", "start-timeout": "start_timeout_min", watchdog: "watchdog", "restart-daily": "restart_daily", "copy-to": "backup_copy_to" };
 /** The settings the given command-line flags are about to replace (so a bad saved value doesn't block its own fix). */
 const replacedBy = (flags) => Object.keys(FLAG_KEYS).filter((f) => flags[f] !== undefined).map((f) => FLAG_KEYS[f]);
 
@@ -313,6 +315,13 @@ function applyFlags(dir, cfg, flags) {
     changed = true;
   }
   if (flags.ram !== undefined) { cfg.ram_mb = positiveInt("ram", flags.ram, 1_048_576, 512); changed = true; } // MC needs 512+
+  if (flags["copy-to"] !== undefined) {
+    const v = String(flags["copy-to"]).trim();
+    if (/^off$/i.test(v)) delete cfg.backup_copy_to;
+    else if (v === "") throw new Error("--copy-to needs a folder path (or off to stop copying)");
+    else cfg.backup_copy_to = resolve(dir, v);
+    changed = true;
+  }
   if (flags.share !== undefined) {
     if (!/^(on|off)$/i.test(flags.share)) throw new Error("--share must be on or off");
     cfg.share = /^on$/i.test(flags.share);
@@ -1786,7 +1795,8 @@ async function serverStatus(dir) {
   if (running && !consoleReachable) console.log(`Console:   gone — the mc-local console that started it was closed, so typed commands cannot reach it; "mc-local stop" still saves and stops it.`);
   else if (running) console.log(`Console:   reachable (${hint("[4] Send a command", "mc-local command <cmd>")}, ${hint("[2] Stop", "mc-local stop")})`);
   console.log(`Sharing:   ${cfg.share ? "on — friends anywhere join through bore.pub" : "off"}`);
-  console.log(`Backups:   ${cfg.backup_every_min > 0 ? `every ${cfg.backup_every_min} min, keep ${cfg.backup_keep}` : "manual only"}`);
+  console.log(`Backups:   ${cfg.backup_every_min > 0 ? `every ${cfg.backup_every_min} min, keep ${cfg.backup_keep}` : "manual only"}` +
+    (cfg.backup_copy_to ? `  (copied to ${cfg.backup_copy_to})` : ""));
   const last = listBackups(dir)[0];
   console.log(`Last:      ${last ? `${last.name} (${ago(last.mtimeMs)})` : "no backup yet — mc-local backup"}`);
   // The world the server plays: its size, seed and spawn point, read from its own level.dat (nothing guessed).
@@ -2370,6 +2380,9 @@ function modFiles(dir, cfg) {
 
 const MOD_OFF = ".disabled"; // a mod turned off is <name>.jar.disabled: Fabric, Forge and NeoForge load only .jar files
 
+/** mkdir -p that answers false instead of throwing (a folder that cannot be created is a condition, not a crash). */
+const mkdirSafe = (dir) => { try { mkdirSync(dir, { recursive: true }); return true; } catch { return false; } };
+
 /** Every mod file in <dir>/mods, on (.jar) and off (.jar.disabled), sorted by name. */
 /** The jars in a content folder (mods/ or plugins/): <name>.jar is on, <name>.jar.disabled is off. */
 function contentList(dir, folder = "mods") {
@@ -2417,8 +2430,19 @@ function content(dir, { kind, folderName, allowed, wrongAdvice }) {
     // The server loads these when it starts and keeps the files open (Windows won't let them be moved then).
     if (isRunning(dir)) throw new Error(`Stop the server first (${hint("[2]", "mc-local stop")}) — ${kind}s are loaded when it starts.`);
     if (action === "remove") {
-      unlinkSync(join(folder, m.file));
-      return console.log(`Removed ${m.name}.`);
+      // Kept, not deleted: a world backup does not hold mods, so this file would otherwise be gone for good. Loaders
+      // ignore subfolders (Fabric and Forge read only the top level, Bukkit only plugins/ itself), so removed/ is
+      // never loaded — and the file can be copied back out if the removal was a mistake.
+      const aside = join(folder, "removed");
+      if (!mkdirSafe(aside)) {
+        return console.log(`Removed ${m.name} from ${folderName}/ — the file itself could not be moved aside (${aside} could not be created), so it was deleted.`);
+      }
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      const stem = m.name.replace(/\.jar$/i, "");
+      let to = join(aside, `${stem}-${stamp}.jar`);
+      for (let n = 2; existsSync(to); n++) to = join(aside, `${stem}-${stamp}-${n}.jar`);
+      renameSync(join(folder, m.file), to);
+      return console.log(`Removed ${m.name} from ${folderName}/ — it is kept in ${folderName}/removed/ (${basename(to)}), so a mistake can be undone: copy it back to ${folderName}/.`);
     }
     if (m.on === (action === "on")) return console.log(`${m.name} is already ${action}.`);
     const to = m.on ? m.file + MOD_OFF : m.name;
@@ -2878,6 +2902,39 @@ function writeZip(zipPath, root, folders) {
   return { files: entries.length, skipped };
 }
 
+/** Copies a finished backup to the second location in the settings, if there is one, and checks the copy with a
+ *  sha256 hash. A backup on the same disk as the world is not a backup against that disk failing — this is the copy
+ *  that is. A copy that fails never fails the backup: the local file is already safe, so the message says exactly
+ *  what exists and what does not. */
+async function copyBackup(backupPath) {
+  const dir = dirname(backupPath);
+  const target = loadConfig(dir).backup_copy_to;
+  if (!target) return;
+  const name = basename(backupPath);
+  // The folder itself may be created, but not a whole tree: "/media/usb2/…" typed as "/media/usb22/…" would
+  // otherwise quietly make a folder nobody mounts.
+  try {
+    if (!existsSync(target)) {
+      if (!existsSync(dirname(target))) throw new Error(`its parent folder ${dirname(target)} does not exist`);
+      mkdirSync(target, { recursive: true });
+      console.log(`Made the copy folder ${target}.`);
+    }
+    if (!statSync(target).isDirectory()) throw new Error("it is a file, not a folder");
+    const dest = join(target, name);
+    const part = `${dest}.${process.pid}.part`;
+    const hash = () => createHash("sha256").update(readFileSync(backupPath)).digest("hex");
+    const before = hash();
+    copyFileSync(backupPath, part);
+    if (createHash("sha256").update(readFileSync(part)).digest("hex") !== before) throw new Error("the copy does not match the backup (a failing disk?)");
+    renameSync(part, dest); // whole or not at all
+    console.log(`Also copied to ${dest} (checked with sha256).`);
+  } catch (err) {
+    try { const p = join(target, `${name}.${process.pid}.part`); if (existsSync(p)) unlinkSync(p); } catch {}
+    console.warn(`Warning: the backup was made, but it was NOT copied to ${target} (${err.message}). ` +
+      "It exists only on this disk. Fix the path with: mc-local init --copy-to <folder>");
+  }
+}
+
 /** Deletes the oldest automatic backups beyond `keep`. Manual backups are never touched. */
 function pruneAutoBackups(dir, keep) {
   const autos = listBackups(dir).filter((b) => b.name.startsWith("backup-auto-"));
@@ -2935,6 +2992,7 @@ async function backup(dir, { auto = false } = {}) {
   if (result.skipped.length) console.warn(`Skipped ${result.skipped.length} file(s) in use: ${result.skipped.slice(0, 5).join(", ")}`);
   const size = statSync(backupPath).size;
   console.log(`Backup saved: ${backupPath} (${(size / 1024 / 1024).toFixed(1)} MB)`);
+  await copyBackup(backupPath);
   if (auto) pruneAutoBackups(dir, loadConfig(dir).backup_keep);
 }
 
@@ -4812,7 +4870,7 @@ const OPTIONS = {
   "accept-eula": { type: "boolean" }, "auto-restart": { type: "string" }, "start-timeout": { type: "string" }, watchdog: { type: "string" }, motd: { type: "string" },
   "when-empty": { type: "boolean" }, cancel: { type: "boolean" }, "restart-daily": { type: "string" },
   seed: { type: "string" }, type: { type: "string" }, yes: { type: "boolean" }, name: { type: "string" },
-  update: { type: "boolean" }, "fabric-api": { type: "boolean" }, start: { type: "boolean" },
+  update: { type: "boolean" }, "fabric-api": { type: "boolean" }, start: { type: "boolean" }, "copy-to": { type: "string" },
 };
 
 /** `command` sends the rest of the line exactly as typed. Minecraft commands are full of negative numbers
@@ -4937,7 +4995,15 @@ try {
     }
     case "backup":
       if (positionals[1] === "verify") verifyBackup(dir, positionals[2]);
-      else await backup(dir, { auto: !!flags.auto });
+      else {
+        // --copy-to is saved like the other settings ("used from then on"), so a one-off is also a lasting choice.
+        if (flags["copy-to"] !== undefined) {
+          const cfg = loadConfig(dir, replacedBy(flags));
+          applyFlags(dir, cfg, flags);
+          saveConfig(dir, cfg);
+        }
+        await backup(dir, { auto: !!flags.auto });
+      }
       break;
     case "restore":
       await restore(dir, positionals[1], flags);

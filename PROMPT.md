@@ -63,6 +63,11 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
 - ch-cli: options a command does not have, or without a value, are errors; ids copied from `list` with their …
   work; non-JSON error replies are reported by HTTP status.
 
+- backup --copy-to / backup_copy_to (v1.42.0): copyBackup(backupPath) runs inside backup() after the zip is renamed, so
+  automatic and manual backups both copy. It creates the target only when its PARENT exists (a typo must not make a
+  tree), writes <name>.<pid>.part, compares sha256 of the copy against a fresh hash of the original, then renames.
+  Failure is a warning, never a failed backup. The flag is applied in the backup command through applyFlags+saveConfig
+  (it is a saved setting, like --ram); `off` deletes it; an empty value is an error. status prints "(copied to <path>)".
 - backup verify / [V] (v1.40.0): verifyBackup(dir, file) uses readZipIndex + readZipEntry (so the CRC and declared-size
   checks are the same code restore uses), rejects any entry outside a safe world folder, requires a level.dat under each
   top folder (the rule added in v1.39.0), and reads levelDataVersion on each level.dat. Read-only: safe while running.
@@ -206,6 +211,11 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   `next.id !== current.id`. --update reuses modrinthInstall (so sha512 checking, dependencies and the .disabled
   handling live in one place) and needs the server stopped; the check itself is safe while it runs. modrinthApiPost
   and fetchRetry({init}) send the POSTs with the same plain-word errors as the GETs.
+- remove keeps the file (v1.41.0): `mods remove` / `plugins remove` rename the jar into <folder>/removed/<stem>-<time>.jar
+  instead of unlinking it — a world backup holds only worlds, so deleting a mod would be unrecoverable. mkdirSafe()
+  answers false rather than throwing when that folder cannot be created (then it says the file was deleted).
+  VERIFIED on a real Fabric 26.3 boot: a jar placed only in mods/removed/ was not loaded (log: "Loading 4 mods", zero
+  mentions of it). Two removals in the same second never collide (<stem>-<time>-2.jar).
 - plugins / [X]: content(dir, {kind, folderName, allowed, wrongAdvice}) is one implementation for both mods/ and
   plugins/ (list, off, on, remove; <name>.jar.disabled = off); mods() and plugins() are thin wrappers with the right
   allowed list and a wrongAdvice that names the command that does work. contentList(dir, folder) replaced modList.

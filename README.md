@@ -173,7 +173,10 @@ runs; installing needs it stopped.
 which the server skips) or back on, or delete it after asking. `mc-local plugins [list | off | on | remove]` is the
 command form. Asking `mc-local mods` on a Paper server now points at it instead of saying "no server installed".
 **[M] Mods** (Fabric, Forge and NeoForge servers) lists the mods in `server/mods`, turns one off or back on, or
-deletes it after asking. A mod that is off is kept as `<name>.jar.disabled`, which the loader skips, so you can try
+deletes it after asking. Removing keeps the file in `mods/removed/` (or `plugins/removed/`) rather than deleting it — a
+world backup does not contain mods, so this is the only undo there is; copy it back to `mods/` to restore it. Loaders do
+not read that subfolder (checked on a real Fabric 26.3 server: a jar left in `mods/removed/` was not loaded). A mod that
+is off is kept as `<name>.jar.disabled`, which the loader skips, so you can try
 the server without it and turn it back on later. Change mods while the server is stopped; they load when it starts.
 Before the first start the menu shows the [Minecraft EULA](https://aka.ms/MinecraftEULA) and asks if you agree
 (Enter = no). mc-local never accepts it for you; on the command line, pass `--accept-eula` once.
@@ -257,6 +260,11 @@ re-download).
   `.mc-local.ctl`), which types into the server console. So `stop` always saves the world — on Windows too, where
   killing the process would not. (`stop --force` kills a server whose console can't be reached;
   a pid left from before a reboot is ignored, so it can never hit an unrelated program.)
+- `--copy-to <folder>` (saved, like the other settings) copies every finished backup to a second location — another disk,
+  a network share, a USB drive. The copy is written to a temp name and renamed, its **sha256 is compared** with the
+  original, and only then is it reported. A backup on the same disk as the world is not a backup against that disk
+  failing; this is. A copy that fails never fails the backup: it warns, says the backup exists only on this disk, and
+  prints the command that fixes the path. A mistyped path whose parent does not exist is **not** silently created.
 - `backup verify [zip]` checks a backup **without restoring it**: every file must unpack to the size it declares and
   match its CRC, and every world folder in the archive must hold a `level.dat` — the same rules `restore` applies, so
   a backup that would be refused there is caught before you rely on it. It reads only, so it is safe while the server
