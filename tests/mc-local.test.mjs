@@ -2013,6 +2013,135 @@ test("menu [P]: whitelist and operators — lists, on/off while stopped, add/op/
   }
 });
 
+test("menu [G]: every game setting is shown, a bad value changes nothing, a good one is saved", async () => {
+  const { dir } = await fakeServer();
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  const props = () => readFileSync(join(dir, "server.properties"), "utf-8");
+  try {
+    await waitFor(() => out, /\[G\] Game settings/);
+    out = "";
+    menu.stdin.write("g\n");
+    await waitFor(() => out, /GAME SETTINGS/);
+    for (const row of ["Server name", "Difficulty", "Game mode", "Max players", "PvP", "View distance", "Simulation distance", "Hardcore", "Online mode"]) {
+      assert.match(out, new RegExp(`\\[\\d\\] ${row}`), out);
+    }
+    assert.match(out, /\[2\] Difficulty\s+normal/, out);
+
+    out = "";
+    menu.stdin.write("2\nbanana\n"); // not one of the four difficulties
+    await waitFor(() => out, /Not a valid Difficulty: peaceful, easy, normal, hard\. Nothing was changed\./);
+    assert.match(props(), /^difficulty=normal$/m, "a bad value writes nothing");
+    out = "";
+    menu.stdin.write("2\nhard; stop\n"); // typed text is a value, never a console command
+    await waitFor(() => out, /Not a valid Difficulty/);
+    assert.match(props(), /^difficulty=normal$/m);
+    out = "";
+    menu.stdin.write("2\nhard\n");
+    await waitFor(() => out, /Saved: Difficulty = hard\./);
+    assert.match(props(), /^difficulty=hard$/m);
+
+    out = "";
+    menu.stdin.write("4\n0\n"); // max players is 1-1000
+    await waitFor(() => out, /Not a valid Max players: 1-1000/);
+    assert.match(props(), /^max-players=20$/m);
+    out = "";
+    menu.stdin.write("4\n100\n");
+    await waitFor(() => out, /Saved: Max players = 100\./);
+    assert.match(props(), /^max-players=100$/m);
+
+    out = "";
+    menu.stdin.write("5\nmaybe\n"); // pvp is on or off
+    await waitFor(() => out, /Not a valid PvP: on\/off/);
+    menu.stdin.write("5\nn\n");
+    await waitFor(() => out, /Saved: PvP = off\./);
+    assert.match(props(), /^pvp=false$/m);
+
+    out = "";
+    menu.stdin.write("6\n64\n"); // view distance is 3-32
+    await waitFor(() => out, /Not a valid View distance: 3-32/);
+    out = "";
+    menu.stdin.write("6\n12\n");
+    await waitFor(() => out, /Saved: View distance = 12\./);
+    assert.match(props(), /^view-distance=12$/m);
+
+    out = "";
+    menu.stdin.write("9\nn\n"); // online mode off is saved, with a warning
+    await waitFor(() => out, /anyone can join with a cracked account/);
+    assert.match(props(), /^online-mode=false$/m);
+
+    out = "";
+    menu.stdin.write("8\ny\n"); // hardcore on is saved, with its warning too
+    await waitFor(() => out, /in hardcore, a player who dies can only watch/);
+    assert.match(props(), /^hardcore=true$/m);
+
+    out = "";
+    menu.stdin.write("\n\n0\n"); // Enter = back to the menu, then exit
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
+});
+
+test("menu [G]: the server name may be Arabic — saved as Java escapes, shown back as typed", async () => {
+  const { dir } = await fakeServer();
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /\[G\] Game settings/);
+    out = "";
+    menu.stdin.write("g\n1\nسيرفر أليكس\n");
+    await waitFor(() => out, /Saved: Server name = سيرفر أليكس\./);
+    // server.properties must stay ASCII: Java reads \uXXXX escapes back as these letters
+    assert.match(readFileSync(join(dir, "server.properties"), "utf-8"),
+      /^motd=\\u0633\\u064a\\u0631\\u0641\\u0631 \\u0623\\u0644\\u064a\\u0643\\u0633$/m);
+    await waitFor(() => out, /\[1\] Server name\s+سيرفر أليكس/);
+    out = "";
+    menu.stdin.write("\n\n0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
+});
+
+test("menu [G] while running: difficulty applies at once; the rest ask you to stop first", async () => {
+  const { dir } = await fakeServer();
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  const props = () => readFileSync(join(dir, "server.properties"), "utf-8");
+  let server;
+  try {
+    await waitFor(() => out, /\[G\] Game settings/);
+    server = startBg(["start", "--dir", dir]);
+    await waitFor(() => server.out, /Done \(/);
+    out = "";
+    menu.stdin.write("g\n");
+    await waitFor(() => out, /GAME SETTINGS/);
+    assert.match(out, /\[2\] Difficulty\s+normal\s+\(applies now\)/, out);
+    assert.match(out, /\[4\] Max players\s+20\s+\(after a restart\)/, out);
+    out = "";
+    menu.stdin.write("4\n"); // a value the server keeps in memory: refused, not silently lost
+    await waitFor(() => out, /Stop the server first \(\[2\]\) to change Max players/);
+    assert.match(props(), /^max-players=20$/m);
+    out = "";
+    menu.stdin.write("2\nhard\n"); // difficulty is a console command: applied now
+    await waitFor(() => server.out, /got: difficulty hard/);
+    await waitFor(() => out, /Applied now: Difficulty = hard\./);
+    assert.match(props(), /^difficulty=hard$/m);
+    out = "";
+    menu.stdin.write("\n\n0\n");
+    assert.equal(await exited, 0, out);
+  } finally {
+    menu.kill();
+    if (server) { await run(["stop", "--dir", dir]); server.proc.kill(); }
+  }
+});
+
 test("menu [L]: Arabic menu — saved, shown in Arabic, answers نعم/لا, back to English", async () => {
   const dir = join(tmp(), "server");
   const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });

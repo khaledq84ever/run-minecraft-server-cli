@@ -90,6 +90,7 @@ Works the same on **Windows, macOS and Linux**. Download this repo (Code → Dow
   [3] Restart server        [7] Settings (RAM, port, backups, sharing, restarts)
   [4] Send a command        [8] Get Java automatically
   [9] Open server folder    [P] Players (whitelist, operators)
+  [G] Game settings (name, difficulty, game mode, players, PvP, view distance, hardcore, online mode)
   [M] Mods (turn on/off, remove)         ← only on a Fabric, Forge or NeoForge server
   [U] Update to the newest Minecraft (backs up first)   [L] العربية   [0] Exit
 ```
@@ -106,6 +107,12 @@ text (macOS Terminal and most Linux terminals do; the Windows console and Window
 wrong order).
 **[P] Players** shows who is allowed and who is an operator, turns the whitelist on or off, and adds or removes
 players and operators (adding needs the server running, because Minecraft checks the account).
+**[G] Game settings** edits the nine settings owners change most in `server.properties` — server name, difficulty,
+game mode, max players, PvP, view distance, simulation distance, hardcore and online mode. Every answer is checked
+before it is written (a bad one changes nothing and says what is allowed; the name may be Arabic and keeps § colours).
+While the server runs, difficulty is applied at once through its console and the other eight ask you to stop first — a
+running Minecraft server keeps them in memory and writes `server.properties` itself, so a change made under it could
+vanish. Turning online mode off, or hardcore on, prints a plain warning first.
 **[M] Mods** (Fabric, Forge and NeoForge servers) lists the mods in `server/mods`, turns one off or back on, or
 deletes it after asking. A mod that is off is kept as `<name>.jar.disabled`, which the loader skips, so you can try
 the server without it and turn it back on later. Change mods while the server is stopped; they load when it starts.

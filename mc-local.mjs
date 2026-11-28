@@ -81,7 +81,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.20.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.21.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -984,6 +984,53 @@ function writeProperty(dir, key, value) {
   const text = existsSync(p) ? readFileSync(p, "utf-8") : "";
   const re = new RegExp(`^${key}=.*$`, "m");
   writeFileSync(p, re.test(text) ? text.replace(re, `${key}=${value}`) : text + `${text.endsWith("\n") || !text ? "" : "\n"}${key}=${value}\n`);
+}
+
+/** [G]: the game settings the menu edits, in the order it shows them, and what each one accepts. `live` = the
+ *  running server can change it through its console (a command); the rest are read only when it starts. */
+const GAME_SETTINGS = [
+  { key: "motd", kind: "name" },
+  { key: "difficulty", kind: "choice", values: ["peaceful", "easy", "normal", "hard"], live: true },
+  { key: "gamemode", kind: "choice", values: ["survival", "creative", "adventure", "spectator"] },
+  { key: "max-players", kind: "int", min: 1, max: 1000 },
+  { key: "pvp", kind: "bool" },
+  { key: "view-distance", kind: "int", min: 3, max: 32 },
+  { key: "simulation-distance", kind: "int", min: 3, max: 32 },
+  { key: "hardcore", kind: "bool" },
+  { key: "online-mode", kind: "bool" },
+];
+
+/** What a setting is when server.properties has no line for it: what init writes, or Minecraft's own default. */
+const PROPERTY_DEFAULTS = { motd: DEFAULT_MOTD, difficulty: "normal", gamemode: "survival", "max-players": "20", pvp: "true", "view-distance": "10", "simulation-distance": "10", hardcore: "false", "online-mode": "true" };
+
+/** Java writes non-ASCII as \uXXXX escapes: shown back as the letters the owner typed. */
+const unescapeProperty = (s) => String(s).replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+
+/** A setting's value as the menu shows it: the motd unescaped, a missing line replaced by its default. */
+function propertyShown(dir, rule) {
+  const raw = readProperty(dir, rule.key) ?? PROPERTY_DEFAULTS[rule.key];
+  return rule.kind === "name" ? unescapeProperty(raw) : raw;
+}
+
+/** The value a typed answer becomes for this setting — `{ file, shown }` — or `{ bad }` when it can't be one.
+ *  Nothing is written here: the menu says what the setting accepts in its own words and asks again. */
+function gameValue(rule, raw) {
+  const text = String(raw).trim();
+  if (rule.kind === "name") {
+    try { const { clean, escaped } = motdLine(text); return { file: escaped, shown: clean }; } catch { return { bad: true }; }
+  }
+  if (rule.kind === "choice") {
+    const v = text.toLowerCase();
+    return rule.values.includes(v) ? { file: v, shown: v } : { bad: true };
+  }
+  if (rule.kind === "int") {
+    if (!/^\d+$/.test(text)) return { bad: true };
+    const n = Number(text);
+    return n >= rule.min && n <= rule.max ? { file: String(n), shown: String(n) } : { bad: true };
+  }
+  if (saidYes(text)) return { file: "true", shown: "on" };
+  if (saidNo(text)) return { file: "false", shown: "off" };
+  return { bad: true };
 }
 
 /** The player names in whitelist.json / ops.json ([] when missing or unreadable). */
@@ -2726,6 +2773,29 @@ const MENU_TEXT = {
     modPick: "\n  Mod number (Enter = back): ",
     modTurnOff: "Turn it off", modTurnOn: "Turn it on", modRemove: "Remove it",
     modRemoveAsk: (n) => `  Delete ${n}? (to keep the file, turn it off instead) [y/N] `,
+    mG: "Game settings (name, difficulty, players, view distance)",
+    gsTitle: "GAME SETTINGS",
+    gs: {
+      motd: "Server name", difficulty: "Difficulty", gamemode: "Game mode", "max-players": "Max players",
+      pvp: "PvP", "view-distance": "View distance", "simulation-distance": "Simulation distance",
+      hardcore: "Hardcore", "online-mode": "Online mode",
+    },
+    gsList: {
+      motd: "a name (§ colours work)", difficulty: "peaceful, easy, normal, hard",
+      gamemode: "survival, creative, adventure, spectator", "max-players": "1-1000", pvp: "on/off",
+      "view-distance": "3-32", "simulation-distance": "3-32", hardcore: "on/off", "online-mode": "on/off",
+    },
+    gsNow: "  (applies now)", gsRestart: "  (after a restart)",
+    gsPick: "\n  Setting number (Enter = back): ",
+    gsAsk: (label, list, cur) => `  ${label} — ${list} [${cur}]: `,
+    gsBad: (label, list) => `  Not a valid ${label}: ${list}. Nothing was changed.`,
+    gsSaved: (label, v) => `  Saved: ${label} = ${v}. It applies the next time the server starts.`,
+    gsLive: (label, v) => `  Applied now: ${label} = ${v}.`,
+    gsStopFirst: (label) => `  Stop the server first ([2]) to change ${label}: while it runs, Minecraft keeps these values in memory and writes server.properties itself, so a change now can be lost. Start it again ([1]) to apply it.`,
+    gsUnchanged: "  Nothing changed.",
+    gsOn: "on", gsOff: "off",
+    gsOfflineWarn: "  Careful: with online mode off, anyone can join with a cracked account. Keep it on unless you know every player.",
+    gsHardcoreWarn: "  Careful: in hardcore, a player who dies can only watch from then on.",
   },
   ar: {
     pressEnter: "\n  اضغط Enter للرجوع إلى القائمة… ",
@@ -2819,6 +2889,29 @@ const MENU_TEXT = {
     modPick: "\n  رقم المود (Enter = رجوع): ",
     modTurnOff: "إيقافه", modTurnOn: "تفعيله", modRemove: "حذفه",
     modRemoveAsk: (n) => `  حذف ${n}؟ (للاحتفاظ بالملف أوقفه بدلاً من ذلك) [y/N] `,
+    mG: "إعدادات اللعبة (الاسم، الصعوبة، اللاعبون، مسافة الرؤية)",
+    gsTitle: "إعدادات اللعبة",
+    gs: {
+      motd: "اسم السيرفر", difficulty: "الصعوبة", gamemode: "نمط اللعب", "max-players": "أقصى عدد لاعبين",
+      pvp: "PvP", "view-distance": "مسافة الرؤية", "simulation-distance": "مسافة المحاكاة",
+      hardcore: "الوضع الصلب", "online-mode": "الوضع الأونلاين",
+    },
+    gsList: {
+      motd: "اسم (رموز § تعمل)", difficulty: "peaceful, easy, normal, hard",
+      gamemode: "survival, creative, adventure, spectator", "max-players": "1-1000", pvp: "on/off (أو نعم/لا)",
+      "view-distance": "3-32", "simulation-distance": "3-32", hardcore: "on/off (أو نعم/لا)", "online-mode": "on/off (أو نعم/لا)",
+    },
+    gsNow: "  (يُطبَّق الآن)", gsRestart: "  (بعد إعادة التشغيل)",
+    gsPick: "\n  رقم الإعداد (Enter = رجوع): ",
+    gsAsk: (label, list, cur) => `  ${label} — ${list} [${cur}]: `,
+    gsBad: (label, list) => `  قيمة غير صحيحة لـ ${label}: ${list}. لم يتغيّر شيء.`,
+    gsSaved: (label, v) => `  حُفظ: ${label} = ${v}. يُطبَّق عند تشغيل السيرفر في المرة القادمة.`,
+    gsLive: (label, v) => `  طُبِّق الآن: ${label} = ${v}.`,
+    gsStopFirst: (label) => `  أوقف السيرفر أولاً ([2]) لتغيير ${label}: أثناء التشغيل يحتفظ ماينكرافت بهذه القيم في الذاكرة ويكتب server.properties بنفسه، فقد يضيع التغيير. شغّله ([1]) ليُطبَّق.`,
+    gsUnchanged: "  لم يتغيّر شيء.",
+    gsOn: "مفعّل", gsOff: "متوقف",
+    gsOfflineWarn: "  تنبيه: مع إيقاف الوضع الأونلاين يمكن لأي شخص الدخول بحساب غير أصلي. أبقِه مفعّلاً إلا إذا كنت تعرف كل اللاعبين.",
+    gsHardcoreWarn: "  تنبيه: في الوضع الصلب، من يموت يشاهد فقط من بعدها.",
     langSet: "  لغة القائمة: العربية. (رسائل الأوامر نفسها تبقى بالإنجليزية.)",
   },
 };
@@ -2875,6 +2968,47 @@ async function menu(dir) {
     await run(...args);
   };
 
+  /** [G]: the game rules in server.properties, in plain words — every answer is checked before it is written,
+   *  and a value the running server would overwrite is refused instead of silently lost. */
+  const gameSettings = async () => {
+    for (;;) {
+      const t = T();
+      const up = isRunning(dir);
+      const shown = (rule) => {
+        const v = propertyShown(dir, rule);
+        return rule.kind === "bool" ? (v === "true" ? t.gsOn : v === "false" ? t.gsOff : v) : v;
+      };
+      console.log(`\n  ${amber(t.gsTitle)}  ${dim("· server.properties")}`);
+      GAME_SETTINGS.forEach((rule, i) => {
+        const mark = up ? dim(rule.live ? t.gsNow : t.gsRestart) : "";
+        console.log(`  ${amber(`[${i + 1}]`)} ${t.gs[rule.key].padEnd(20)} ${shown(rule)}${mark}`);
+      });
+      console.log(`  ${dim(t.back)}`);
+      const pick = await askLine(t.gsPick);
+      if (!pick) return;
+      const rule = /^\d+$/.test(pick) ? GAME_SETTINGS[Number(pick) - 1] : null;
+      if (!rule) { console.log(red(t.invalid)); continue; }
+      const label = t.gs[rule.key];
+      const list = t.gsList[rule.key];
+      // A value Minecraft reads only at start can't be changed under a running server: it keeps these in memory
+      // and writes server.properties itself, so the edit could disappear without a word.
+      if (up && !rule.live) { console.log(red(t.gsStopFirst(label))); continue; }
+      const typed = await askLine(t.gsAsk(label, list, shown(rule)));
+      if (!typed) { console.log(dim(t.gsUnchanged)); continue; }
+      const v = gameValue(rule, typed);
+      if (v.bad) { console.log(red(t.gsBad(label, list))); continue; }
+      if (rule.key === "online-mode" && v.file === "false") console.log(amber(t.gsOfflineWarn));
+      if (rule.key === "hardcore" && v.file === "true") console.log(amber(t.gsHardcoreWarn));
+      // The file first (so it is right even if the console can't be reached), then the running server's own
+      // command for the one setting it can change live: difficulty.
+      writeProperty(dir, rule.key, v.file);
+      if (up && rule.live) {
+        await run("command", "--", `${rule.key} ${v.file}`);
+        console.log(green(t.gsLive(label, v.shown)));
+      } else console.log(green(t.gsSaved(label, v.shown)));
+    }
+  };
+
   // First run: one Enter sets up the newest Paper server and the Java it needs.
   if (!serverInstalled(dir, loadConfigForMenu(dir).cfg) && !isRunning(dir)) {
     console.log(amber(T().welcome));
@@ -2929,6 +3063,7 @@ async function menu(dir) {
     console.log(`  ${item(9, t.m9, 22)}${item("P", t.mP)}`);
     const modded = hasJar && ["fabric", ...MODDED].includes(cfg.type);
     if (modded) console.log(`  ${item("M", t.mM)}`);
+    console.log(`  ${item("G", t.mG)}`);
     console.log(`  ${item("U", t.mU)}   ${item("L", t.mL)}   ${item(0, t.m0)}`);
     if (broken) console.log(`  ${item("R", t.mR)}`);
     console.log(dim(t.eula));
@@ -3085,6 +3220,9 @@ async function menu(dir) {
         else console.log(red(t.invalid));
         break;
       }
+      case "g":
+        await gameSettings();
+        break;
       case "p": {
         const on = readProperty(dir, "white-list") === "true";
         const list = (names) => (names.length ? names.join(", ") : dim(t.nobody));

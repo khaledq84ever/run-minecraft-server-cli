@@ -17,6 +17,7 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   Minecraft-Server.command (macOS), minecraft-server.sh (Linux); the server lives in ./server.
   Menu: [1] Start [2] Stop [3] Restart [4] Send command [5] Install/change version [6] Backup/restore
   [7] Settings (RAM, port, backups, sharing, restarts) [8] Get Java [9] Open folder [P] Players (whitelist, ops)
+  [G] Game settings (motd, difficulty, gamemode, max players, pvp, view/simulation distance, hardcore, online mode)
   [U] Update to the newest (backs up first) [L] Arabic/English [0] Exit; [M] Mods appears only on a
   Fabric/Forge/NeoForge server; [R] Repair settings appears only when
   mc-local.json is broken (the menu shows the problem and stays open; [R] or `mc-local init` keeps what can still be read and copies the old file to mc-local.json.bad-<time>).
@@ -68,6 +69,12 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   then the newest jar of the same type; then the Java it needs when mc-local manages Java (none chosen or <dir>/java).
 - [P] Players: whitelist on/off (server.properties while stopped, console command while running); add/remove/op/deop
   only while running; names must be 3-16 of [A-Za-z0-9_] so typed text can't add a second command.
+- [G] Game settings: GAME_SETTINGS (mc-local.mjs) drives one screen for motd, difficulty, gamemode, max-players, pvp,
+  view-distance, simulation-distance, hardcore and online-mode. gameValue() checks every answer before anything is
+  written (choice, 1-1000, 3-32, on/off, or a motd through motdLine(); a bad one changes nothing and names what is
+  allowed). The motd is shown unescaped; Java escapes are written back. While the server runs, only difficulty is live
+  (a console command, after the file is written) — the other eight are refused with "Stop the server first", because a
+  running server holds them in memory and rewrites server.properties. online-mode off and hardcore on warn first.
 - mods / [M]: lists mods/ (*.jar = on, *.jar.disabled = off — loaders skip it; checked on a real Fabric 26.3 server
   with Fabric API: 42 mods loaded on, 4 off); off/on renames, remove deletes (the menu asks [y/N] first). A mod is
   picked by its list number or a name that is in mods/, so a typed path can't reach another file. Changes are refused
