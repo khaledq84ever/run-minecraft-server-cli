@@ -36,6 +36,15 @@ mkdirSync(stage, { recursive: true });
 writeFileSync(join(stage, "java.cjs"), `
 const v = (/jre-(\\d+)/.exec(__dirname) || [0, "25"])[1];
 if (process.argv.includes("-version")) { console.error('openjdk version "' + v + '.0.1"'); process.exit(0); }
+if (process.argv.includes("install") && process.argv.includes("server")) { // the Quilt installer: writes a launch jar
+  const fs = require("fs");
+  if (process.env.STRESS_INSTALLER_FAIL || process.env.FAKE_QUILT_FAIL) { console.log("There was an error installing"); process.exit(1); }
+  if (process.env.STRESS_INSTALLER_SLOW) require("child_process").execSync("sleep 30"); // to be killed half-way
+  if (process.env.FAKE_QUILT_NO_JAR) { console.log("finished without writing the jar"); process.exit(0); }
+  fs.writeFileSync("quilt-server-launch.jar", "launcher");
+  console.log("The server installed successfully");
+  process.exit(0);
+}
 if (process.argv.includes("--installServer")) { // a Forge/NeoForge installer: the stand-in installer jar says which
   const fs = require("fs"), path = require("path");
   const jar = process.argv[process.argv.indexOf("-jar") + 1];
@@ -121,6 +130,13 @@ function moddedInstalled(dir, type, version) {
   const libs = type === "neoforge" ? `libraries/net/neoforged/neoforge/${loader}` : `libraries/net/minecraftforge/forge/${version}-${loader}`;
   check(existsSync(join(dir, libs, "unix_args.txt")), `no ${libs}/unix_args.txt`);
 }
+/** Quilt's marker of a finished install: the launch jar its installer writes (it has no argument file). */
+function quiltInstalled(dir, version) {
+  const cfg = cfgOf(dir);
+  check(cfg.type === "quilt" && cfg.version === version && /^\d+\.\d+\.\d+$/.test(cfg.loader || ""), `config says ${cfg.type} ${cfg.version} ${cfg.loader}`);
+  check(existsSync(join(dir, "quilt-server-launch.jar")), "no quilt-server-launch.jar");
+}
+
 /** A folder holding a working Forge/NeoForge 1.21.1; returns a check that its settings did not change. */
 async function withOldModded(type) {
   const dir = newDir();
@@ -562,6 +578,8 @@ scenarios["menu: [5] install each type by number"] = async () => {
       s.m.stdin.write(`${i + 1}\n`);
       await waitFor(() => s.out.slice(at), /Minecraft version.*: $/);
       s.m.stdin.write("\n");
+      // Since v1.30.0 a fabric install asks about Fabric API ("[Y/n]"); answer no so the loop moves on.
+      try { await waitFor(() => s.out.slice(at), /Fabric API.*\[Y\/n\] $/, 4000); s.m.stdin.write("n\n"); } catch {}
       await waitFor(() => s.out.slice(at), /Press Enter to return/);
       check(!/Error/.test(s.out.slice(at)), s.out.slice(at));
       installed(s.dir, type, LATEST);
@@ -574,6 +592,30 @@ scenarios["menu: [5] install each type by number"] = async () => {
   } finally { s.m.kill("SIGKILL"); }
   javaOk(s.dir, 25);
 };
+
+for (const type of ["quilt"]) {
+  const fresh = async () => { const dir = newDir(); await run(["init", dir, "--java", JAVA_OK]); return dir; };
+  scenarios[`${type}: latest`] = async () => {
+    const dir = await fresh();
+    const r = await run(["install", type, "latest", "--dir", dir]);
+    invariants(dir, r);
+    check(r.code === 0 && /Installed Quilt .* for Minecraft/.test(r.out), r.all);
+    quiltInstalled(dir, LATEST);
+  };
+  scenarios[`${type}: install again downloads nothing new`] = async () => {
+    const dir = await fresh();
+    check((await run(["install", type, "latest", "--dir", dir])).code === 0, "first install");
+    const r = await run(["install", type, "latest", "--dir", dir]);
+    check(r.code === 0 && /already installed and up to date/.test(r.out), r.all);
+    quiltInstalled(dir, LATEST);
+  };
+  scenarios[`${type}: an installer that writes nothing is a failure`] = async () => {
+    const dir = await fresh();
+    const r = await run(["install", type, "latest", "--dir", dir], { extra: { FAKE_QUILT_NO_JAR: "1" } });
+    check(r.code === 1 && /did not write quilt-server-launch\.jar/.test(r.all), r.all);
+    check(!existsSync(join(dir, "quilt-server-launch.jar")), "a launch jar appeared");
+  };
+}
 
 for (const type of MODDED) {
   const fresh = async (name) => { const dir = newDir(name); await run(["init", dir, "--java", JAVA_OK]); return dir; };

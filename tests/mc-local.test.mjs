@@ -1917,7 +1917,7 @@ test("menu [5]: the server type can be typed by name; a wrong answer installs no
     await waitFor(() => out, /Choose/);
     out = "";
     menu.stdin.write(`5\n${wrong}\n`);
-    await waitFor(() => out, /Not a valid choice — type 1-6 or a name/);
+    await waitFor(() => out, /Not a valid choice — type 1-7 or a name/); // 7 types since quilt was added
     assert.equal(existsSync(join(dir, "server.jar")), false, `'${wrong}' installed something`);
     menu.stdin.write("\n");
   }
@@ -4434,4 +4434,16 @@ test("install quilt: an installer that exits 0 without writing the launch jar is
   const r = await run(["install", "quilt", "26.3", "--dir", dir], { env });
   assert.equal(r.code, 1, r.out);
   assert.match(r.err, /did not write quilt-server-launch\.jar/);
+});
+
+test("install quilt latest: resolves the newest Minecraft Quilt supports, not the word 'latest'", async () => {
+  const dir = tmp();
+  await run(["init", dir, "--java", fakeJava(dir), "--port", String(await freePort())]);
+  const env = { ...process.env, MOCK_FAULT: "", MC_LOCAL_RETRY_MS: "5", NODE_OPTIONS: `--import=${pathToFileURL(MOCK).href}` };
+  const r = await run(["install", "quilt", "latest", "--dir", dir], { env });
+  assert.equal(r.code, 0, r.err);
+  assert.doesNotMatch(r.out, /Minecraft latest\b/, "never passes the word 'latest' to Quilt's installer");
+  const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  assert.equal(cfg.version, "26.3");
+  assert.equal(cfg.loader, "0.30.2");
 });

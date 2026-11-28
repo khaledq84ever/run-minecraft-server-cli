@@ -103,7 +103,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.30.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.31.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -2020,6 +2020,9 @@ async function latestVersion(type) {
       return getFrom("https://meta.fabricmc.net/v2/versions/game", (d) => d.find((v) => v.stable).version);
     case "purpur":
       return getFrom("https://api.purpurmc.org/v2/purpur", (d) => d.versions.at(-1)); // oldest first
+    case "quilt":
+      // Quilt's own meta lists the game versions it supports, newest first; the installer needs a real number.
+      return getFrom("https://meta.quiltmc.org/v3/versions/game", (d) => (d.find((v) => v.stable) || d[0]).version);
     case "neoforge": {
       const all = await neoforgeReleases();
       if (!all.length) throw unexpectedAnswer("https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge");
@@ -2097,6 +2100,7 @@ async function resolveExact(type, version) {
       return { url, sha1: await getSha1(`${url}.sha1`), loader };
     }
     case "quilt": {
+      if (!/^\d+(\.\d+)*$/.test(version)) throw new Error(`Quilt needs a Minecraft version like 26.3, not ${version}`);
       // Quilt's own meta still lists the newest Minecraft (26.3) and its loader; the installer comes from its maven.
       // maven-metadata.xml is XML, so it is read as text (the JSON helpers would refuse it).
       const meta = await fetchRetry(`${QUILT_MAVEN}/org/quiltmc/quilt-installer/maven-metadata.xml`, { timeoutMs: 30_000 });

@@ -217,10 +217,14 @@ offers to install it — newest Paper plus **Java 25** — with one Enter. `star
 needs by itself (into `<folder>/java`) when none is set up; a Java you chose with `--java` is never swapped.
 The server jar is always downloaded from its official source, never bundled (Mojang's EULA forbids redistributing it).
 
+**Quilt** is installed by its own installer (`quilt-installer`, sha1-checked from Quilt's maven), which fetches Minecraft
+and its libraries and leaves `quilt-server-launch.jar`; `start` boots from that jar. Quilt loads Fabric mods as well as
+Quilt ones, so `mods/`, `[M]` and Modrinth work the same way, and Modrinth's `quilt` loader is used when searching or
+checking for updates. Verified against the live installer on Minecraft 26.3 (loader 0.30.2, "Done (4.109s)").
 A **Fabric** install offers **[Fabric API](https://modrinth.com/mod/fabric-api)** (`--fabric-api` on the command line, or
 `[Y/n]` in the menu) — most Fabric mods need it, and a server missing it fails with a mod-loading error that never names
 the reason. It is never added silently, and if it cannot be fetched the server itself still installs.
-Supported engines: **paper · vanilla · fabric · purpur · forge · neoforge**. Forge and NeoForge (for mods) are set
+Supported engines: **paper · vanilla · fabric · purpur · forge · neoforge · quilt**. Forge and NeoForge (for mods) are set
 up by running their official installer (checksum-verified) inside the server folder — it fetches Minecraft and its
 libraries — and start from the argument file it writes; put mods in `server/mods`. Forge runs for Minecraft 1.17 and newer. Config lives in `mc-local.json`, created on `init`. If it gets damaged (cut off by a crash, a full disk, a bad hand edit), `mc-local init` or menu [R] repairs it: what can still be read is kept and the old file is copied to `mc-local.json.bad-<time>`.
 `--ram`, `--port`, `--java`, `--share`, `--backup-every` and `--keep` are saved there, so you only pass them once.

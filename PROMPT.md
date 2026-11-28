@@ -63,6 +63,14 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
 - ch-cli: options a command does not have, or without a value, are errors; ids copied from `list` with their …
   work; non-JSON error replies are reported by HTTP status.
 
+- Quilt: INSTALLER_TYPES = forge/neoforge/quilt share installModded, but the commands differ. Quilt's installer is
+  `install server <mc> <loader> --install-dir=. --download-server`, and its marker of success is quilt-server-launch.jar
+  (not an argument file): an installer that exits 0 without writing it is a failure. The loader is the newest STABLE one
+  (betas like 0.31.0-beta.6 are skipped), read from meta.quiltmc.org; the installer version comes from Quilt's maven
+  maven-metadata.xml, which is XML so it is read as text (the JSON helpers refuse it). start runs
+  `java <flags> -jar quilt-server-launch.jar nogui`. MOD_LOADERS (fabric, quilt, forge, neoforge) decides who has a
+  mods/ folder, so mods/[M]/Modrinth all work; MODDED stays forge/neoforge because only they use an argument file.
+  Verified live on 26.3 with loader 0.30.2: installed, then "Done (4.109s)".
 - Forge/NeoForge: installer from maven (sha1), run with --installServer inside the folder (relative names only),
   output in logs/mc-local-<type>-install.log; settings switch only once libraries/…/unix_args.txt (win_args.txt on
   Windows) exists, so a failed install leaves the working server. start runs `java <flags> @<args file> nogui`.
