@@ -38,7 +38,8 @@ Commands:
   console [dir]           Same as start (the console is the start terminal)
   command <cmd>           Send one console command to the running server (e.g. command op Steve);
                           the rest of the line is sent as typed, negative numbers too (command tp Steve 0 64 -200)
-  backup [dir]            Zip world/, world_nether/, world_the_end/ (safe while running)
+  backup [dir]            Zip every world folder (safe while running)
+  backup verify [zip]     Check a backup without restoring it (CRCs, sizes, and that each world has its level.dat)
   restore [backup.zip]    Put a backup's worlds back (default: the newest); the current ones are kept aside
   update [dir]            Back up the worlds, then move to the newest Minecraft of the same type (and its Java);
                           with mods for the old version it stops — --force moves them to mods-before-<version>/
@@ -108,7 +109,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.37.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.40.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -1698,6 +1699,53 @@ async function stopServer(dir, flags = {}) {
   }
   if (await waitUntilStopped(dir, limit)) console.log("Server stopped.");
   else throw new Error(`Server did not stop within ${limit / 1000} s (pid ${pid}).`);
+}
+
+/** `mc-local backup verify [zip]` — check a backup without restoring it: every entry must inflate to the size it
+ *  declares and match its CRC, and every world folder in it must hold a level.dat. Read-only: nothing in the server
+ *  folder is touched, so it is safe while the server runs. The same checks `restore` makes, run early — on purpose,
+ *  because a backup you have never opened is a hope, not a backup. */
+function verifyBackup(dir, file) {
+  const archive = file ? resolve(dir, file) : listBackups(dir)[0]?.path;
+  if (!archive) throw new Error(`No backup to verify: there is no backup-*.zip in ${dir}. Make one with: ${hint("[6] then 1", "mc-local backup")}`);
+  if (!existsSync(archive)) throw new Error(`${archive} not found`);
+  const name = basename(archive);
+  const fd = openSync(archive, "r");
+  const worlds = new Map(); // top folder → set of paths inside it
+  let files = 0, bytes = 0;
+  try {
+    const { entries, read } = readZipIndex(fd);
+    if (!entries.length) throw new Error("the archive holds nothing");
+    for (const e of entries) {
+      const parts = safeWorldPath(e.name);
+      if (!parts) throw new Error(`it holds '${e.name}', which is not a world folder — this is not one of mc-local's backups, or it is damaged`);
+      if (!worlds.has(parts[0])) worlds.set(parts[0], new Set());
+      worlds.get(parts[0]).add(parts.slice(1).join("/"));
+      if (e.name.endsWith("/")) continue;
+      const data = readZipEntry(e, read); // inflates to the declared size and checks the CRC
+      files++;
+      bytes += data.length;
+      if (e.name.endsWith("/level.dat")) {
+        const version = levelDataVersion(data);
+        if (version === null) throw new Error(`${e.name} can't be read as a world file (damaged)`);
+      }
+    }
+  } catch (err) {
+    const why = err instanceof RangeError ? "its index points outside the file"
+      : err.message.replace(/^refusing '[^']*': /, "");
+    throw new Error(`${name} is damaged: ${why}. Do not rely on it — make a new backup.`);
+  } finally {
+    closeSync(fd);
+  }
+  // The same rule restore applies, so a backup that would be refused there is caught here instead.
+  for (const [top, paths] of worlds) {
+    if (!paths.has("level.dat")) {
+      throw new Error(`${name} holds ${top}/ but no ${top}/level.dat, so restoring it would be refused: a corrupted file name can do this. It is not a usable backup.`);
+    }
+  }
+  console.log(`${name} is good: ${worlds.size} world folder${worlds.size === 1 ? "" : "s"} (${[...worlds.keys()].join(", ")}), ` +
+    `${files} file${files === 1 ? "" : "s"}, ${(bytes / 1048576).toFixed(1)} MB of data.`);
+  console.log(`Every file unpacks to the size it declares and matches its checksum. Nothing was changed; restore it with: ${hint("[6]", "mc-local restore " + name)}`);
 }
 
 /** "5 min ago", "3 h ago", "2 days ago". */
@@ -3623,8 +3671,16 @@ async function restore(dir, file, flags = {}) {
       tops.get(parts[0]).add(parts.slice(1).join("/"));
     }
     for (const [top, files] of tops) {
-      // Same rule as worldFolders(): a level.dat, or one of the classic names (a world that lost its level.dat).
-      if (!files.has("level.dat") && !WORLDS.includes(top)) throw new Error(`refusing '${top}/': it holds no level.dat, so it is not a world folder`);
+      // A world folder that lost its level.dat can still be backed up and restored — that was the point of allowing
+      // the classic names. But a level.dat that is missing from the ARCHIVE while the world ON DISK has one means
+      // the archive is damaged: a corrupted entry name (e.g. "kevel.dat") is enough to produce exactly that, and
+      // restoring it would replace a working world with an unplayable one while saying it worked.
+      const onDiskHasLevel = existsSync(join(dir, top, "level.dat"));
+      if (!files.has("level.dat") && (onDiskHasLevel || !WORLDS.includes(top))) {
+        throw new Error(onDiskHasLevel
+          ? `refusing '${top}/': the backup holds no ${top}/level.dat, so it is damaged (a corrupted file name can do this). Nothing was changed.`
+          : `refusing '${top}/': it holds no level.dat, so it is not a world folder`);
+      }
     }
     for (const e of entries) {
       const parts = safeWorldPath(e.name);
@@ -3836,6 +3892,7 @@ const MENU_TEXT = {
     typeBad: (n, names) => `  Not a valid choice — type 1-${n} or a name (${names}).`,
     verAsk: "  Minecraft version (Enter = the newest, or e.g. 1.21.11): ",
     backupNow: "Make a backup now", safeRunning: "  (safe while running)", restore: "Restore",
+    backupVerify: "Check the newest backup (nothing is restored)",
     chooseOne: "\n  Choose [1]: ",
     replaceAsk: (n) => `  Replace the current worlds with ${n}? (they are kept aside) [y/N] `,
     ramAsk: (cur, has) => `  RAM in MB [${cur}] (this computer has ${has} MB; 2048–4096 is typical): `,
@@ -4007,6 +4064,7 @@ const MENU_TEXT = {
     typeBad: (n, names) => `  اختيار غير صحيح — اكتب رقماً من 1 إلى ${n} أو اسماً (${names}).`,
     verAsk: "  إصدار ماينكرافت (Enter = الأحدث، أو مثلاً 1.21.11): ",
     backupNow: "عمل نسخة احتياطية الآن", safeRunning: "  (آمن أثناء التشغيل)", restore: "استرجاع",
+    backupVerify: "فحص أحدث نسخة احتياطية (دون استرجاع)",
     chooseOne: "\n  اختر [1]: ",
     replaceAsk: (n) => `  استبدال العوالم الحالية بـ ${n}؟ (تُحفظ الحالية جانباً) [y/N] `,
     ramAsk: (cur, has) => `  الذاكرة بالـ MB [${cur}] (في هذا الجهاز ${has} MB؛ المعتاد 2048–4096): `,
@@ -4524,7 +4582,15 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
         console.log(`  ${amber("[1]")} ${t.backupNow}${running ? dim(t.safeRunning) : ""}`);
         backups.slice(0, 8).forEach((b, i) =>
           console.log(`  ${amber(`[${i + 2}]`)} ${t.restore} ${b.name}  ${dim(`${(b.size / 1048576).toFixed(1)} MB`)}`));
-        const pick = Number((await askLine(t.chooseOne)) || 1);
+        if (backups.length) console.log(`  ${amber("[V]")} ${t.backupVerify}`);
+        const typed = (await askLine(t.chooseOne)).trim();
+        if (typed.toLowerCase() === "v") {
+          // Read-only: verifying is safe while the server runs, so it is offered here even then.
+          if (!backups.length) { console.log(red(t.invalid)); break; }
+          await run("backup", "verify");
+          break;
+        }
+        const pick = Number(typed || 1);
         if (pick === 1) await run("backup");
         else if (backups[pick - 2] && pick >= 2 && pick <= 9) {
           if (running) { console.log(t.stopFirst); break; }
@@ -4785,7 +4851,7 @@ try {
 const { values: flags, positionals } = parsed;
 const cmd = flags.help ? "help" : positionals[0] || "help";
 /** How many words each command takes after its name; one more is a mistake, not something to ignore. */
-const MAX_ARGS = { menu: 1, init: 1, start: 1, console: 1, stop: 1, restart: 1, status: 1, backup: 1, restore: 1, install: 2, java: 1, update: 1, mods: 2, plugins: 2, worlds: 4, gamerules: 4, datapacks: 3, icon: 1, ops: 4, modrinth: Infinity, servers: 1, help: Infinity, command: Infinity };
+const MAX_ARGS = { menu: 1, init: 1, start: 1, console: 1, stop: 1, restart: 1, status: 1, backup: 2, restore: 1, install: 2, java: 1, update: 1, mods: 2, plugins: 2, worlds: 4, gamerules: 4, datapacks: 3, icon: 1, ops: 4, modrinth: Infinity, servers: 1, help: Infinity, command: Infinity };
 if (positionals.length - 1 > (MAX_ARGS[cmd] ?? Infinity)) {
   const extra = positionals[MAX_ARGS[cmd] + 1];
   console.error(`Error: unexpected '${extra}' after 'mc-local ${positionals.slice(0, MAX_ARGS[cmd] + 1).join(" ")}'.` +
@@ -4793,6 +4859,12 @@ if (positionals.length - 1 > (MAX_ARGS[cmd] ?? Infinity)) {
   process.exit(2);
 }
 const DIR_COMMANDS = ["init", "start", "stop", "restart", "status", "console", "backup", "menu", "update"]; // restore's argument is a file
+// An empty --dir is a mistake, not "the current folder": it used to be silently treated as one, so a script that
+// built the path wrongly would manage a different server than it meant to.
+if (typeof flags.dir === "string" && flags.dir.trim() === "") {
+  console.error("Error: --dir needs a folder. Leave it out to use the current folder.");
+  process.exit(1);
+}
 const dir = resolve(flags.dir || (DIR_COMMANDS.includes(cmd) && positionals[1]) || process.env.MC_LOCAL_DIR || process.cwd());
 
 try {
@@ -4864,7 +4936,8 @@ try {
       break;
     }
     case "backup":
-      await backup(dir, { auto: !!flags.auto });
+      if (positionals[1] === "verify") verifyBackup(dir, positionals[2]);
+      else await backup(dir, { auto: !!flags.auto });
       break;
     case "restore":
       await restore(dir, positionals[1], flags);

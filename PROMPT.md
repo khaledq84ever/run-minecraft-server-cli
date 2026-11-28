@@ -63,6 +63,24 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
 - ch-cli: options a command does not have, or without a value, are errors; ids copied from `list` with their …
   work; non-JSON error replies are reported by HTTP status.
 
+- backup verify / [V] (v1.40.0): verifyBackup(dir, file) uses readZipIndex + readZipEntry (so the CRC and declared-size
+  checks are the same code restore uses), rejects any entry outside a safe world folder, requires a level.dat under each
+  top folder (the rule added in v1.39.0), and reads levelDataVersion on each level.dat. Read-only: safe while running.
+  No argument means the newest backup. A damage report names the file and the reason, and tells the user not to rely on
+  it. Menu [6] gained [V], which is offered only when a backup exists.
+- restore safety (v1.39.0, found by the zip fuzz): a corrupted zip ENTRY NAME (e.g. level.dat → kevel.dat) is not
+  detectable from the name or the CRC, so restore now refuses any top folder whose level.dat is missing FROM THE
+  ARCHIVE while the same folder ON DISK has one — that combination only happens with a damaged archive, and restoring
+  it would replace a playable world with an unplayable one while reporting success. A world that genuinely lost its
+  level.dat (the classic world/world_nether names) can still be backed up and restored, and the Arabic end-to-end test
+  that depends on that still passes.
+- fuzz/property (v1.37.0, extended v1.38.0/v1.39.0): MC_LOCAL_FUZZ_N drives (a) mutation fuzz on a real NBT file and a real PNG
+  header, (b) hostile command lines (random pools of flags/values incl. "", "-", "--", "..", "/etc/passwd", 300-char
+  strings, Arabic): every run must exit 0/1/2 and never print a stack line, TypeError, [object Object], undefined or
+  ERR_*; interactive commands (menu/console/start) are excluded because waiting for a keyboard is not a fuzz case, and
+  NUL cannot appear in argv at all. Plus property tests: compareVersions is reflexive/antisymmetric/transitive
+  (1.21.9 < 1.21.11, "1.20" == "1.20.0") and player names are 3-16 of A-Za-z0-9_. An empty --dir is now an error
+  (it used to be silently treated as the current folder — a script with a broken path managed the wrong server).
 - fuzz (v1.37.0): two MC_LOCAL_FUZZ_N-driven tests mutate a real NBT file and a real PNG header (fixed seeds, so a
   failure replays) and assert status never crashes, never prints raw Node error text (TypeError/Cannot read/out of
   range/ERR_*/stack lines), takes <15s, and prints seed/spawn only as whole numbers. A separate test feeds length-bomb

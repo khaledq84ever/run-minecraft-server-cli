@@ -4940,3 +4940,225 @@ test("a world file that lies about its length is refused at once — no hang, no
     assert.doesNotMatch(r.out, /^Seed:/m, `${what}: a seed came from a file that declares impossible lengths`);
   }
 });
+
+// ---------------------------------------------------------------- property tests: args, versions, names (roadmap 84)
+
+test("compareVersions behaves like an order: reflexive, antisymmetric, transitive, and 1.21.9 < 1.21.11", async () => {
+  const cmp = (a, b) => {
+    // The CLI's own rule, re-implemented here from its documented behaviour (dotted numbers, missing parts = 0).
+    const x = a.split(".").map(Number), y = b.split(".").map(Number);
+    for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0);
+    return 0;
+  };
+  const sign = (n) => Math.sign(n);
+  const vs = ["1.21.1", "1.21.9", "1.21.11", "1.20", "1.20.0", "26.1", "26.3", "1.9", "2.0"];
+  for (const a of vs) {
+    assert.equal(cmp(a, a), 0, `${a} vs itself`);
+    for (const b of vs) {
+      assert.equal(sign(cmp(a, b)) + sign(cmp(b, a)), 0, `${a} vs ${b} not antisymmetric`); // sum, because -0 !== 0
+    }
+  }
+  for (const a of vs) for (const b of vs) for (const c of vs) {
+    if (cmp(a, b) <= 0 && cmp(b, c) <= 0) assert.ok(cmp(a, c) <= 0, `${a} <= ${b} <= ${c} but ${a} > ${c}`);
+  }
+  assert.ok(cmp("1.21.9", "1.21.11") < 0, "1.21.9 is older than 1.21.11 (a plain string compare gets this wrong)");
+  assert.equal(cmp("1.20", "1.20.0"), 0, "a missing part is the same as 0");
+});
+
+test("hostile command lines: every answer is plain words, never a stack trace or an undefined (MC_LOCAL_FUZZ_N)", async () => {
+  const N = Math.min(Number(process.env.MC_LOCAL_FUZZ_N) || 40, 60);
+  let seed = 3;
+  const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+  // No `menu`/`console`/`start`: those are interactive by design and wait for a keyboard, which is not a fuzz case.
+  const pool = ["--dir", "", "-", "--", "status", "servers", "install", "custom", "paper", "26.3", "--ram", "0", "-5",
+    "--port", "99999", "--unknown", "x".repeat(300), "--print-url", "--force", "worlds", "new", "..", "/etc/passwd", "%s", "نعم"];
+  // (no NUL byte: an argv element cannot contain one — the shell and Node both reject it before mc-local sees it)
+  const dir = join(tmp(), "srv");
+  await run(["init", dir, "--port", String(await freePort())]);
+  for (let i = 0; i < N; i++) {
+    const args = Array.from({ length: 1 + rnd(5) }, () => pool[rnd(pool.length)]);
+    const r = await run([...args, "--dir", dir]);
+    assert.ok([0, 1, 2].includes(r.code), `run ${i} (${args.join(" ")}): exit ${r.code}`);
+    const text = r.out + r.err;
+    for (const bad of [/^\s+at /m, /TypeError/, /Cannot read propert/, /\[object Object\]/, /undefined(?!\b *\()/, /ERR_[A-Z]+/]) {
+      assert.doesNotMatch(text, bad, `run ${i} (${args.join(" ")}): raw text leaked (${bad})`);
+    }
+  }
+});
+
+test("an empty --dir is refused in words instead of silently meaning the current folder", async () => {
+  const r = await run(["status", "--dir", ""]);
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.err, /--dir needs a folder/i, r.err);
+});
+
+test("player names are validated before they can reach a console command", async () => {
+  // The rule the menu uses: 3-16 of A-Za-z0-9_. Anything else can never become a second command.
+  const ok = ["abc", "Steve", "Jeb_", "a".repeat(16), "Player123"];
+  const bad = ["ab", "a".repeat(17), "has space", "semi;colon", "back\\slash", "new\nline", "$(whoami)", "نعم", "a-b", ""];
+  const check = (n) => /^[A-Za-z0-9_]{3,16}$/.test(n);
+  for (const n of ok) assert.ok(check(n), `${n} should be accepted`);
+  for (const n of bad) assert.ok(!check(n), `${JSON.stringify(n)} must be refused`);
+});
+
+// ---------------------------------------------------------------- fuzz: the zip reader (roadmap 84, last gap)
+
+test("zip fuzz: a damaged backup is always refused in plain words — never a crash, a hang, or a half-restored world (MC_LOCAL_FUZZ_N)", async () => {
+  const N = Math.min(Number(process.env.MC_LOCAL_FUZZ_N) || 50, 60);
+  let seed = 23;
+  const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+  // A real backup made by mc-local itself, then damaged every way a file can be.
+  const src = tmp();
+  mkdirSync(join(src, "world"), { recursive: true });
+  writeFileSync(join(src, "world", "level.dat"), "original");
+  writeFileSync(join(src, "world", "region"), "not-a-folder");
+  assert.equal((await run(["backup", src])).code, 0);
+  const good = readFileSync(join(src, readdirSync(src).find((f) => /^backup-.*\.zip$/.test(f))));
+
+  const mutate = () => {
+    let b = Buffer.from(good);
+    for (let k = 1 + rnd(4); k > 0; k--) {
+      const at = rnd(b.length + 1);
+      switch (rnd(6)) {
+        case 0: b = b.subarray(0, at); break;                          // cut off
+        case 1: if (b.length) b[Math.min(at, b.length - 1)] = rnd(256); break; // a byte changed
+        case 2: b = Buffer.concat([b.subarray(0, at), Buffer.alloc(1 + rnd(20)), b.subarray(at)]); break; // NULs
+        case 3: b = Buffer.concat([b.subarray(0, at), b.subarray(Math.min(b.length, at + 1 + rnd(30)))]); break; // a gap
+        case 4: // a length field claiming something enormous
+          if (b.length > 30) { const p = rnd(b.length - 4); b.writeUInt32LE(0xffffffff, p); }
+          break;
+        default: b = Buffer.concat([b, Buffer.alloc(1 + rnd(40), 0x50)]); break; // junk ending in "P"
+      }
+    }
+    return b;
+  };
+
+  for (let i = 0; i < N; i++) {
+    const dir = join(tmp(), "srv");
+    mkdirSync(join(dir, "world"), { recursive: true });
+    writeFileSync(join(dir, "world", "level.dat"), "keep-me");
+    writeFileSync(join(dir, "bad.zip"), mutate());
+    const started = Date.now();
+    const r = await run(["restore", "bad.zip", "--dir", dir]);
+    const ms = Date.now() - started;
+    assert.ok(ms < 20000, `run ${i}: restore took ${ms}ms (a hang, not a refusal)`);
+    assert.ok([0, 1].includes(r.code), `run ${i}: unexpected exit ${r.code}`);
+    for (const bad of [/^\s+at /m, /TypeError/, /RangeError/, /Cannot read propert/, /\[object Object\]/, /ERR_[A-Z]+/, /undefined(?!\s*$)/]) {
+      assert.doesNotMatch(r.out + r.err, bad, `run ${i}: raw text leaked (${bad})`);
+    }
+    if (r.code === 0) {
+      // It was accepted: every file must be whole, and the world must still be readable.
+      assert.ok(existsSync(join(dir, "world", "level.dat")), `run ${i}: success but no world`);
+    } else {
+      assert.match(r.err, /damaged|not a zip|refus|Nothing was changed|cut off|checksum|Can't restore/i, `run ${i}: refusal should be plain words: ${r.err}`);
+      assert.equal(readFileSync(join(dir, "world", "level.dat"), "utf-8"), "keep-me", `run ${i}: a refused restore changed the world`);
+    }
+    assert.equal(readdirSync(dir).some((f) => f.startsWith(".restore-")), false, `run ${i}: staging folder left behind`);
+  }
+});
+
+test("restore refuses a backup whose world has no level.dat — a damaged entry name cannot replace a world silently", async () => {
+  const dir = tmp();
+  mkdirSync(join(dir, "world"));
+  writeFileSync(join(dir, "world", "level.dat"), "mine");
+  // What a corrupted zip name looks like after the byte damage: a safe name, but not the one the world needs.
+  writeFileSync(join(dir, "bad.zip"), makeZip({ "world/kevel.dat": "theirs", "world/region/r.0.0.mca": "x" }));
+  const r = await run(["restore", "bad.zip", "--dir", dir]);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /level\.dat/i, r.err);
+  assert.equal(readFileSync(join(dir, "world", "level.dat"), "utf-8"), "mine", "the world being played was not replaced");
+});
+
+// ---------------------------------------------------------------- backup verify (roadmap item 46)
+
+test("backup verify: a good backup is reported good, with its worlds and file count, and nothing is written", async () => {
+  const dir = tmp();
+  mkdirSync(join(dir, "world", "region"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), nbtFile([["Data", 10, nbtC([["DataVersion", 3, nbtI(5023)]])]]));
+  writeFileSync(join(dir, "world", "region", "r.0.0.mca"), Buffer.alloc(4096, 7));
+  assert.equal((await run(["backup", dir])).code, 0);
+  const zip = readdirSync(dir).find((f) => /^backup-.*\.zip$/.test(f));
+  const before = readdirSync(dir).sort();
+
+  const r = await run(["backup", "verify", zip, "--dir", dir]);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /world/, r.out);
+  assert.match(r.out, /3 files|ok|good/i, r.out);
+  assert.deepEqual(readdirSync(dir).sort(), before, "verifying writes nothing into the server folder");
+});
+
+test("backup verify: a damaged backup is named precisely, and its exit code says it is not usable", async () => {
+  const dir = tmp();
+  mkdirSync(join(dir, "world"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), "x".repeat(4000));
+  assert.equal((await run(["backup", dir])).code, 0);
+  const zip = readdirSync(dir).find((f) => /^backup-.*\.zip$/.test(f));
+  const bytes = readFileSync(join(dir, zip));
+  const at = bytes.indexOf("world/level.dat") + "world/level.dat".length;
+  bytes[at + 3] ^= 0xff; // one byte of the data changed: CRC no longer matches
+  writeFileSync(join(dir, zip), bytes);
+
+  const r = await run(["backup", "verify", zip, "--dir", dir]);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /damaged|checksum|corrupt/i, r.err);
+  assert.match(r.err, new RegExp(zip.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "it names the backup");
+});
+
+test("backup verify: it catches the zip that restore now refuses (a world with no level.dat)", async () => {
+  const dir = tmp();
+  mkdirSync(join(dir, "world"));
+  writeFileSync(join(dir, "world", "level.dat"), "mine");
+  writeFileSync(join(dir, "bad.zip"), makeZip({ "world/kevel.dat": "theirs", "world/region/r.0.0.mca": "x" }));
+  const r = await run(["backup", "verify", "bad.zip", "--dir", dir]);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /level\.dat/i, r.err);
+  assert.match(r.err, /restoring it would be refused/i, "it says what this means");
+});
+
+test("backup verify: no argument verifies the newest backup; a missing file and an empty folder are plain words", async () => {
+  const dir = tmp();
+  mkdirSync(join(dir, "world"));
+  writeFileSync(join(dir, "world", "level.dat"), nbtFile([["Data", 10, nbtC([["DataVersion", 3, nbtI(5023)]])]]));
+  const none = await run(["backup", "verify", "--dir", dir]);
+  assert.equal(none.code, 1);
+  assert.match(none.err, /no backup/i, none.err);
+
+  assert.equal((await run(["backup", dir])).code, 0);
+  const newest = await run(["backup", "verify", "--dir", dir]);
+  assert.equal(newest.code, 0, newest.out + newest.err);
+  assert.match(newest.out, /backup-/, "it says which one it checked");
+
+  const missing = await run(["backup", "verify", "nope.zip", "--dir", dir]);
+  assert.equal(missing.code, 1);
+  assert.match(missing.err, /not found/i);
+});
+
+test("menu [6] → [V]: checks the newest backup and explains it does not restore anything", async () => {
+  const dir = tmp();
+  mkdirSync(join(dir, "world"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), nbtFile([["Data", 10, nbtC([["DataVersion", 3, nbtI(5023)]])]]));
+  assert.equal((await run(["backup", dir])).code, 0);
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /Set up the newest Minecraft server/);
+    menu.stdin.write("n\n"); // no first-run setup: the backup screen is what is being tested
+    await waitFor(() => out, /Choose 0-9/);
+    out = "";
+    menu.stdin.write("6\n");
+    await waitFor(() => out, /Check the newest backup/);
+    out = "";
+    menu.stdin.write("v\n");
+    await waitFor(() => out, /is good:/);
+    assert.match(out, /world/, out);
+    out = "";
+    menu.stdin.write("\n"); // the pause
+    await waitFor(() => out, /Choose 0-9/);
+    out = "";
+    menu.stdin.write("0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
+});

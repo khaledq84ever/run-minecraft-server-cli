@@ -257,6 +257,11 @@ re-download).
   `.mc-local.ctl`), which types into the server console. So `stop` always saves the world — on Windows too, where
   killing the process would not. (`stop --force` kills a server whose console can't be reached;
   a pid left from before a reboot is ignored, so it can never hit an unrelated program.)
+- `backup verify [zip]` checks a backup **without restoring it**: every file must unpack to the size it declares and
+  match its CRC, and every world folder in the archive must hold a `level.dat` — the same rules `restore` applies, so
+  a backup that would be refused there is caught before you rely on it. It reads only, so it is safe while the server
+  runs, and it names the exact damaged file (`…/level.dat is damaged (checksum mismatch)`). `[V]` in the menu's backup
+  screen runs it on the newest one.
 - `backup` writes a standard `.zip` with a built-in zip writer (ZIP64 for big worlds) — no `zip`/`tar` needed, and
   files a running server keeps locked are skipped instead of failing the backup. Autosave is paused only while a
   backup is running and comes back on its own, even if the backup is interrupted. `restore` checks every file's CRC
