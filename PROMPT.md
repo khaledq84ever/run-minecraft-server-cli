@@ -63,6 +63,18 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
 - ch-cli: options a command does not have, or without a value, are errors; ids copied from `list` with their …
   work; non-JSON error replies are reported by HTTP status.
 
+- fuzz (v1.37.0): two MC_LOCAL_FUZZ_N-driven tests mutate a real NBT file and a real PNG header (fixed seeds, so a
+  failure replays) and assert status never crashes, never prints raw Node error text (TypeError/Cannot read/out of
+  range/ERR_*/stack lines), takes <15s, and prints seed/spawn only as whole numbers. A separate test feeds length-bomb
+  shapes (list/IntArray/ByteArray declaring 2^31-1, a negative length) and requires a refusal in <5s with no seed.
+  MEASURED CAVEAT: removing readNbt's count() validation changes no test's result, because every tag consumes at least
+  one byte, so a lying count already fails on the first read past the end. The validation is defence in depth; the
+  comment in the code says so, and no test claims to prove it.
+- lost console (v1.35.0): consoleIsGone(dir) = running but sendControl({op:"ping"}) returns null. openControl answers
+  op "ping" with OK (before the op()/line paths, so a reachable console never looks dead). status is async now and
+  prints Console: reachable / gone; sendCommand names the orphaned state instead of the old "(was it started by an older
+  mc-local?)" guess, and points at `mc-local stop` (SIGTERM → Minecraft's save-and-exit hook). Verified live by killing
+  a real console process: java survived, status and command said so, and `stop` saved and exited.
 - menu --start (v1.34.0): menuFor(dir, {autoStart}) goes straight to startHere() — the Java offer, the EULA question
   and the console — then returns and closes stdin. The check for "no server installed" sits BEFORE the first-run
   "set up Paper?" offer, so a folder with no server is refused in words instead of waiting for an answer. Its console
@@ -176,6 +188,11 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   `next.id !== current.id`. --update reuses modrinthInstall (so sha512 checking, dependencies and the .disabled
   handling live in one place) and needs the server stopped; the check itself is safe while it runs. modrinthApiPost
   and fetchRetry({init}) send the POSTs with the same plain-word errors as the GETs.
+- plugins / [X]: content(dir, {kind, folderName, allowed, wrongAdvice}) is one implementation for both mods/ and
+  plugins/ (list, off, on, remove; <name>.jar.disabled = off); mods() and plugins() are thin wrappers with the right
+  allowed list and a wrongAdvice that names the command that does work. contentList(dir, folder) replaced modList.
+  The menu's case "m"/"x" shares one screen, choosing the folder and the command by the key. Help, MAX_ARGS and the
+  CLI dispatch carry `plugins`.
 - mods / [M]: lists mods/ (*.jar = on, *.jar.disabled = off — loaders skip it; checked on a real Fabric 26.3 server
   with Fabric API: 42 mods loaded on, 4 off); off/on renames, remove deletes (the menu asks [y/N] first). A mod is
   picked by its list number or a name that is in mods/, so a typed path can't reach another file. Changes are refused

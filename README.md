@@ -169,6 +169,9 @@ file is still recognised and a jar from anywhere else is reported as "not on Mod
 at. It lists what has a newer version and changes nothing on disk; `--update` (or `[M]` then `[U]`, which asks first)
 installs the newer ones and keeps each old file aside as `.disabled`. Checking is read-only, so it works while the server
 runs; installing needs it stopped.
+**[X] Plugins** (Paper and Purpur) does the same for `server/plugins`: list, turn one off (kept as `.jar.disabled`,
+which the server skips) or back on, or delete it after asking. `mc-local plugins [list | off | on | remove]` is the
+command form. Asking `mc-local mods` on a Paper server now points at it instead of saying "no server installed".
 **[M] Mods** (Fabric, Forge and NeoForge servers) lists the mods in `server/mods`, turns one off or back on, or
 deletes it after asking. A mod that is off is kept as `<name>.jar.disabled`, which the loader skips, so you can try
 the server without it and turn it back on later. Change mods while the server is stopped; they load when it starts.
@@ -268,6 +271,10 @@ re-download).
   host it switched to. Paper, Purpur, Fabric, Forge and NeoForge have no official second source, so there it says
   plainly "<host> is not answering right now (HTTP 503). Nothing was changed; try again later." — never an
   unofficial mirror.
+- **A server that outlives its window.** If the mc-local console is closed or killed (not `stop`), Java keeps running and
+  the private link to it is gone. mc-local notices: `status` shows `Console: gone — … "mc-local stop" still saves and
+  stops it`, and `command` says exactly that instead of guessing at an older version. `stop` still works, because
+  SIGTERM makes Minecraft save and exit.
 - `start` checks Java before booting: Minecraft 26.1+ needs **Java 25**, 1.20.5–1.21.x **Java 21**, 1.18–1.20.4
   **Java 17** — and tells you how to get it (`mc-local java`). It also refuses a port that's already taken.
 

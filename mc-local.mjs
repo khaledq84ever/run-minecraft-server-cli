@@ -47,6 +47,8 @@ Commands:
   mods [list]             Fabric/Forge/NeoForge: list the mods in mods/ (on and off)
   mods off|on <mod>       Turn a mod off (kept as <mod>.jar.disabled) or back on; <mod> = its number or name
   mods remove <mod>       Delete a mod file (the server must be stopped to change mods)
+  plugins [list]          Paper/Purpur: list the plugins in plugins/
+  plugins off|on|remove <plugin>  Turn one off (kept as .jar.disabled), on again, or delete it
   servers                 The servers in this folder (a launcher root holds several)
   worlds [list]           Every world in the folder: which one the server plays, and its size
   worlds new <name>       Make a new world (Minecraft builds it at the next start), with --seed and --type
@@ -106,7 +108,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.34.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.37.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -546,6 +548,7 @@ function openControl(dir, proc, saved, { send, isReady, op }) {
         if (!(await done)) return sock.end("ERR the server did not confirm the save in time\n");
         return sock.write("OK\n");
       }
+      if (msg.op === "ping") return sock.end("OK\n"); // is this console still there? (mc-local status, command)
       if (typeof msg.op === "string" && op) return sock.end(op(msg) + "\n"); // update-when-empty, update-cancel
       const line = String(msg.line ?? "").replace(/[\r\n]+/g, " ").trim();
       if (!line) return sock.end("ERR empty command\n");
@@ -1710,8 +1713,9 @@ function lanAddress() {
   return null;
 }
 
-function serverStatus(dir) {
+async function serverStatus(dir) {
   const running = isRunning(dir);
+  const consoleReachable = running ? (await sendControl(dir, { op: "ping" }, 2000)) !== null : false;
   const cfg = loadConfig(dir);
   const jarSize = (MODDED.includes(cfg.type) || cfg.type === "quilt") ? (serverInstalled(dir, cfg) ? `${cfg.type} ${cfg.loader}` : "not installed")
     : existsSync(join(dir, "server.jar"))
@@ -1731,6 +1735,8 @@ function serverStatus(dir) {
   console.log(`Java:      ${cfg.java}`);
   console.log(`JAR:       ${jarSize}`);
   console.log(`PID:       ${running ? readPid(dir) : "N/A"}`);
+  if (running && !consoleReachable) console.log(`Console:   gone — the mc-local console that started it was closed, so typed commands cannot reach it; "mc-local stop" still saves and stops it.`);
+  else if (running) console.log(`Console:   reachable (${hint("[4] Send a command", "mc-local command <cmd>")}, ${hint("[2] Stop", "mc-local stop")})`);
   console.log(`Sharing:   ${cfg.share ? "on — friends anywhere join through bore.pub" : "off"}`);
   console.log(`Backups:   ${cfg.backup_every_min > 0 ? `every ${cfg.backup_every_min} min, keep ${cfg.backup_keep}` : "manual only"}`);
   const last = listBackups(dir)[0];
@@ -1756,6 +1762,15 @@ function serverStatus(dir) {
   }
 }
 
+/** True when the server is running but its console can no longer be reached: the mc-local window that started it
+ *  was closed (or the process was killed), so the private link is dead while Java keeps going. `stop` still works —
+ *  SIGTERM makes Minecraft save and exit — but typed commands cannot. */
+async function consoleIsGone(dir) {
+  if (!isRunning(dir)) return false;
+  const reply = await sendControl(dir, { op: "ping" }, 3000);
+  return reply === null;
+}
+
 async function sendCommand(dir, cmd) {
   if (!cmd.trim()) throw new Error("Usage: mc-local command <server command>   e.g. mc-local command op Steve");
   if (!isRunning(dir)) throw new Error("Server not running.");
@@ -1768,8 +1783,12 @@ async function sendCommand(dir, cmd) {
   const reply = await sendControl(dir, { line: cmd });
   if (reply === "OK") return console.log(`Sent: ${cmd.trim()}  (the reply shows in the server console)`);
   if (reply === "OK starting") return console.log(`The server is still starting: ${cmd.trim()} runs as soon as it is ready (the reply shows in the server console).`);
+  if (await consoleIsGone(dir)) {
+    throw new Error(`The server is still running, but the mc-local console that started it is gone (its window was closed, or the process was killed), so typed commands cannot reach it. ` +
+      "The server keeps playing; stop it safely with: mc-local stop (that makes Minecraft save and exit).");
+  }
   throw new Error(reply?.startsWith("ERR ") ? reply.slice(4)
-    : "Can't reach the server console (was it started by an older mc-local?). Type the command in its window instead.");
+    : "Can't reach the server console. If the mc-local window that started it is closed, run: mc-local stop");
 }
 
 // ---------------------------------------------------------------- downloads
@@ -2304,9 +2323,10 @@ function modFiles(dir, cfg) {
 const MOD_OFF = ".disabled"; // a mod turned off is <name>.jar.disabled: Fabric, Forge and NeoForge load only .jar files
 
 /** Every mod file in <dir>/mods, on (.jar) and off (.jar.disabled), sorted by name. */
-function modList(dir) {
+/** The jars in a content folder (mods/ or plugins/): <name>.jar is on, <name>.jar.disabled is off. */
+function contentList(dir, folder = "mods") {
   let entries;
-  try { entries = readdirSync(join(dir, "mods"), { withFileTypes: true }); } catch { return []; }
+  try { entries = readdirSync(join(dir, folder), { withFileTypes: true }); } catch { return []; }
   return entries.filter((e) => e.isFile()).flatMap(({ name: file }) => {
     const lower = file.toLowerCase();
     if (lower.endsWith(".jar")) return [{ file, name: file, on: true }];
@@ -2314,50 +2334,68 @@ function modList(dir) {
     return [];
   }).sort((a, b) => a.name.localeCompare(b.name) || Number(b.on) - Number(a.on));
 }
+const modList = (dir) => contentList(dir, "mods");
 
 /**
  * mc-local mods [list | off <mod> | on <mod> | remove <mod>]. <mod> is its number in the list, its file name, or
  * the name without .jar. Only names found in mods/ are used, so a typed path can't reach another file.
  */
-function mods(dir, action = "list", which) {
-  const cfg = loadConfig(dir);
-  if (!MOD_LOADERS.includes(cfg.type)) {
-    const installed = serverInstalled(dir, cfg);
-    throw new Error(`${installed ? `A ${cfg.type} server doesn't load mods` : "No server installed yet"} — mods work on Fabric, Forge and NeoForge. ` +
-      hint("Install one with [5].", "Install one with: mc-local install fabric latest") +
-      (installed && ["paper", "purpur"].includes(cfg.type) ? ` (${cfg.type} uses plugins: put them in plugins/.)` : ""));
-  }
-  const folder = join(dir, "mods");
-  const list = modList(dir);
-  if (action === "list") {
-    if (!list.length) return console.log(`No mods yet. Put mod files (.jar) made for ${cfg.type} ${cfg.version} in ${folder}`);
-    console.log(`Mods in ${folder} (they must be ${cfg.type} mods for Minecraft ${cfg.version}):`);
-    list.forEach((m, i) => console.log(`  [${i + 1}] ${m.name}${m.on ? "" : "  (off)"}`));
-    return console.log(`Turn one off, on or remove it with: mc-local mods off|on|remove <number or name>`);
-  }
-  if (!["off", "on", "remove"].includes(action)) throw new Error(`'mods ${action}' is not an action — use: mods list, mods off <mod>, mods on <mod>, mods remove <mod>.`);
-  if (!which) throw new Error(`Which mod? Give its number or name from: mc-local mods list`);
-  const want = which.toLowerCase();
-  const found = /^\d+$/.test(which) ? [list[Number(which) - 1]].filter(Boolean)
-    : list.filter((m) => [m.file, m.name, m.name.replace(/\.jar$/i, "")].some((n) => n.toLowerCase() === want));
-  if (!found.length) throw new Error(`No mod '${which}' in mods/. See the list with: ${hint("[M]", "mc-local mods list")}`);
-  if (found.length > 1) throw new Error(`'${which}' is both on and off (${found.map((m) => m.file).join(" and ")}) — remove one of them.`);
-  const [m] = found;
-  // The server loads mods when it starts and keeps the files open (Windows won't let them be moved then).
-  if (isRunning(dir)) throw new Error(`Stop the server first (${hint("[2]", "mc-local stop")}) — mods are loaded when it starts.`);
-  if (action === "remove") {
-    unlinkSync(join(folder, m.file));
-    return console.log(`Removed ${m.name}.`);
-  }
-  if (m.on === (action === "on")) return console.log(`${m.name} is already ${action}.`);
-  const to = m.on ? m.file + MOD_OFF : m.name;
-  if (existsSync(join(folder, to))) throw new Error(`mods/ already has ${to} — remove one of the two first.`);
-  renameSync(join(folder, m.file), join(folder, to));
-  console.log(m.on ? `Turned ${m.name} off — the server skips it from the next start (the file is now ${to}).`
-    : `Turned ${m.name} on — the server loads it from the next start.`);
+/** `mods` and `plugins` are the same job on different folders: list, off, on, remove. */
+/** `mods` and `plugins` are the same job on different folders: list, off, on, remove. */
+function content(dir, { kind, folderName, allowed, wrongAdvice }) {
+  return (action = "list", which) => {
+    const cfg = loadConfig(dir);
+    if (!allowed.includes(cfg.type)) {
+      const installed = serverInstalled(dir, cfg);
+      throw new Error(installed ? wrongAdvice(cfg) : `No server installed yet — ${kind}s work on ${allowed.join(", ")}. ` +
+        hint("Install one with [5].", "Install one with: mc-local install fabric latest"));
+    }
+    const folder = join(dir, folderName);
+    const list = contentList(dir, folderName);
+    if (action === "list") {
+      if (!list.length) return console.log(`No ${kind}s yet. Put ${kind} files (.jar) made for ${cfg.type} ${cfg.version} in ${folder}`);
+      console.log(`${kind[0].toUpperCase()}${kind.slice(1)}s in ${folder} (they must be ${cfg.type} ${kind}s for Minecraft ${cfg.version}):`);
+      list.forEach((m, i) => console.log(`  [${i + 1}] ${m.name}${m.on ? "" : "  (off)"}`));
+      return console.log(`Turn one off, on or remove it with: mc-local ${kind}s off|on|remove <number or name>`);
+    }
+    if (!["off", "on", "remove"].includes(action)) throw new Error(`'${kind}s ${action}' is not an action — use: ${kind}s list, ${kind}s off <${kind}>, ${kind}s on <${kind}>, ${kind}s remove <${kind}>.`);
+    if (!which) throw new Error(`Which ${kind}? Give its number or name from: mc-local ${kind}s list`);
+    const want = which.toLowerCase();
+    const found = /^\d+$/.test(which) ? [list[Number(which) - 1]].filter(Boolean)
+      : list.filter((m) => [m.file, m.name, m.name.replace(/\.jar$/i, "")].some((n) => n.toLowerCase() === want));
+    if (!found.length) throw new Error(`No ${kind} '${which}' in ${folderName}/. See the list with: ${hint(`[${kind === "mod" ? "M" : "X"}]`, `mc-local ${kind}s list`)}`);
+    if (found.length > 1) throw new Error(`'${which}' is both on and off (${found.map((m) => m.file).join(" and ")}) — remove one of them.`);
+    const [m] = found;
+    // The server loads these when it starts and keeps the files open (Windows won't let them be moved then).
+    if (isRunning(dir)) throw new Error(`Stop the server first (${hint("[2]", "mc-local stop")}) — ${kind}s are loaded when it starts.`);
+    if (action === "remove") {
+      unlinkSync(join(folder, m.file));
+      return console.log(`Removed ${m.name}.`);
+    }
+    if (m.on === (action === "on")) return console.log(`${m.name} is already ${action}.`);
+    const to = m.on ? m.file + MOD_OFF : m.name;
+    if (existsSync(join(folder, to))) throw new Error(`${folderName}/ already has ${to} — remove one of the two first.`);
+    renameSync(join(folder, m.file), join(folder, to));
+    console.log(m.on ? `Turned ${m.name} off — the server skips it from the next start (the file is now ${to}).`
+      : `Turned ${m.name} on — the server loads it from the next start.`);
+  };
 }
 
-// ---------------------------------------------------------------- worlds: the commands
+/** mods/ for Fabric, Quilt, Forge and NeoForge. */
+const mods = (dir) => content(dir, {
+  kind: "mod", folderName: "mods", allowed: MOD_LOADERS,
+  wrongAdvice: (cfg) => (["paper", "purpur"].includes(cfg.type)
+    ? `A ${cfg.type} server loads plugins, not mods: they live in plugins/. See them with: mc-local plugins list`
+    : `A ${cfg.type} server loads neither mods nor plugins.`),
+});
+
+/** plugins/ for Paper and Purpur — the same list/off/on/remove as mods. */
+const plugins = (dir) => content(dir, {
+  kind: "plugin", folderName: "plugins", allowed: ["paper", "purpur"],
+  wrongAdvice: (cfg) => (MOD_LOADERS.includes(cfg.type)
+    ? `A ${cfg.type} server loads mods, not plugins: they live in mods/. See them with: mc-local mods list`
+    : `A ${cfg.type} server loads neither mods nor plugins.`),
+});
 
 const stopForWorlds = (dir) => {
   if (isRunning(dir)) throw new Error("Stop the server first (mc-local stop) — it has the world open, and a running server rewrites server.properties.");
@@ -2935,7 +2973,10 @@ function readNbt(input) {
   const need = (n) => { if (n < 0 || p + n > buf.length) throw new Error("the file ends in the middle of a value (damaged)"); };
   const u2 = () => { need(2); const v = buf.readUInt16BE(p); p += 2; return v; };
   const i4 = () => { need(4); const v = buf.readInt32BE(p); p += 4; return v; };
-  /** A count read from the file, checked against what is left: a lie is an error, never a huge allocation. */
+  /** A count read from the file, checked against what is left: a lie is an error, never a huge allocation.
+   *  Note (measured, 2026-11-28): every tag type consumes at least one byte, so a lying count already fails on the
+   *  first read past the end — this check is defence in depth, not the thing that prevents the hang, and removing it
+   *  changes no test's result. It stays because it makes the intent explicit and keeps the failure message honest. */
   const count = (minBytesEach) => {
     const n = i4();
     if (n < 0 || n * minBytesEach > buf.length - p) throw new Error("the file claims more values than it holds (damaged)");
@@ -3842,7 +3883,8 @@ const MENU_TEXT = {
     folderAt: (d) => `  Folder: ${d}`,
     langSet: "  Menu language: English.",
     mM: "Mods (turn on/off, remove)",
-    modsIn: (ty, v, d) => `  Mods in ${d} — they must be ${ty} mods for Minecraft ${v}:`,
+    mX: "Plugins (turn on/off, remove)",
+    modsIn: (ty, v, d, kind = "mods") => `  ${kind === "plugins" ? "Plugins" : "Mods"} in ${d} — they must be ${ty} ${kind} for Minecraft ${v}:`,
     modsNone: "  No mods yet. Put mod files (.jar) in that folder ([9] opens the server folder), then restart.",
     modOn: "on", modOff: "off",
     modsStopFirst: "  Stop the server first ([2]) to change mods — they are loaded when it starts.",
@@ -4011,7 +4053,8 @@ const MENU_TEXT = {
     nameBad: (n) => `  '${n}' ليس اسم لاعب ماينكرافت (من 3 إلى 16 حرفاً إنجليزياً أو رقماً أو _).`,
     folderAt: (d) => `  المجلد: ${d}`,
     mM: "المودات (تفعيل/إيقاف، حذف)",
-    modsIn: (ty, v, d) => `  المودات في ${d} — يجب أن تكون مودات ${ty} لماينكرافت ${v}:`,
+    mX: "الإضافات Plugins (تفعيل/إيقاف، حذف)",
+    modsIn: (ty, v, d, kind = "mods") => `  ${kind === "plugins" ? "الإضافات" : "المودات"} في ${d} — يجب أن تكون ${kind === "plugins" ? "إضافات" : "مودات"} ${ty} لماينكرافت ${v}:`,
     modsNone: "  لا توجد مودات بعد. ضع ملفات المودات (.jar) في ذلك المجلد ([9] يفتح مجلد السيرفر)، ثم أعد التشغيل.",
     modOn: "مفعّل", modOff: "متوقف",
     modsStopFirst: "  أوقف السيرفر أولاً ([2]) لتغيير المودات — تُحمَّل عند تشغيله.",
@@ -4414,6 +4457,7 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
     console.log(`  ${item(9, t.m9, 22)}${item("P", t.mP)}`);
     const modded = hasJar && MOD_LOADERS.includes(cfg.type);
     if (modded) console.log(`  ${item("M", t.mM)}`);
+    if (hasJar && ["paper", "purpur"].includes(cfg.type)) console.log(`  ${item("X", t.mX)}`);
     console.log(`  ${item("G", t.mG)}`);
     console.log(`  ${item("W", t.mW)}`);
     console.log(`  ${item("U", t.mU)}   ${item("L", t.mL)}   ${item(0, t.m0)}`);
@@ -4574,10 +4618,13 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
         if (extra) await run("update", ...extra);
         break;
       }
-      case "m": {
-        if (!modded) { console.log(red(t.invalid)); break; }
-        const list = modList(dir);
-        console.log(t.modsIn(cfg.type, cfg.version, join(dir, "mods")));
+      case "m":
+      case "x": {
+        const isPlugins = choice === "x";
+        if (isPlugins ? !["paper", "purpur"].includes(cfg.type) : !modded) { console.log(red(t.invalid)); break; }
+        const kind = isPlugins ? "plugin" : "mod";
+        const list = contentList(dir, isPlugins ? "plugins" : "mods");
+        console.log(t.modsIn(cfg.type, cfg.version, join(dir, isPlugins ? "plugins" : "mods"), isPlugins ? "plugins" : "mods"));
         if (!list.length) console.log(dim(t.modsNone));
         list.forEach((m, i) => console.log(`  ${amber(`[${i + 1}]`)} ${m.name}  ${m.on ? green(t.modOn) : dim(t.modOff)}`));
         console.log(`  ${amber("[A]")} ${t.modsAdd}   ${amber("[U]")} ${t.modsOutdated}`);
@@ -4608,8 +4655,8 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
         const act = await askLine(t.choosePlain);
         if (!act) continue;
         // The file's own name, after "--": the list is not read again, and a name may start with a dash.
-        if (act === "1") await run("mods", m.on ? "off" : "on", "--", m.file);
-        else if (act === "2") { if (saidYes(await askLine(t.modRemoveAsk(m.name)))) await run("mods", "remove", "--", m.file); }
+        if (act === "1") await run(`${kind}s`, m.on ? "off" : "on", "--", m.file);
+        else if (act === "2") { if (saidYes(await askLine(t.modRemoveAsk(m.name)))) await run(`${kind}s`, "remove", "--", m.file); }
         else console.log(red(t.invalid));
         break;
       }
@@ -4738,7 +4785,7 @@ try {
 const { values: flags, positionals } = parsed;
 const cmd = flags.help ? "help" : positionals[0] || "help";
 /** How many words each command takes after its name; one more is a mistake, not something to ignore. */
-const MAX_ARGS = { menu: 1, init: 1, start: 1, console: 1, stop: 1, restart: 1, status: 1, backup: 1, restore: 1, install: 2, java: 1, update: 1, mods: 2, worlds: 4, gamerules: 4, datapacks: 3, icon: 1, ops: 4, modrinth: Infinity, servers: 1, help: Infinity, command: Infinity };
+const MAX_ARGS = { menu: 1, init: 1, start: 1, console: 1, stop: 1, restart: 1, status: 1, backup: 1, restore: 1, install: 2, java: 1, update: 1, mods: 2, plugins: 2, worlds: 4, gamerules: 4, datapacks: 3, icon: 1, ops: 4, modrinth: Infinity, servers: 1, help: Infinity, command: Infinity };
 if (positionals.length - 1 > (MAX_ARGS[cmd] ?? Infinity)) {
   const extra = positionals[MAX_ARGS[cmd] + 1];
   console.error(`Error: unexpected '${extra}' after 'mc-local ${positionals.slice(0, MAX_ARGS[cmd] + 1).join(" ")}'.` +
@@ -4771,7 +4818,7 @@ try {
       await startServer(dir, flags);
       break;
     case "status":
-      serverStatus(dir);
+      await serverStatus(dir);
       break;
     case "command":
       await sendCommand(dir, positionals.slice(1).join(" "));
@@ -4786,7 +4833,10 @@ try {
       await update(dir, flags);
       break;
     case "mods":
-      mods(dir, positionals[1], positionals[2]);
+      mods(dir)(positionals[1], positionals[2]);
+      break;
+    case "plugins":
+      plugins(dir)(positionals[1], positionals[2]);
       break;
     case "worlds":
       worlds(dir, positionals[1], positionals[2], positionals[3], flags);

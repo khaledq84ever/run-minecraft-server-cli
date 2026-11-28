@@ -520,7 +520,7 @@ test("mods: Paper says it uses plugins; no server says install one", async () =>
   const { dir } = await fakeServer();
   let r = await run(["mods", "--dir", dir]);
   assert.equal(r.code, 1);
-  assert.match(r.err, /A paper server doesn't load mods — mods work on Fabric, Forge and NeoForge\. Install one with: mc-local install fabric latest \(paper uses plugins/);
+  assert.match(r.err, /A paper server loads plugins, not mods: they live in plugins\/\. See them with: mc-local plugins list/);
   const empty = tmp();
   await run(["init", empty]);
   r = await run(["mods", "--dir", empty]);
@@ -2179,7 +2179,7 @@ test("menu [L]: Arabic menu — saved, shown in Arabic, answers نعم/لا, bac
     assert.match(out, /الذاكرة بالـ MB/);
     assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).share, true);
     out = "";
-    menu.stdin.write("\nx\n");
+    menu.stdin.write("\nz\n"); // a key that is not an entry ("x" is the plugins screen now)
     await waitFor(() => out, /اختيار غير صحيح/);
     out = "";
     menu.stdin.write("\nl\n");
@@ -3397,8 +3397,9 @@ test("menu [G] → [0]: the game rules screen lists the common rules and explain
     out = "";
     menu.stdin.write("2\n5\n"); // rule 2 in the shortlist = random tick speed → 5
     await waitFor(() => server.out, /got: gamerule minecraft:random_tick_speed 5/);
-    await waitFor(() => out, /GAME RULES/); // the screen is drawn again after the change
-    assert.match(out, /random_tick_speed\s+3/, "the saved value is shown until the server saves again");
+    // Wait for the redrawn row itself, not just the header: the screen can arrive in more than one read.
+    await waitFor(() => out, /GAME RULES[\s\S]*random_tick_speed\s+3/);
+    assert.match(out, /Game rule sent: minecraft:random_tick_speed = 5/, "the command ran");
     out = "";
     menu.stdin.write("\n"); // Enter: back from the rules to the game settings
     await waitFor(() => out, /GAME SETTINGS/);
@@ -4682,4 +4683,260 @@ test("the launchers can start the server straight away (--start), and the menu s
   // Linux/macOS: the same script, with --start passed through.
   assert.match(read("minecraft-server.sh"), /menu \$\{1:\+--start\} --dir/);
   assert.match(read("Minecraft-Server.command"), /minecraft-server\.sh" "\$@"/, "macOS forwards its arguments, so --start works there too");
+});
+
+// ---------------------------------------------------------------- a lost console (the server outlives its window)
+
+/** A server whose console link is dead: a live java-like process and a control file nobody answers on. */
+function orphanedServer(dir) {
+  writeFileSync(join(dir, ".mc-local.pid"), String(serverLike().pid));
+  writeFileSync(join(dir, ".mc-local.ctl"), JSON.stringify({ port: 9, token: "x".repeat(48), pid: serverLike().pid }), { mode: 0o600 });
+  return dir;
+}
+
+test("a server whose console is gone is named as such, not blamed on an old mc-local", async () => {
+  const { dir } = await fakeServer();
+  orphanedServer(dir);
+  const r = await run(["command", "--dir", dir, "--", "say hi"]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /console .*(gone|not there|ended)/i, r.err);
+  assert.match(r.err, /still running/i, "it says the server itself is fine");
+  assert.match(r.err, /mc-local stop/i, "and how to stop it");
+  assert.doesNotMatch(r.err, /older mc-local/, "it no longer guesses at an old version");
+});
+
+test("status says when the console is gone, while still reporting the server as running", async () => {
+  const { dir } = await fakeServer();
+  orphanedServer(dir);
+  const r = await run(["status", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Running:\s+yes/, "the server is genuinely running");
+  assert.match(r.out, /Console:\s+.*(gone|lost|closed)/i, r.out);
+  assert.match(r.out, /stop/i, "it names the command that still works");
+});
+
+test("stop still works for such a server (SIGTERM saves and exits), and no console means no misleading advice", async () => {
+  const { dir } = await fakeServer();
+  // A real process that exits on SIGTERM and leaves no pid file, standing in for the server.
+  const victim = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>process.exit(0)); setInterval(()=>{},1000)", "nogui"], { stdio: "ignore", detached: false });
+  try {
+    await sleep(300);
+    writeFileSync(join(dir, ".mc-local.pid"), String(victim.pid));
+    writeFileSync(join(dir, ".mc-local.ctl"), JSON.stringify({ port: 9, token: "y".repeat(48), pid: victim.pid }), { mode: 0o600 });
+    const r = await run(["stop", dir], { env: { ...process.env, MC_LOCAL_SERVER_LIKE_PID: String(victim.pid) } });
+    assert.match(r.out + r.err, /Stopping server|Server stopped/, r.out + r.err);
+    assert.doesNotMatch(r.out + r.err, /older mc-local/);
+  } finally { try { victim.kill("SIGKILL"); } catch {} }
+});
+
+// ---------------------------------------------------------------- plugin manager for Paper/Purpur (roadmap item 34)
+
+const paperServer = (dir, files = {}) => {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ java: "java", ram_mb: 1024, port: 25598, type: "paper", version: "26.3" }));
+  writeFileSync(join(dir, "server.jar"), "x");
+  if (Object.keys(files).length) {
+    mkdirSync(join(dir, "plugins"), { recursive: true });
+    for (const [name, body] of Object.entries(files)) writeFileSync(join(dir, "plugins", name), body);
+  }
+  return dir;
+};
+
+test("plugins: lists, turns off/on and removes a Paper server's plugins, the same way mods work", async () => {
+  const dir = paperServer(join(tmp(), "srv"), { "EssentialsX.jar": "a", "Vault.jar": "b" });
+  const list = await run(["plugins", "--dir", dir]);
+  assert.equal(list.code, 0, list.err);
+  assert.match(list.out, /EssentialsX\.jar/);
+  assert.match(list.out, /Vault\.jar/);
+  assert.match(list.out, /\/plugins\b/, "it names the folder");
+
+  const off = await run(["plugins", "off", "Vault", "--dir", dir]);
+  assert.equal(off.code, 0, off.err);
+  assert.equal(existsSync(join(dir, "plugins", "Vault.jar.disabled")), true, "off keeps the file, renamed");
+  assert.equal(existsSync(join(dir, "plugins", "Vault.jar")), false);
+
+  const shown = await run(["plugins", "--dir", dir]);
+  assert.match(shown.out, /Vault\.jar.*\(off\)/i, shown.out);
+
+  const on = await run(["plugins", "on", "Vault", "--dir", dir]);
+  assert.equal(on.code, 0, on.err);
+  assert.equal(existsSync(join(dir, "plugins", "Vault.jar")), true);
+
+  const gone = await run(["plugins", "remove", "Vault", "--dir", dir]);
+  assert.equal(gone.code, 0, gone.err);
+  assert.equal(existsSync(join(dir, "plugins", "Vault.jar")), false);
+  assert.equal(existsSync(join(dir, "plugins", "EssentialsX.jar")), true, "the other plugin is untouched");
+});
+
+test("plugins: a modded or vanilla server is refused with the right advice, and a running server is refused too", async () => {
+  const fabric = tmp();
+  writeFileSync(join(fabric, "mc-local.json"), JSON.stringify({ java: "java", ram_mb: 1024, port: 25597, type: "fabric", version: "26.3" }));
+  writeFileSync(join(fabric, "server.jar"), "x");
+  const r = await run(["plugins", "--dir", fabric]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /plugins.*Paper|Paper.*Purpur|mods/i, r.err);
+
+  // "Running" without starting Java: a live server-like process and its pid file (no download, no JVM).
+  const dir = paperServer(join(tmp(), "srv"), { "A.jar": "a" });
+  writeFileSync(join(dir, ".mc-local.pid"), String(serverLike().pid));
+  const running = await run(["plugins", "off", "A", "--dir", dir]);
+  assert.equal(running.code, 1, running.out);
+  assert.match(running.err, /Stop the server first/);
+  assert.equal(existsSync(join(dir, "plugins", "A.jar")), true, "nothing was renamed under a running server");
+});
+
+test("mods on a Paper server says plugins live in plugins/, instead of claiming no server is installed", async () => {
+  const dir = paperServer(join(tmp(), "srv"));
+  const r = await run(["mods", "--dir", dir]);
+  assert.equal(r.code, 1);
+  assert.doesNotMatch(r.err, /No server installed/, r.err);
+  assert.match(r.err, /plugins/i, r.err);
+  assert.match(r.err, /mc-local plugins/, "it names the command that works");
+});
+
+test("menu [X]: a Paper server lists and turns off its plugins; a Fabric server does not offer [X]", async () => {
+  const dir = paperServer(join(tmp(), "srv"), { "EssentialsX.jar": "a", "Vault.jar": "b" });
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /\[X\] Plugins/);
+    out = "";
+    menu.stdin.write("x\n");
+    await waitFor(() => out, /EssentialsX\.jar/);
+    assert.match(out, /Vault\.jar/, out);
+    out = "";
+    menu.stdin.write("2\n1\n"); // the second plugin, turn it off
+    await waitFor(() => out, /Turned Vault\.jar off/, 15000);
+    assert.ok(existsSync(join(dir, "plugins", "Vault.jar.disabled")), readdirSync(join(dir, "plugins")).join(", "));
+    out = "";
+    menu.stdin.write("\n"); // the pause
+    await waitFor(() => out, /Choose 0-9/);
+    out = "";
+    menu.stdin.write("0\n");
+    assert.equal(await exited, 0, out);
+
+    // A modded server offers [M], never [X].
+    const fabric = tmp();
+    writeFileSync(join(fabric, "mc-local.json"), JSON.stringify({ java: "java", ram_mb: 1024, port: 25596, type: "fabric", version: "26.3" }));
+    writeFileSync(join(fabric, "server.jar"), "x");
+    const m2 = spawn(process.execPath, [CLI, "menu", "--dir", fabric], { stdio: ["pipe", "pipe", "pipe"] });
+    let out2 = "";
+    m2.stdout.on("data", (d) => (out2 += d));
+    m2.stderr.on("data", (d) => (out2 += d));
+    try {
+      await waitFor(() => out2, /\[M\] Mods/);
+      assert.doesNotMatch(out2, /\[X\] Plugins/, "no plugins entry on a Fabric server");
+    } finally { m2.kill(); }
+  } finally { menu.kill(); }
+});
+
+test("menu [X] says Plugins, not Mods (the screen is shared, its words are not)", async () => {
+  const dir = paperServer(join(tmp(), "srv"), { "A.jar": "a" });
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  try {
+    await waitFor(() => out, /\[X\] Plugins/);
+    out = "";
+    menu.stdin.write("x\n");
+    await waitFor(() => out, /Plugins in .*plugins/);
+    assert.doesNotMatch(out, /Mods in /, "a plugins screen does not talk about mods");
+  } finally { menu.kill(); }
+});
+
+// ---------------------------------------------------------------- fuzz: the binary readers (roadmap item 84)
+
+test("NBT fuzz: a damaged world file never crashes status, never leaks a raw error, and never invents a seed (MC_LOCAL_FUZZ_N, default 60)", async () => {
+  const N = Number(process.env.MC_LOCAL_FUZZ_N) || 60;
+  let seed = 7; // fixed, so any failure can be replayed
+  const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+  // A real, valid NBT file to mutate: it is what the reader should handle, damaged in every way it can be.
+  const good = nbtFile([["Data", 10, nbtC([
+    ["DataVersion", 3, nbtI(5023)],
+    ["spawn", 10, nbtC([["pos", 11, nbtIA([1, 64, 2])]])],
+  ])]]);
+  const mutate = () => {
+    let b = Buffer.from(good);
+    for (let k = 1 + rnd(3); k > 0; k--) {
+      const at = rnd(b.length + 1);
+      switch (rnd(5)) {
+        case 0: b = b.subarray(0, at); break;                       // cut off
+        case 1: if (b.length) b[Math.min(at, b.length - 1)] = rnd(256); break; // a byte changed
+        case 2: b = Buffer.concat([b.subarray(0, at), Buffer.alloc(1 + rnd(30)), b.subarray(at)]); break; // NULs
+        case 3: b = Buffer.concat([b.subarray(0, at), b.subarray(Math.min(b.length, at + 1 + rnd(20)))]); break; // a piece lost
+        default: b = Buffer.concat([b, Buffer.from([rnd(256), rnd(256)])]); break; // junk on the end
+      }
+    }
+    return b;
+  };
+  const dir = join(tmp(), "srv");
+  await run(["init", dir, "--port", String(await freePort())]);
+  mkdirSync(join(dir, "world", "data", "minecraft"), { recursive: true });
+  for (let i = 0; i < N; i++) {
+    writeFileSync(join(dir, "world", "level.dat"), mutate());
+    writeFileSync(join(dir, "world", "data", "minecraft", "world_gen_settings.dat"), mutate());
+    const started = Date.now();
+    const r = await run(["status", dir]);
+    assert.equal(r.code, 0, `run ${i}: status failed instead of reporting what it could read\n${r.err}`);
+    assert.ok(Date.now() - started < 15000, `run ${i}: status took ${Date.now() - started}ms (a hang, not a refusal)`);
+    for (const bad of [/TypeError/, /Cannot read propert/, /out of range/, /outside buffer bounds/, /ERR_[A-Z]+/, /\n\s+at /]) {
+      assert.doesNotMatch(r.out + r.err, bad, `run ${i}: raw error text leaked (${bad})`);
+    }
+    // A seed or spawn may only be printed as whole numbers: never NaN, undefined or a half-read value.
+    const seedLine = /^Seed:\s+(.*)$/m.exec(r.out);
+    if (seedLine) assert.match(seedLine[1].trim(), /^-?\d+$/, `run ${i}: seed "${seedLine[1]}"`);
+    const spawnLine = /^Spawn:\s+(.*)$/m.exec(r.out);
+    if (spawnLine) assert.match(spawnLine[1].trim(), /^-?\d+, -?\d+, -?\d+$/, `run ${i}: spawn "${spawnLine[1]}"`);
+  }
+});
+
+test("PNG header fuzz: any file is either accepted as 64×64 or refused in words — never a crash (MC_LOCAL_FUZZ_N)", async () => {
+  const N = Math.min(Number(process.env.MC_LOCAL_FUZZ_N) || 60, 40);
+  let seed = 11;
+  const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+  const dir = join(tmp(), "srv");
+  await run(["init", dir, "--port", String(await freePort())]);
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  for (let i = 0; i < N; i++) {
+    // The header of a real 64×64 PNG, with either the signature, the IHDR marker or the sizes damaged.
+    const b = Buffer.concat([sig, (() => { const h = Buffer.alloc(25); h.writeUInt32BE(13, 0); h.write("IHDR", 4, "latin1"); h.writeUInt32BE(64, 8); h.writeUInt32BE(64, 12); h[16] = 8; h[17] = 6; return h; })()]);
+    switch (rnd(4)) {
+      case 0: b[rnd(8)] = rnd(256); break;                       // signature byte
+      case 1: b[12 + rnd(4)] = rnd(256); break;                  // "IHDR"
+      case 2: b.writeUInt32BE(rnd(0xffffffff), rnd(2) ? 16 : 20); break; // a wild width/height
+      default: break;                                            // a valid one now and then
+    }
+    const file = join(tmp(), "x.png");
+    writeFileSync(file, b.subarray(0, 8 + rnd(30))); // sometimes truncated too
+    const r = await run(["icon", file, "--dir", dir]);
+    if (r.code === 0) assert.ok(existsSync(join(dir, "server-icon.png")), `run ${i}: said ok but wrote nothing`);
+    else assert.match(r.err, /not a PNG|64.64|too short/i, `run ${i}: refusal should be plain words, got: ${r.err}`);
+  }
+});
+
+test("a world file that lies about its length is refused at once — no hang, no memory blow-up", async () => {
+  const dir = join(tmp(), "srv");
+  await run(["init", dir, "--port", String(await freePort())]);
+  mkdirSync(join(dir, "world", "data", "minecraft"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), nbtFile([["Data", 10, nbtC([["DataVersion", 3, nbtI(5023)]])]]));
+  // Every shape that declares a length the file cannot possibly hold: a ByteArray, an IntArray and a list.
+  const bombs = {
+    "a list of 2^31-1 ints": Buffer.concat([Buffer.from([10]), nbtStr(""), Buffer.from([9, 0, 1, 120, 3]), nbtI(0x7fffffff), Buffer.from([0])]),
+    "an IntArray of 2^31-1": Buffer.concat([Buffer.from([10]), nbtStr(""), Buffer.from([11, 0, 1, 120]), nbtI(0x7fffffff), Buffer.from([0])]),
+    "a ByteArray of 2^31-1": Buffer.concat([Buffer.from([10]), nbtStr(""), Buffer.from([7, 0, 1, 120]), nbtI(0x7fffffff), Buffer.from([0])]),
+    "a negative length": Buffer.concat([Buffer.from([10]), nbtStr(""), Buffer.from([9, 0, 1, 120, 3]), nbtI(-5), Buffer.from([0])]),
+  };
+  for (const [what, bytes] of Object.entries(bombs)) {
+    writeFileSync(join(dir, "world", "data", "minecraft", "world_gen_settings.dat"), bytes);
+    const started = Date.now();
+    const r = await run(["status", dir]);
+    const ms = Date.now() - started;
+    assert.equal(r.code, 0, `${what}: status failed instead of reporting what it could read`);
+    assert.ok(ms < 5000, `${what}: took ${ms}ms — that is a hang, not a refusal`);
+    assert.doesNotMatch(r.out, /^Seed:/m, `${what}: a seed came from a file that declares impossible lengths`);
+  }
 });
