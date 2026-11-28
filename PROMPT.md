@@ -63,6 +63,13 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
 - ch-cli: options a command does not have, or without a value, are errors; ids copied from `list` with their …
   work; non-JSON error replies are reported by HTTP status.
 
+- several servers / item 44: isLauncherRoot(dir) is true only when dir has NO mc-local.json and at least one child
+  folder does — a server folder never counts, so `menu --dir <root>/server` from the launchers is unchanged. servers()
+  lists them (serverDirs: child folders holding mc-local.json, sorted). menu() shows the picker, then calls
+  menuFor(dir, {fromRoot:true}) which is the old body, now returning true for [B] and false for [0]. lineInput() gained
+  close() (removes its own data/end listeners and pauses stdin): the picker must call it before handing the keyboard to
+  a server's menu, and menuFor must call it before returning, or the process stays alive with stdin resumed. [B] is only
+  offered when fromRoot.
 - Quilt: INSTALLER_TYPES = forge/neoforge/quilt share installModded, but the commands differ. Quilt's installer is
   `install server <mc> <loader> --install-dir=. --download-server`, and its marker of success is quilt-server-launch.jar
   (not an argument file): an installer that exits 0 without writing it is a failure. The loader is the newest STABLE one

@@ -217,6 +217,10 @@ offers to install it — newest Paper plus **Java 25** — with one Enter. `star
 needs by itself (into `<folder>/java`) when none is set up; a Java you chose with `--java` is never swapped.
 The server jar is always downloaded from its official source, never bundled (Mojang's EULA forbids redistributing it).
 
+**Several servers in one folder.** A folder holding no `mc-local.json` of its own but with server folders inside it
+becomes a **launcher root**: opening the menu there asks which server first (`[N]` makes a new one), and `[B]` inside a
+server goes back to that list. `mc-local servers --dir <root>` lists them with type, version, port and whether each is
+running. A server folder still opens straight into its own menu, so the one-click launchers behave exactly as before.
 **Quilt** is installed by its own installer (`quilt-installer`, sha1-checked from Quilt's maven), which fetches Minecraft
 and its libraries and leaves `quilt-server-launch.jar`; `start` boots from that jar. Quilt loads Fabric mods as well as
 Quilt ones, so `mods/`, `[M]` and Modrinth work the same way, and Modrinth's `quilt` loader is used when searching or

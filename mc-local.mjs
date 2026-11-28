@@ -26,7 +26,7 @@ Usage: mc-local <command> [args] [options]
 Commands:
   menu                    Interactive menu (what the double-click launchers open)
   init [dir]              Create server directory with default files
-  install <type> <ver>    Install a server: paper, vanilla, fabric, purpur, forge, neoforge; <ver> may be 'latest'
+  install <type> <ver>    Install a server: paper, vanilla, fabric, purpur, forge, neoforge, quilt; <ver> may be 'latest'
   java [version]          Download a private Java into <dir>/java (default: what the server needs;
                           start does this by itself when no suitable Java is found)
   start [dir]             Start the server; this terminal becomes its console
@@ -45,6 +45,7 @@ Commands:
   mods [list]             Fabric/Forge/NeoForge: list the mods in mods/ (on and off)
   mods off|on <mod>       Turn a mod off (kept as <mod>.jar.disabled) or back on; <mod> = its number or name
   mods remove <mod>       Delete a mod file (the server must be stopped to change mods)
+  servers                 The servers in this folder (a launcher root holds several)
   worlds [list]           Every world in the folder: which one the server plays, and its size
   worlds new <name>       Make a new world (Minecraft builds it at the next start), with --seed and --type
   worlds use <name>       Play that world from the next start (server.properties level-name)
@@ -103,7 +104,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.31.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.32.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -3608,6 +3609,43 @@ async function restore(dir, file, flags = {}) {
   if (kept.length) console.log(`The previous worlds were kept as ${kept.join(", ")} — delete them once you're happy.`);
 }
 
+// ---------------------------------------------------------------- several servers (item 44)
+
+/** Server folders under `root`: a folder holding mc-local.json is a server. Sorted, so the list is stable. */
+function serverDirs(root) {
+  let names = [];
+  try { names = readdirSync(root, { withFileTypes: true }); } catch { return []; }
+  return names
+    .filter((e) => e.isDirectory() && !e.name.startsWith(".") && existsSync(join(root, e.name, "mc-local.json")))
+    .map((e) => e.name)
+    .sort();
+}
+
+/** Is this a launcher root — a folder of servers rather than a server itself? True only when it has no
+ *  mc-local.json of its own AND at least one folder inside that does. A server folder never counts, so the
+ *  launchers (which pass --dir <root>/server) behave exactly as before. */
+const isLauncherRoot = (dir) => !existsSync(join(dir, "mc-local.json")) && serverDirs(dir).length > 0;
+
+/** The `servers` command: what is in this folder, in plain words. */
+function servers(root) {
+  const names = serverDirs(root);
+  if (!names.length) {
+    if (existsSync(join(root, "mc-local.json"))) {
+      const cfg = loadConfigForMenu(root).cfg;
+      return console.log(`This folder is a server: ${cfg.type} ${cfg.version}, port ${cfg.port}, ${isRunning(root) ? "running" : "stopped"} (${root}).`);
+    }
+    return console.log(`No servers here (${root}). A server is a folder holding mc-local.json. Make one: mc-local menu --dir ${root}`);
+  }
+  console.log(`${names.length} server${names.length === 1 ? "" : "s"} in ${root}:`);
+  for (const name of names) {
+    const dir = join(root, name);
+    const { cfg, broken } = loadConfigForMenu(dir);
+    const state = broken ? "settings damaged" : isRunning(dir) ? `running (pid ${readPid(dir)})` : "stopped";
+    console.log(`  ${name.padEnd(20)} ${`${cfg.type} ${cfg.version}`.padEnd(16)} port ${String(cfg.port).padEnd(6)} ${state}`);
+  }
+  console.log(dim(`  Open one: mc-local menu --dir ${join(root, names[0])}   (or: mc-local menu --dir ${root} to pick)`));
+}
+
 // ---------------------------------------------------------------- interactive menu
 
 const COLOR = process.stdout.isTTY && !process.env.NO_COLOR;
@@ -3630,12 +3668,14 @@ function lineInput() {
     w(lines.length ? lines.shift() : null);
   };
   process.stdin.setEncoding("utf8");
-  process.stdin.on("data", (d) => {
+  const onData = (d) => {
     buf += d;
     for (let i; (i = buf.indexOf("\n")) >= 0; buf = buf.slice(i + 1)) lines.push(buf.slice(0, i).replace(/\r$/, ""));
     flush();
-  });
-  process.stdin.on("end", () => { ended = true; flush(); });
+  };
+  const onEnd = () => { ended = true; flush(); };
+  process.stdin.on("data", onData);
+  process.stdin.on("end", onEnd);
   return {
     ask(q) {
       process.stdout.write(q);
@@ -3643,6 +3683,12 @@ function lineInput() {
       return new Promise((r) => { waiting = r; flush(); });
     },
     pause: () => process.stdin.pause(),
+    /** Hands the keyboard over for good: its listeners go, so the next reader sees only what is typed next. */
+    close() {
+      process.stdin.removeListener("data", onData);
+      process.stdin.removeListener("end", onEnd);
+      process.stdin.pause();
+    },
   };
 }
 
@@ -3678,6 +3724,12 @@ const MENU_TEXT = {
     m8: "Get Java automatically", m9: "Open server folder", mP: "Players (whitelist, operators)",
     mU: "Update to the newest Minecraft (backs up first)", m0: "Exit", mL: "العربية",
     mR: "Repair the settings (what can be read is kept; the old file too)",
+    mB: "Back to the server list",
+    pickTitle: "CHOOSE A SERVER",
+    pickNew: "Make a new server here", pickName: "  Name for the new server (letters, digits, - or _): ",
+    pickBadName: (n) => `  '${n}' can't be a server name: use 1-32 letters, digits, - or _`,
+    pickTaken: (n) => `  There is already a server called ${n} here.`,
+    pickMade: (n) => `  Made ${n}.`,
     eula: "  Running a server means you accept the Minecraft EULA: https://aka.ms/MinecraftEULA",
     eulaAsk1: "Before the first start you must agree to Mojang's Minecraft EULA (the rules for running a server):",
     eulaAsk2: "  Have you read it, and do you agree? [y/N]: ",
@@ -3841,6 +3893,12 @@ const MENU_TEXT = {
     m8: "تنزيل Java تلقائياً", m9: "فتح مجلد السيرفر", mP: "اللاعبون (القائمة البيضاء، المشرفون)",
     mU: "التحديث لأحدث ماينكرافت (مع نسخة احتياطية أولاً)", m0: "خروج", mL: "English",
     mR: "إصلاح الإعدادات (يُحتفظ بما يمكن قراءته وبالملف القديم)",
+    mB: "الرجوع إلى قائمة السيرفرات",
+    pickTitle: "اختر سيرفراً",
+    pickNew: "إنشاء سيرفر جديد هنا", pickName: "  اسم السيرفر الجديد (حروف إنجليزية أو أرقام أو - أو _): ",
+    pickBadName: (n) => `  '${n}' ليس اسم سيرفر صالحاً: استخدم من 1 إلى 32 حرفاً إنجليزياً أو رقماً أو - أو _`,
+    pickTaken: (n) => `  يوجد سيرفر باسم ${n} هنا بالفعل.`,
+    pickMade: (n) => `  أُنشئ ${n}.`,
     eula: "  تشغيل السيرفر يعني موافقتك على اتفاقية ماينكرافت: https://aka.ms/MinecraftEULA",
     eulaAsk1: "قبل أول تشغيل يجب أن توافق على اتفاقية ماينكرافت من Mojang (قواعد تشغيل السيرفر):",
     eulaAsk2: "  هل قرأتها وتوافق عليها؟ [y/N] (نعم/لا): ",
@@ -3980,7 +4038,51 @@ const MENU_TEXT = {
 const saidNo = (a) => /^(n|off$|ل)/i.test(a);
 const saidYes = (a) => /^(y|on$|ن)/i.test(a);
 
+/** `menu` — one server, or a launcher root holding several: then it asks which one first. */
 async function menu(dir) {
+  if (!isLauncherRoot(dir)) return void await menuFor(dir);
+  let input = lineInput();
+  const ask = async (q) => { const a = await input.ask(q); if (a === null) process.exit(0); return a.trim(); };
+  for (;;) {
+    const names = serverDirs(dir);
+    if (!names.length) return void await menuFor(dir); // every server was removed while we were here
+    const t = MENU_TEXT[loadConfigForMenu(join(dir, names[0])).cfg.lang === "ar" ? "ar" : "en"];
+    console.log(`\n  ${amber(t.pickTitle)}  ${dim(dir)}`);
+    names.forEach((n, i) => {
+      const d = join(dir, n);
+      const { cfg, broken } = loadConfigForMenu(d);
+      const state = broken ? "settings damaged" : isRunning(d) ? `running (pid ${readPid(d)})` : "stopped";
+      console.log(`  ${amber(`[${i + 1}]`)} ${n.padEnd(20)} ${dim(`${cfg.type} ${cfg.version}`)}  port ${cfg.port}  ${state}`);
+    });
+    console.log(`  ${amber("[N]")} ${t.pickNew}   ${amber("[0]")} ${t.m0}`);
+    const pick = await ask(`\n  ${t.choose} ${amber(`1-${names.length}, N`)}: `);
+    if (pick === "0" || pick.toLowerCase() === "q") { input.close(); return; }
+    if (pick.toLowerCase() === "n") {
+      const name = await ask(t.pickName);
+      if (!name) continue;
+      if (!WORLD_NAME.test(name)) { console.log(red(t.pickBadName(name))); continue; }
+      const target = join(dir, name);
+      if (existsSync(join(target, "mc-local.json"))) { console.log(red(t.pickTaken(name))); continue; }
+      mkdirSync(target, { recursive: true });
+      await init(target, {}, { quiet: true });
+      console.log(green(t.pickMade(name)));
+      input.close(); // the server's menu reads the keyboard from here
+      const back = await menuFor(target, { fromRoot: true });
+      if (!back) return;
+      input = lineInput();
+      continue;
+    }
+    const chosen = /^\d+$/.test(pick) ? names[Number(pick) - 1] : null;
+    if (!chosen) { console.log(red(t.invalid)); continue; }
+    input.close(); // the server's menu reads the keyboard from here
+    const back = await menuFor(join(dir, chosen), { fromRoot: true });
+    if (!back) return;
+    input = lineInput(); // back from that server: listen again
+  }
+}
+
+/** The menu for one server. Returns true when the user asked to go back to the server picker (a launcher root). */
+async function menuFor(dir, { fromRoot = false } = {}) {
   mkdirSync(dir, { recursive: true });
   if (!existsSync(join(dir, "mc-local.json"))) await init(dir, {}, { quiet: true });
   const input = lineInput();
@@ -4255,6 +4357,7 @@ async function menu(dir) {
     console.log(`  ${item("W", t.mW)}`);
     console.log(`  ${item("U", t.mU)}   ${item("L", t.mL)}   ${item(0, t.m0)}`);
     if (broken) console.log(`  ${item("R", t.mR)}`);
+    if (fromRoot) console.log(`  ${item("B", t.mB)}`);
     console.log(dim(t.eula));
     const choice = (await askLine(`\n  ${t.choose} ${amber("0-9")}: `)).toLowerCase();
     console.log();
@@ -4510,7 +4613,12 @@ async function menu(dir) {
       }
       case "0":
       case "q":
-        process.exit(0);
+        input.close(); // let go of the keyboard, or the process stays alive with stdin resumed
+        return false; // ends this server's menu (and, from a launcher root, the picker loop after it)
+      case "b":
+        if (!fromRoot) { console.log(red(t.invalid)); break; }
+        input.close();
+        return true; // back to the server picker
       default:
         console.log(red(t.invalid));
     }
@@ -4569,7 +4677,7 @@ try {
 const { values: flags, positionals } = parsed;
 const cmd = flags.help ? "help" : positionals[0] || "help";
 /** How many words each command takes after its name; one more is a mistake, not something to ignore. */
-const MAX_ARGS = { menu: 1, init: 1, start: 1, console: 1, stop: 1, restart: 1, status: 1, backup: 1, restore: 1, install: 2, java: 1, update: 1, mods: 2, worlds: 4, gamerules: 4, datapacks: 3, icon: 1, ops: 4, modrinth: Infinity, help: Infinity, command: Infinity };
+const MAX_ARGS = { menu: 1, init: 1, start: 1, console: 1, stop: 1, restart: 1, status: 1, backup: 1, restore: 1, install: 2, java: 1, update: 1, mods: 2, worlds: 4, gamerules: 4, datapacks: 3, icon: 1, ops: 4, modrinth: Infinity, servers: 1, help: Infinity, command: Infinity };
 if (positionals.length - 1 > (MAX_ARGS[cmd] ?? Infinity)) {
   const extra = positionals[MAX_ARGS[cmd] + 1];
   console.error(`Error: unexpected '${extra}' after 'mc-local ${positionals.slice(0, MAX_ARGS[cmd] + 1).join(" ")}'.` +
@@ -4583,6 +4691,9 @@ try {
   switch (cmd) {
     case "menu":
       await menu(dir);
+      break;
+    case "servers":
+      servers(dir);
       break;
     case "init":
       await init(dir, flags);

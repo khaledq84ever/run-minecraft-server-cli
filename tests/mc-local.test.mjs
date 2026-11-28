@@ -4447,3 +4447,117 @@ test("install quilt latest: resolves the newest Minecraft Quilt supports, not th
   assert.equal(cfg.version, "26.3");
   assert.equal(cfg.loader, "0.30.2");
 });
+
+// ---------------------------------------------------------------- several servers in one launcher (roadmap item 44)
+
+/** A ready-made server folder: the settings and a server jar, written directly so no Java is involved. */
+function makeServerFolder(dir, { type = "paper", version = "26.3", port = 25565 } = {}) {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ java: "java", ram_mb: 1024, port, type, version }));
+  writeFileSync(join(dir, "server.jar"), "x");
+  return dir;
+}
+
+/** A launcher root: a folder holding two server folders and nothing of its own. */
+function launcherRoot() {
+  const root = tmp();
+  makeServerFolder(join(root, "smp"), { port: 25565 });
+  makeServerFolder(join(root, "creative"), { type: "fabric", port: 25566 });
+  return root;
+}
+
+test("servers: lists every server under a launcher root with its type, version and whether it runs", async () => {
+  const root = launcherRoot();
+  const r = await run(["servers", "--dir", root]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /2 servers/, r.out);
+  assert.match(r.out, /smp\s+paper 26\.3/, r.out);
+  assert.match(r.out, /creative\s+fabric 26\.3/, r.out);
+  assert.match(r.out, /stopped/, r.out);
+  // A folder that is not a server (no mc-local.json) is not listed.
+  mkdirSync(join(root, "notes"), { recursive: true });
+  const again = await run(["servers", "--dir", root]);
+  assert.doesNotMatch(again.out, /notes/);
+});
+
+test("servers: a single server folder lists just itself, and an empty folder says so", async () => {
+  const one = makeServerFolder(join(tmp(), "solo"), { port: 25570 });
+  const r = await run(["servers", "--dir", one]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /This folder is a server/, r.out);
+  assert.match(r.out, /paper 26\.3/);
+
+  const none = await run(["servers", "--dir", tmp()]);
+  assert.equal(none.code, 0, none.err);
+  assert.match(none.out, /No servers here/i, none.out);
+});
+
+test("menu at a launcher root: picks a server, then opens that server's menu (not a new server at the root)", async () => {
+  const root = launcherRoot();
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", root], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /CHOOSE A SERVER/);
+    assert.match(out, /smp/);
+    assert.match(out, /creative/);
+    assert.equal(existsSync(join(root, "mc-local.json")), false, "the root itself is not made into a server");
+    out = "";
+    menu.stdin.write("2\n"); // sorted: creative is 1, smp is 2
+    await waitFor(() => out, /MINECRAFT SERVER/);
+    assert.match(out, /Folder : .*\/smp/, "the menu is the chosen server's");
+    assert.equal(existsSync(join(root, "smp", "mc-local.json")), true);
+    out = "";
+    menu.stdin.write("0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
+});
+
+test("menu at a launcher root: [B] goes back to the picker; [N] makes a new server there", async () => {
+  const root = launcherRoot();
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", root], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /CHOOSE A SERVER/);
+    out = "";
+    menu.stdin.write("2\n"); // into smp (creative is listed first)
+    await waitFor(() => out, /MINECRAFT SERVER/);
+    assert.match(out, /\[B\] Back to the server list/, "a way back is offered");
+    out = "";
+    menu.stdin.write("b\n"); // back to the picker
+    await waitFor(() => out, /CHOOSE A SERVER/);
+    out = "";
+    menu.stdin.write("n\nsurvival2\n"); // a new server by name
+    // A brand-new server has no jar, so its menu offers the first-run setup: answer no (no download in a test).
+    await waitFor(() => out, /Set up the newest Minecraft server/);
+    menu.stdin.write("n\n");
+    await waitFor(() => out, /MINECRAFT SERVER/);
+    assert.equal(existsSync(join(root, "survival2", "mc-local.json")), true, "the new server's folder");
+    assert.match(out, /Folder : .*\/survival2/);
+    out = "";
+    menu.stdin.write("0\n");
+    await exited;
+  } finally { menu.kill(); }
+});
+
+test("menu at a server folder still opens that server directly (the launchers' behaviour is unchanged)", async () => {
+  const dir = makeServerFolder(join(tmp(), "solo"), { port: 25571 });
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /MINECRAFT SERVER/);
+    assert.doesNotMatch(out, /CHOOSE A SERVER/);
+    assert.doesNotMatch(out, /\[B\] Back to the server list/);
+    out = "";
+    menu.stdin.write("0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
+});
