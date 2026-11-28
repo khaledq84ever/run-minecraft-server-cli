@@ -49,9 +49,19 @@ Commands:
   worlds new <name>       Make a new world (Minecraft builds it at the next start), with --seed and --type
   worlds use <name>       Play that world from the next start (server.properties level-name)
   worlds rename <old> <new>  Rename a world's folders; the level-name follows when it was the active one
+  worlds import <path>    Bring in a world from a folder or .zip (never overwrites; --name <name> to rename it)
   worlds delete <name>    Move a world aside into deleted-<name>-<time>/ (never the active one; --yes for scripts)
   gamerules [list]        The world's game rules (keepInventory, doDaylightCycle, …) and their values
   gamerules set <rule> <value>  Change one (the server must be running: it applies and saves it)
+  datapacks [list]        The world's datapacks (world/datapacks) and which are on
+  datapacks enable|disable <pack>  Turn one on or off (the server must be running)
+  icon <file.png>         Set server-icon.png (Minecraft needs exactly 64×64; the server must be stopped)
+  ops [list]              Who is an operator and their level (1-4)
+  ops set <name> <level>  Change one operator's level (the server must be stopped: it lives in ops.json)
+  modrinth search <words>  Find mods/plugins on Modrinth for this server's Minecraft version and loader
+  modrinth install <slug>  Install one (and its required dependencies) into mods/ or plugins/, sha512-checked
+  modrinth outdated        Which installed files have a newer version on Modrinth (--update installs them)
+  modrinth compat [ver]    Which mods have a build for that Minecraft (default: the newest) — checks, changes nothing
 
 Options:
   --dir   <path>          Server directory (default: $MC_LOCAL_DIR or current dir)
@@ -82,6 +92,8 @@ Options:
   --seed <seed>           worlds new: the world's seed (a number or one word; default: random)
   --type <kind>           worlds new: default, flat, amplified or large_biomes (written the 1.16+ way)
   --yes                   worlds delete: skip the typed confirmation (scripts; the world is kept aside anyway)
+  --name <name>           worlds import: the folder name to import it as (default: from the folder or zip name)
+  --fabric-api            install fabric: also add Fabric API to mods/ (most Fabric mods need it)
 
   --java/--ram/--port/--share/--backup-every/--keep/--auto-restart/--start-timeout/--watchdog/--restart-daily are saved to mc-local.json and used from then on.
 
@@ -91,7 +103,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.22.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.30.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -119,9 +131,16 @@ function jvmFlags(ramMb) {
 /** The Java the newest Minecraft needs (26.x: 25, the current LTS). Used while the version is still "latest". */
 const LATEST_JAVA = 25;
 const DEFAULT_CONFIG = { java: "java", ram_mb: 1024, port: 25565, type: "paper", version: "latest", backup_every_min: 0, backup_keep: 10, share: false, auto_restart: true };
-const SERVER_TYPES = ["paper", "vanilla", "fabric", "purpur", "forge", "neoforge"];
+const SERVER_TYPES = ["paper", "vanilla", "fabric", "purpur", "forge", "neoforge", "quilt"];
 /** Installed by their own installer (a Java program) and started through the argument file it writes. */
-const MODDED = ["forge", "neoforge"];
+const MODDED = ["forge", "neoforge"]; // started through an argument file their installer writes
+/** Server types that load mods from mods/ (Quilt loads Fabric mods too, so it takes both kinds). */
+const MOD_LOADERS = ["fabric", "quilt", "forge", "neoforge"];
+/** Installed by running a Java installer; Quilt's writes a launch jar instead of an argument file. */
+const INSTALLER_TYPES = ["forge", "neoforge", "quilt"];
+const QUILT_MAVEN = "https://maven.quiltmc.org/repository/release";
+/** What Quilt's installer leaves to start the server with. */
+const QUILT_LAUNCH = "quilt-server-launch.jar";
 const WORLDS = ["world", "world_nether", "world_the_end"];
 /** Every world is a folder plus its two dimensions: <name>, <name>_nether, <name>_the_end. */
 const WORLD_SUFFIXES = ["", "_nether", "_the_end"];
@@ -1116,6 +1135,18 @@ function playerNames(dir, file) {
   } catch { return []; }
 }
 
+/** The values of one field in a JSON list file (banned-ips.json stores "ip", ops.json "name"). [] when unreadable. */
+function jsonField(dir, file, key) {
+  try {
+    const list = JSON.parse(readFileSync(join(dir, file), "utf-8"));
+    return Array.isArray(list) ? list.map((e) => e?.[key]).filter((v) => typeof v === "string") : [];
+  } catch { return []; }
+}
+
+/** An IPv4 or IPv6 address, loosely but strictly enough that nothing else reaches an "ip" command. */
+const IP_ADDRESS = /^(\d{1,3}(\.\d{1,3}){3}|[0-9a-fA-F:]{2,45})$/;
+const isIp = (s) => IP_ADDRESS.test(s) && (s.includes(":") || s.split(".").every((n) => Number(n) <= 255));
+
 /** A Java Edition player name: 3–16 letters, digits or _. Anything else is never put into a command. */
 const PLAYER_NAME = /^[A-Za-z0-9_]{3,16}$/;
 
@@ -1250,7 +1281,7 @@ async function startServer(dir, flags, crashes = []) {
       `Close other programs, or use less: ${hint("[7] Settings →", "--ram")} ${Math.max(512, Math.floor(freeMb * 0.8 / 256) * 256)}.`);
   }
   const javaArgs = [`-Xmx${cfg.ram_mb}M`, `-Xms${cfg.ram_mb}M`, ...jvmFlags(cfg.ram_mb),
-    ...(MODDED.includes(cfg.type) ? [`@${argsFile(cfg)}`] : ["-jar", "server.jar"]), "nogui"];
+    ...(MODDED.includes(cfg.type) ? [`@${argsFile(cfg)}`] : cfg.type === "quilt" ? ["-jar", QUILT_LAUNCH] : ["-jar", "server.jar"]), "nogui"];
   console.log(`Starting Minecraft server (${cfg.type} ${cfg.version}, ${cfg.ram_mb} MB, port ${cfg.port})…`);
   console.log("Type server commands here (e.g. 'op <name>'). Type 'stop' to shut it down.");
   // Its own process group on Linux/macOS: Ctrl+C, or closing the terminal, signals the whole group. Java then
@@ -1675,7 +1706,7 @@ function lanAddress() {
 function serverStatus(dir) {
   const running = isRunning(dir);
   const cfg = loadConfig(dir);
-  const jarSize = MODDED.includes(cfg.type) ? (serverInstalled(dir, cfg) ? `${cfg.type} ${cfg.loader}` : "not installed")
+  const jarSize = (MODDED.includes(cfg.type) || cfg.type === "quilt") ? (serverInstalled(dir, cfg) ? `${cfg.type} ${cfg.loader}` : "not installed")
     : existsSync(join(dir, "server.jar"))
     ? (statSync(join(dir, "server.jar")).size / 1024 / 1024).toFixed(1) + " MB"
     : "N/A";
@@ -1742,10 +1773,10 @@ const NO_CONNECTION = /^(ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ENETDOWN)$
 const online = (host) => Promise.race([dnsp.lookup(host).then(() => true, () => false), new Promise((r) => setTimeout(r, 10_000, false).unref())]);
 
 /** fetch with retries for network errors, 429 and 5xx (download hosts blip now and then). */
-async function fetchRetry(url, { tries = 3, timeoutMs = 30_000 } = {}) {
+async function fetchRetry(url, { tries = 3, timeoutMs = 30_000, init = null } = {}) {
   for (let attempt = 1; ; attempt++) {
     try {
-      const res = await fetch(url, { headers: { "User-Agent": USER_AGENT }, signal: AbortSignal.timeout(timeoutMs) });
+      const res = await fetch(url, { ...init, headers: { "User-Agent": USER_AGENT, ...(init?.headers ?? {}) }, signal: AbortSignal.timeout(timeoutMs) });
       if ((res.status === 429 || res.status >= 500) && attempt < tries) throw new Error(`HTTP ${res.status}`);
       return res;
     } catch (err) {
@@ -1835,7 +1866,7 @@ async function download(url, dest, expected = {}, what = "download", tries = 3) 
     if (length > 0) {
       try { needSpace(dirname(dest), length, what); } catch (err) { await res.body.cancel().catch(() => {}); throw err; }
     }
-    const hashes = Object.fromEntries(["sha256", "sha1", "md5"].filter((a) => expected[a]).map((a) => [a, createHash(a)]));
+    const hashes = Object.fromEntries(["sha512", "sha256", "sha1", "md5"].filter((a) => expected[a]).map((a) => [a, createHash(a)]));
     let bytes = 0;
     let start = Buffer.alloc(0); // the first bytes: a jar is a zip and starts with "PK"
     const hasher = new Transform({
@@ -2065,6 +2096,20 @@ async function resolveExact(type, version) {
       const url = `${FORGE_MAVEN}/${full}/forge-${full}-installer.jar`;
       return { url, sha1: await getSha1(`${url}.sha1`), loader };
     }
+    case "quilt": {
+      // Quilt's own meta still lists the newest Minecraft (26.3) and its loader; the installer comes from its maven.
+      // maven-metadata.xml is XML, so it is read as text (the JSON helpers would refuse it).
+      const meta = await fetchRetry(`${QUILT_MAVEN}/org/quiltmc/quilt-installer/maven-metadata.xml`, { timeoutMs: 30_000 });
+      if (!meta.ok) throw notAnswering(`${QUILT_MAVEN}/org/quiltmc/quilt-installer/maven-metadata.xml`, `HTTP ${meta.status}`);
+      const xml = await meta.text();
+      const installer = (/<release>([^<]+)<\/release>/.exec(xml) ?? /<latest>([^<]+)<\/latest>/.exec(xml))?.[1];
+      const loaders = await getFrom("https://meta.quiltmc.org/v3/versions/loader", (d) => (Array.isArray(d) ? d : null));
+      const stable = loaders.filter((l) => typeof l?.version === "string" && !/-(beta|alpha|pre|rc)/i.test(l.version)).map((l) => l.version);
+      const loader = newestOf(stable.length ? stable : loaders.map((l) => l.version));
+      if (!installer || !loader) throw new Error("Could not read Quilt's version lists just now. Nothing was changed; try again later.");
+      const url = `${QUILT_MAVEN}/org/quiltmc/quilt-installer/${installer}/quilt-installer-${installer}.jar`;
+      return { url, sha1: await getSha1(`${url}.sha1`), loader };
+    }
     default:
       throw new Error(`Unknown type: ${type} (use ${SERVER_TYPES.join(", ")})`);
   }
@@ -2079,6 +2124,7 @@ function argsFile(cfg) {
 
 /** Is a server of the saved type installed here (server.jar, or Forge/NeoForge's argument file)? */
 function serverInstalled(dir, cfg) {
+  if (cfg.type === "quilt") return !!cfg.loader && existsSync(join(dir, QUILT_LAUNCH));
   return MODDED.includes(cfg.type) ? !!cfg.loader && existsSync(join(dir, argsFile(cfg))) : existsSync(join(dir, "server.jar"));
 }
 
@@ -2095,7 +2141,7 @@ function javaIsManaged(dir, java) {
 async function installModded(dir, type, target, flags) {
   const cfg = loadConfig(dir, ["type", "version"]);
   const next = { ...cfg, type, version: target.version, loader: target.loader };
-  const name = type === "neoforge" ? "NeoForge" : "Forge";
+  const name = type === "neoforge" ? "NeoForge" : type === "quilt" ? "Quilt" : "Forge";
   if (!flags.force && cfg.type === type && cfg.version === target.version && cfg.loader === target.loader && serverInstalled(dir, next)) {
     return console.log(`${type} ${target.version} (${name} ${target.loader}) is already installed and up to date; nothing downloaded.`);
   }
@@ -2120,9 +2166,14 @@ async function installModded(dir, type, target, flags) {
     mkdirSync(join(dir, "logs"), { recursive: true });
     // Relative names only, from inside the folder: a .cmd Java runs through the shell, where a path with
     // spaces would split. --installServer with no folder installs into the current one.
+    // Forge/NeoForge: `--installServer` in the current folder. Quilt: `install server <mc> <loader>` into the
+    // current folder, which also fetches Minecraft itself (--download-server).
+    const installerArgs = type === "quilt"
+      ? ["-jar", installerName, "install", "server", target.version, target.loader, "--install-dir=.", "--download-server"]
+      : ["-jar", installerName, "--installServer"];
     const result = await new Promise((done) => {
       const log = createWriteStream(logPath);
-      const proc = spawnJava(javaPath(dir, next.java), ["-jar", installerName, "--installServer"], { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
+      const proc = spawnJava(javaPath(dir, next.java), installerArgs, { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
       const dots = setInterval(() => process.stdout.write("."), 3000);
       proc.stdout.pipe(log, { end: false });
       proc.stderr.pipe(log, { end: false });
@@ -2130,10 +2181,11 @@ async function installModded(dir, type, target, flags) {
       proc.on("error", (err) => finish({ error: err }));
       proc.on("close", (code) => finish({ code }));
     });
-    if (result.error || result.code !== 0 || !existsSync(join(dir, argsFile(next)))) {
+    const marker = type === "quilt" ? QUILT_LAUNCH : argsFile(next);
+    if (result.error || result.code !== 0 || !existsSync(join(dir, marker))) {
       let tail = "";
       try { tail = readFileSync(logPath, "utf-8").trim().split(/\r?\n/).slice(-6).map((l) => "  " + l).join("\n"); } catch {}
-      const why = result.error ? result.error.message : result.code !== 0 ? `it stopped with exit code ${result.code}` : `it did not write ${argsFile(next)}`;
+      const why = result.error ? result.error.message : result.code !== 0 ? `it stopped with exit code ${result.code}` : `it did not write ${marker}`;
       throw new Error(`The ${name} installer failed (${why}); the server was not changed.` + (tail ? `\nLast lines:\n${tail}` : "") + `\nFull log: ${logPath}`);
     }
   } finally {
@@ -2142,6 +2194,29 @@ async function installModded(dir, type, target, flags) {
   const saved = loadConfig(dir, ["type", "version"]);
   saveConfig(dir, { ...saved, type, version: target.version, loader: target.loader });
   console.log(`Installed ${name} ${target.loader} for Minecraft ${target.version}. Put mods (.jar) in ${join(dir, "mods")}.`);
+}
+
+/** Most Fabric mods need Fabric API, and a server missing it crashes on start with a mod-loading error that says
+ *  nothing about why. So a Fabric install offers it — with --fabric-api, or asked [Y/n] in the menu — and never
+ *  installs it silently, and never fails the install if it cannot be fetched. */
+async function offerFabricApi(dir, type, version, flags = {}) {
+  if (type !== "fabric") return; // --fabric-api means nothing on another server
+  const has = existsSync(join(dir, "mods")) && readdirSync(join(dir, "mods")).some((f) => /fabric-api/i.test(f) && /\.jar$/i.test(f));
+  if (has) return;
+  const want = Boolean(flags["fabric-api"]); // in the menu the parent asks in its own words, so nothing is asked here
+  if (!want) {
+    console.log(hint(
+      "Note: most Fabric mods also need Fabric API — add it from [M] (Add a mod) when you add your first mod.",
+      "Note: most Fabric mods also need Fabric API. Add it with: mc-local modrinth install fabric-api (or pass --fabric-api next time)."));
+    return;
+  }
+  try {
+    console.log("Getting Fabric API (most Fabric mods need it)…");
+    await modrinthInstall(dir, ["fabric-api"]);
+  } catch (err) {
+    // The server itself installed fine; this part is an extra, so it must not undo that.
+    console.warn(`Note: Fabric API was not added (${err.message}). The server is installed; add it later with: mc-local modrinth install fabric-api`);
+  }
 }
 
 async function install(dir, type, version, flags) {
@@ -2158,6 +2233,7 @@ async function install(dir, type, version, flags) {
   const before = loadConfigForMenu(dir).cfg;
   const hadServer = serverInstalled(dir, before);
   await withInstallLock(dir, () => fetchJar(dir, type, target, flags, versionHint));
+  await offerFabricApi(dir, type, target.version, flags);
   // Mods are made for one Minecraft version and one loader: say so when either just changed.
   const mods = modFiles(dir, { type });
   if (mods.length && hadServer && (before.type !== type || before.version !== target.version)) {
@@ -2174,7 +2250,7 @@ async function install(dir, type, version, flags) {
  */
 /** The mod files a Fabric/Forge/NeoForge server loads from <dir>/mods. */
 function modFiles(dir, cfg) {
-  if (!["fabric", ...MODDED].includes(cfg.type)) return [];
+  if (!MOD_LOADERS.includes(cfg.type)) return [];
   try { return readdirSync(join(dir, "mods")).filter((f) => f.toLowerCase().endsWith(".jar")); } catch { return []; }
 }
 
@@ -2198,7 +2274,7 @@ function modList(dir) {
  */
 function mods(dir, action = "list", which) {
   const cfg = loadConfig(dir);
-  if (!["fabric", ...MODDED].includes(cfg.type)) {
+  if (!MOD_LOADERS.includes(cfg.type)) {
     const installed = serverInstalled(dir, cfg);
     throw new Error(`${installed ? `A ${cfg.type} server doesn't load mods` : "No server installed yet"} — mods work on Fabric, Forge and NeoForge. ` +
       hint("Install one with [5].", "Install one with: mc-local install fabric latest") +
@@ -2240,13 +2316,90 @@ const stopForWorlds = (dir) => {
   if (isRunning(dir)) throw new Error("Stop the server first (mc-local stop) — it has the world open, and a running server rewrites server.properties.");
 };
 
+/** `mc-local worlds import <folder|zip> [--name <name>]` — bring in a world made elsewhere (a singleplayer save,
+ *  or a backup folder). It is never switched to and never overwrites a world: the files are unpacked into a staging
+ *  folder first and only then renamed into place, so a failure leaves the server folder as it was. */
+function importWorld(dir, source, flags = {}) {
+  stopForWorlds(dir);
+  if (!source) throw new Error("Which world? Give the folder or .zip to import: mc-local worlds import <folder or zip> [--name <name>]");
+  const from = resolve(dir, source);
+  if (!existsSync(from)) throw new Error(`${from} not found`);
+  const st = statSync(from);
+  const isZip = st.isFile() && /\.zip$/i.test(from);
+  if (!st.isDirectory() && !isZip) throw new Error(`${basename(from)} is neither a folder nor a .zip file`);
+  const wanted = String(flags.name ?? "").trim();
+  const name = wanted || nameFromFolder(basename(from).replace(/\.zip$/i, ""));
+  if (!WORLD_NAME.test(name)) throw new Error(`'${name}' can't be a world name: use 1–32 letters, digits, - or _ (pass --name <name>)`);
+  const known = worldBaseNames(dir);
+  if (known.includes(name)) {
+    throw new Error(`A world called ${name} already exists here, and importing never overwrites one. Pick another name (--name ${name}-2), or delete that world first.`);
+  }
+  const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  let staging = join(dir, `.import-${ts}`);
+  for (let n = 2; existsSync(staging); n++) staging = join(dir, `.import-${ts}-${n}`);
+  mkdirSync(staging, { recursive: true });
+  let files = 0;
+  try {
+    if (isZip) {
+      const fd = openSync(from, "r");
+      try {
+        const { entries, read } = readZipIndex(fd);
+        const parts = entries.map((e) => safeZipPath(e.name));
+        const bad = entries.find((e, i) => !parts[i]);
+        if (bad) throw new Error(`refusing '${bad.name}': a zip entry may not point outside the world it holds`);
+        // A zip often wraps everything in one folder ("bundle/level.dat"): that folder is the world, not a subfolder.
+        const tops = new Set(parts.map((x) => x[0]));
+        const wrapped = !parts.some((x) => x.length === 1 && x[0] === "level.dat") && tops.size === 1;
+        needSpace(dir, entries.reduce((sum, e) => sum + e.size, 0), "import");
+        for (let i = 0; i < entries.length; i++) {
+          const e = entries[i];
+          const rel = safeZipPath(e.name).slice(wrapped ? 1 : 0);
+          if (!rel.length) continue; // the wrapper folder itself
+          const target = join(staging, ...rel);
+          if (e.name.endsWith("/")) { mkdirSync(target, { recursive: true }); continue; }
+          mkdirSync(dirname(target), { recursive: true });
+          writeFileSync(target, readZipEntry(e, read));
+          files++;
+        }
+      } finally { closeSync(fd); }
+    } else {
+      needSpace(dir, filesSize(from, readdirSync(from, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name))
+        + (() => { try { return statSync(join(from, "level.dat")).size; } catch { return 0; } })(), "import");
+      copyTree(from, staging);
+      files = 1;
+    }
+    if (!existsSync(join(staging, "level.dat"))) {
+      throw new Error(`that ${isZip ? "zip" : "folder"} holds no level.dat, so it is not a Minecraft world. Point at the world's own folder (the one with level.dat in it)`);
+    }
+    // The file may hold anything: NBT-check it so a wrong pick is refused here rather than at the next start.
+    if (!readNbtFile(join(staging, "level.dat"))?.Data) {
+      throw new Error("its level.dat can't be read as a Minecraft world file (damaged, or the wrong folder?)");
+    }
+    renameSync(staging, join(dir, name));
+  } catch (err) {
+    rmSync(staging, { recursive: true, force: true }); // nothing half-copied stays in the server folder
+    throw err;
+  }
+  console.log(`Imported ${name} from ${basename(from)}${files ? ` (${files} file${files === 1 ? "" : "s"})` : ""}. ` +
+    `Nothing was overwritten and the world being played did not change. Play it: mc-local worlds use ${name}`);
+}
+
+/** Copies a folder's whole tree, keeping its structure. */
+function copyTree(from, to) {
+  for (const e of readdirSync(from, { withFileTypes: true })) {
+    const src = join(from, e.name), dst = join(to, e.name);
+    if (e.isDirectory()) { mkdirSync(dst, { recursive: true }); copyTree(src, dst); }
+    else if (e.isFile()) copyFileSync(src, dst);
+  }
+}
+
 /** `mc-local worlds …` — list, new, use, rename, delete. Minecraft builds a world at the first start, so "new"
  *  means: name it in server.properties and the next start makes it. Nothing here ever deletes a world outright. */
 function worlds(dir, action = "list", a, b, flags = {}) {
   const act = action || "list";
   if (act === "list") return printWorlds(dir);
-  if (!["new", "use", "rename", "delete"].includes(act)) {
-    throw new Error(`Unknown worlds command: ${act}. Use: mc-local worlds [new <name> | use <name> | rename <old> <new> | delete <name>]`);
+  if (!["new", "use", "rename", "delete", "import"].includes(act)) {
+    throw new Error(`Unknown worlds command: ${act}. Use: mc-local worlds [new <name> | import <folder or zip> | use <name> | rename <old> <new> | delete <name>]`);
   }
   if (act === "new") {
     stopForWorlds(dir);
@@ -2265,6 +2418,7 @@ function worlds(dir, action = "list", a, b, flags = {}) {
       (seed ? ` with seed ${seed}` : " with a random seed") + ` (${type}). Nothing was deleted.`);
     return;
   }
+  if (act === "import") return importWorld(dir, String(a ?? "").trim(), flags);
   if (act === "use") {
     stopForWorlds(dir);
     const name = String(a ?? "").trim();
@@ -2361,9 +2515,20 @@ async function update(dir, flags) {
   // Mods are made for one Minecraft version: old ones in mods/ stop the new server from starting.
   const mods = cfg.version !== target.version ? modFiles(dir, cfg) : [];
   if (mods.length && !flags.force) { // also for --when-empty: told now, not when everyone has left
+    // Asked, not assumed: which of them already have a build for the target Minecraft. A check that cannot run
+    // leaves the message exactly as it was — it must never be the reason an update is refused.
+    const compat = cfg.type in MODRINTH_LOADER ? await modCompat(dir, cfg, target.version) : { checked: false };
+    let detail = "";
+    if (compat.checked) {
+      const ready = compat.ready.map((x) => x.file);
+      const waiting = compat.waiting.map((x) => x.file);
+      if (ready.length) detail += ` ${ready.length} of them already ha${ready.length > 1 ? "ve" : "s"} a build for ${target.version} (${ready.join(", ")}) — install those first: ${hint("[M] then [U]", "mc-local modrinth outdated --update")}.`;
+      if (waiting.length) detail += ` ${waiting.length} do${waiting.length > 1 ? "" : "es"} not yet (${waiting.join(", ")}): waiting is the safe choice.`;
+      if (compat.unknown.length) detail += ` ${compat.unknown.length} could not be checked (not on Modrinth: ${compat.unknown.join(", ")}).`;
+    }
     throw new Error(`${mods.length} mod${mods.length > 1 ? "s" : ""} in mods/ (${mods.slice(0, 3).join(", ")}${mods.length > 3 ? ", …" : ""}) ` +
       `${mods.length > 1 ? "are" : "is"} made for Minecraft ${cfg.version}, so the server would not start on ${target.version}. ` +
-      `Nothing was changed. Get versions of them for ${target.version}, or update anyway with ${hint("[U] and y", "mc-local update --force")} — the old mods are then moved to mods-before-${cfg.version}/.`);
+      `Nothing was changed.${detail} Get versions of them for ${target.version}, or update anyway with ${hint("[U] and y", "mc-local update --force")} — the old mods are then moved to mods-before-${cfg.version}/.`);
   }
   if (worldFolders(dir).length) {
     console.log(`Backing up the worlds before updating ${cfg.type} ${cfg.version} → ${target.version}…`);
@@ -2396,7 +2561,7 @@ async function update(dir, flags) {
 }
 
 async function fetchJar(dir, type, target, flags, versionHint) {
-  if (MODDED.includes(type)) return installModded(dir, type, target, flags);
+  if (INSTALLER_TYPES.includes(type)) return installModded(dir, type, target, flags);
   const cfg = loadConfig(dir, ["type", "version"]);
   const jarPath = join(dir, "server.jar");
   removeDeadParts(jarPath);
@@ -2704,44 +2869,62 @@ const NBT_END = 0, NBT_BYTE = 1, NBT_INT = 3, NBT_LONG = 4, NBT_INT_ARRAY = 11, 
 
 /** A minimal NBT reader (no dependency; enough for level.dat and the world's data/*.dat files). Each value comes
  *  back as `{ t, v }` so that the tag type survives: a game rule stored as a Byte is a true/false rule, the same
- *  0/1 stored as an Int is a number. Reads gzipped or raw bytes. Throws on a file that is not NBT. */
+ *  0/1 stored as an Int is a number. A Long stays a BigInt — a Minecraft seed is a 64-bit number, and turning it
+ *  into a double would print a seed that never existed. Reads gzipped or raw bytes.
+ *  Everything a file says about its own length is checked against the bytes actually left before anything is
+ *  allocated, so a damaged or crafted file gives an error instead of a hang or an out-of-memory. */
+const NBT_MAX_BYTES = 256 * 1024 * 1024; // a real level.dat is far smaller; this only stops a decompression bomb
+const NBT_MAX_DEPTH = 512;
 function readNbt(input) {
   let buf = input;
-  try { buf = zlib.gunzipSync(buf); } catch { /* not gzipped: read the bytes as they are */ }
+  try { buf = zlib.gunzipSync(buf, { maxOutputLength: NBT_MAX_BYTES }); } catch (err) {
+    if (err.code === "ERR_BUFFER_TOO_LARGE" || /maxOutputLength/.test(err.message)) throw new Error("the file unpacks to more than 256 MB, which no world file does (damaged?)");
+  }
+  if (buf.length > NBT_MAX_BYTES) throw new Error("the file is bigger than 256 MB (damaged?)");
   let p = 0;
-  const need = (n) => { if (p + n > buf.length) throw new Error("the file ends in the middle of a value (damaged)"); };
+  const need = (n) => { if (n < 0 || p + n > buf.length) throw new Error("the file ends in the middle of a value (damaged)"); };
   const u2 = () => { need(2); const v = buf.readUInt16BE(p); p += 2; return v; };
   const i4 = () => { need(4); const v = buf.readInt32BE(p); p += 4; return v; };
+  /** A count read from the file, checked against what is left: a lie is an error, never a huge allocation. */
+  const count = (minBytesEach) => {
+    const n = i4();
+    if (n < 0 || n * minBytesEach > buf.length - p) throw new Error("the file claims more values than it holds (damaged)");
+    return n;
+  };
   const readStr = () => { const n = u2(); need(n); const s = buf.subarray(p, p + n).toString("utf8"); p += n; return s; };
-  function payload(t) {
+  function payload(t, depth = 0) {
+    if (depth > NBT_MAX_DEPTH) throw new Error("the file nests deeper than any world file (damaged)");
     switch (t) {
       case 1: { need(1); return { t: 1, v: buf.readInt8(p++) }; }
       case 2: { need(2); const v = buf.readInt16BE(p); p += 2; return { t: 2, v }; }
       case 3: return { t: 3, v: i4() };
-      case 4: { need(8); const v = Number(buf.readBigInt64BE(p)); p += 8; return { t: 4, v }; }
+      case 4: { need(8); const v = buf.readBigInt64BE(p); p += 8; return { t: 4, v }; } // exact: a Long stays a BigInt
       case 5: { need(4); const v = buf.readFloatBE(p); p += 4; return { t: 5, v }; }
       case 6: { need(8); const v = buf.readDoubleBE(p); p += 8; return { t: 6, v }; }
-      case 7: { const n = i4(); need(n); const v = buf.subarray(p, p + n); p += n; return { t: 7, v }; }
+      case 7: { const n = count(1); const v = buf.subarray(p, p + n); p += n; return { t: 7, v }; }
       case 8: return { t: 8, v: readStr() };
       case 9: { // a list of values of one type (an empty list has a type of 0)
-        need(1); const et = buf[p++]; const n = i4();
+        need(1); const et = buf[p++];
+        if (et === NBT_END) { const n = i4(); if (n !== 0) throw new Error("the file has a list of nothing with entries (damaged)"); return { t: 9, v: [] }; }
+        const n = count(1);
         const v = [];
-        for (let i = 0; i < n; i++) v.push(payload(et));
+        for (let i = 0; i < n; i++) v.push(payload(et, depth + 1));
         return { t: 9, v };
       }
-      case 10: return { t: 10, v: compound() };
-      case 11: { const n = i4(); const v = []; for (let i = 0; i < n; i++) v.push(i4()); return { t: 11, v }; }
-      case 12: { const n = i4(); const v = []; for (let i = 0; i < n; i++) { need(8); v.push(Number(buf.readBigInt64BE(p))); p += 8; } return { t: 12, v }; }
+      case 10: return { t: 10, v: compound(depth + 1) };
+      case 11: { const n = count(4); const v = []; for (let i = 0; i < n; i++) v.push(i4()); return { t: 11, v }; }
+      case 12: { const n = count(8); const v = []; for (let i = 0; i < n; i++) { need(8); v.push(buf.readBigInt64BE(p)); p += 8; } return { t: 12, v }; }
       default: throw new Error(`unknown NBT tag ${t} (damaged file?)`);
     }
   }
-  function compound() {
-    const obj = {};
+  function compound(depth = 0) {
+    if (depth > NBT_MAX_DEPTH) throw new Error("the file nests deeper than any world file (damaged)");
+    const obj = Object.create(null); // a key from the file can never become "constructor" or "__proto__" here
     for (;;) {
       need(1);
       const t = buf[p++];
       if (t === NBT_END) return obj;
-      obj[readStr()] = payload(t);
+      obj[readStr()] = payload(t, depth);
     }
   }
   need(1);
@@ -2758,23 +2941,26 @@ function readNbtFile(path) {
 /** The world the server plays, as a folder. */
 const worldPath = (dir) => join(dir, levelName(dir));
 
-/** The world's seed and spawn point, read from the world's own files: Minecraft 26.x keeps the seed in
- *  data/minecraft/world_gen_settings.dat and the spawn in level.dat's `spawn.pos`; 1.21 and earlier kept both in
- *  level.dat (RandomSeed, SpawnX/Y/Z). A value that is not there is null, so status says nothing rather than
- *  something made up. */
+/** The world's seed, spawn point and format version, read from the world's own files. Minecraft has moved these
+ *  three times, so each is looked for where every version put it rather than guessed from a version number:
+ *    seed  — data/minecraft/world_gen_settings.dat (`seed`), else level.dat Data.WorldGenSettings.seed (1.16-1.21.4),
+ *            else Data.RandomSeed (before 1.16);
+ *    spawn — level.dat Data.spawn.pos (an IntArray or a list of three), else SpawnX/SpawnY/SpawnZ.
+ *  A value that is not there is null, so status says nothing rather than something made up. */
 function worldInfo(dir) {
   const out = { seed: null, spawn: null, version: null };
   const world = worldPath(dir);
   const level = readNbtFile(join(world, "level.dat"));
   const data = level?.Data?.v ?? null;
   const gen = readNbtFile(join(world, "data", "minecraft", "world_gen_settings.dat"));
-  const seed = gen?.data?.v?.seed?.v ?? data?.RandomSeed?.v ?? null;
-  if (typeof seed === "number") out.seed = seed;
-  // 26.x: Data.spawn.pos is an IntArray of three; a list of doubles is also accepted (the tag has been either).
+  /** A seed as an exact decimal string (a Long stays a BigInt all the way to the screen), or null. */
+  const asSeed = (node) => (node && [NBT_BYTE, NBT_INT, NBT_LONG].includes(node.t) ? String(node.v) : null);
+  out.seed = asSeed(gen?.data?.v?.seed) ?? asSeed(gen?.seed)
+    ?? asSeed(data?.WorldGenSettings?.v?.seed) ?? asSeed(data?.RandomSeed);
   const raw = data?.spawn?.v?.pos;
-  const nums = raw?.t === NBT_INT_ARRAY ? raw.v : raw?.t === 9 ? raw.v.map((x) => x?.v) : null;
-  if (Array.isArray(nums) && nums.length === 3 && nums.every((x) => typeof x === "number")) {
-    out.spawn = nums.map((x) => Math.round(x));
+  const pos = raw?.t === NBT_INT_ARRAY ? raw.v : raw?.t === 9 ? raw.v.map((x) => x?.v) : null;
+  if (Array.isArray(pos) && pos.length === 3 && pos.every((x) => typeof x === "number")) {
+    out.spawn = pos.map((x) => Math.round(x));
   } else if ([data?.SpawnX?.v, data?.SpawnY?.v, data?.SpawnZ?.v].every((x) => typeof x === "number")) {
     out.spawn = [data.SpawnX.v, data.SpawnY.v, data.SpawnZ.v];
   }
@@ -2856,6 +3042,9 @@ async function gamerules(dir, action = "list", rule, value) {
     const near = Object.keys(rules).filter((n) => ruleKey(n).includes(ruleKey(rule))).slice(0, 5);
     throw new Error(`There is no game rule called ${rule} in this world${near.length ? `. Did you mean: ${near.join(", ")}?` : `. See them all: ${hint("[G] then [0]", "mc-local gamerules")}`}`);
   }
+  // Only a plain rule name is ever sent: the name comes from the world's own file, and this keeps a damaged one
+  // from turning into several console arguments.
+  if (!/^[A-Za-z0-9_:.\-]+$/.test(key)) throw new Error(`The world's rule name '${key}' is not a plain rule name, so it is not sent to the console.`);
   const v = ruleValue(rules[key], value);
   if (v === null) {
     throw new Error(rules[key].kind === "bool"
@@ -2864,6 +3053,430 @@ async function gamerules(dir, action = "list", rule, value) {
   }
   await sendCommand(dir, `gamerule ${key} ${v}`);
   console.log(`Game rule sent: ${key} = ${v}. The server answers in its console window, and saves it with the world.`);
+}
+
+/** One zip entry's bytes, inflation capped at the size the entry declares and checked against its CRC. Shared by
+ *  restore and worlds import, so a crafted zip is refused the same way in both. */
+function readZipEntry(e, read) {
+  const head = read(e.offset, 30);
+  if (head.readUInt32LE(0) !== 0x04034b50) throw new Error(`${e.name}: broken entry`);
+  const start = e.offset + 30 + head.readUInt16LE(26) + head.readUInt16LE(28);
+  const raw = read(start, e.csize);
+  let data = null;
+  if (e.method === 0) data = raw;
+  else if (e.method === 8) {
+    // Never inflate past the size the entry declares: a crafted zip could otherwise expand to gigabytes.
+    try { data = zlib.inflateRawSync(raw, { maxOutputLength: Math.max(1, e.size) }); }
+    catch { throw new Error(`${e.name} is damaged (does not unpack to its stated size)`); }
+  }
+  if (!data) throw new Error(`${e.name}: unsupported compression method ${e.method}`);
+  if (data.length !== e.size || crc32(data) !== e.crc) throw new Error(`${e.name} is damaged (checksum mismatch)`);
+  return data;
+}
+
+/** A file or folder name inside a zip, checked so it can only ever land inside the folder it is unpacked into. */
+function safeZipPath(name) {
+  if (name.includes("\\") || name.includes("\0") || /^[a-z]:/i.test(name) || name.startsWith("/")) return null;
+  const parts = name.split("/").filter((x) => x !== "");
+  if (!parts.length || parts.some((x) => x === "." || x === "..")) return null;
+  return parts;
+}
+
+/** A world name made from a folder's name: "My Singleplayer World" → "My_Singleplayer_World". */
+function nameFromFolder(basenameHint) {
+  const clean = String(basenameHint).trim().replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 32);
+  return WORLD_NAME.test(clean) ? clean : "imported";
+}
+
+/** A datapack name as the console wants it: a plain name, no quotes and no spaces, so it is always one argument. */
+const PACK_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+
+/** Which datapacks the world has on and off, from level.dat's Data.DataPacks (Minecraft's own record: it is what
+ *  the game loads at start). null when the world has no such record yet — the truth, not "nothing installed". */
+function savedDataPacks(dir) {
+  const packs = readNbtFile(join(worldPath(dir), "level.dat"))?.Data?.v?.DataPacks?.v;
+  if (!packs) return null;
+  const texts = (node) => (node?.t === 9 ? node.v.map((x) => x?.v).filter((v) => typeof v === "string") : []);
+  const enabled = texts(packs.Enabled), disabled = texts(packs.Disabled);
+  return enabled.length || disabled.length ? { enabled, disabled } : null;
+}
+
+/** The datapacks in the world's datapacks folder: a .zip file or a folder holding pack.mcmeta. */
+function packFiles(dir) {
+  const root = join(worldPath(dir), "datapacks");
+  let names = [];
+  try { names = readdirSync(root, { withFileTypes: true }); } catch { return []; }
+  return names
+    .filter((e) => (e.isFile() && /\.zip$/i.test(e.name)) || (e.isDirectory() && existsSync(join(root, e.name, "pack.mcmeta"))))
+    .map((e) => e.name)
+    .sort();
+}
+
+/** How a pack is named in the console: "file/<name>" for one in the world's folder, bare for a built-in. */
+const packId = (name) => (/^file\//.test(name) ? name : `file/${name}`);
+
+/** Is this pack file on? Minecraft records a zip as "file/pack.zip" but a folder as "file/pack", so both spellings
+ *  count — otherwise a pack the world has on is shown as off. */
+const isPackOn = (saved, file) => saved.enabled.includes(packId(file)) || saved.enabled.includes(packId(file.replace(/\.zip$/i, "")));
+const isPackRecorded = (saved, file) => isPackOn(saved, file) || saved.disabled.includes(packId(file)) || saved.disabled.includes(packId(file.replace(/\.zip$/i, "")));
+
+/** `mc-local datapacks [enable|disable <pack>]` — what the world has, and turning one on or off. A pack is recorded
+ *  in the world by the running server, so it is always changed there; reading needs no server. */
+async function datapacks(dir, action = "list", name) {
+  const act = action || "list";
+  if (!["list", "enable", "disable"].includes(act)) {
+    throw new Error(`Unknown datapacks command: ${act}. Use: mc-local datapacks [list | enable <pack> | disable <pack>]`);
+  }
+  const saved = savedDataPacks(dir);
+  if (!saved) {
+    throw new Error(`This world has no datapacks recorded yet: Minecraft writes them when it saves. Start the server once (${hint("[1]", "mc-local start")}), stop it, then come back.`);
+  }
+  const found = packFiles(dir);
+  if (act === "list") {
+    const state = (id) => (saved.enabled.includes(id) ? "on" : "off");
+    const known = [...new Set([...saved.enabled, ...saved.disabled])];
+    console.log(`Datapacks of ${levelName(dir)} — packs live in ${join(worldPath(dir), "datapacks")}:`);
+    for (const f of found) console.log(`  ${f.padEnd(34)} ${state(packId(f))}`);
+    for (const id of known.filter((x) => x.startsWith("file/")).map((x) => x.slice(5))) {
+      if (found.some((f) => f === id || f.replace(/\.zip$/i, "") === id)) continue; // on disk: already listed above
+      console.log(`  ${id.padEnd(34)} ${saved.enabled.includes(packId(id)) ? "on" : "off"}   (recorded, but no file in the folder now)`);
+    }
+    const builtin = known.filter((x) => !x.startsWith("file/"));
+    if (builtin.length) console.log(`  built-in: ${builtin.map((x) => `${x} (${state(x)})`).join(", ")}`);
+    if (!found.length && !builtin.length) console.log("  none — put a datapack (.zip or a folder with pack.mcmeta) in that folder");
+    return;
+  }
+  // enable / disable: the running server is the only thing that may record a change to the world
+  if (!isRunning(dir)) {
+    throw new Error(`Start the server first: Minecraft records datapacks in the world when it saves, so it switches them on and off itself. Start it (${hint("[1]", "mc-local start")}), then change the pack; the change is saved with the world.`);
+  }
+  const known = [...new Set([...saved.enabled, ...saved.disabled])];
+  const bare = known.filter((x) => !x.startsWith("file/"));
+  const inFolder = found.map((f) => f.replace(/\.zip$/i, ""));
+  const asked = String(name ?? "").trim().replace(/\.zip$/i, "");
+  const isBuiltin = bare.includes(asked);
+  const file = found.find((f) => f === asked || f.replace(/\.zip$/i, "") === asked);
+  if (!isBuiltin && !file) {
+    const choices = [...inFolder, ...bare];
+    throw new Error(`There is no datapack called ${asked} in this world${choices.length ? `. Here: ${choices.join(", ")}` : " (its datapacks folder is empty)"}`);
+  }
+  const id = isBuiltin ? asked : packId(file);
+  if (!PACK_NAME.test(id.split("/").pop())) throw new Error(`'${id}' is not a plain pack name, so it is not sent to the console.`);
+  // Quoted: the console takes the pack as one argument even if a future name holds a space.
+  await sendCommand(dir, `datapack ${act} "${id}"`);
+  console.log(`Datapack ${act === "enable" ? "turned on" : "turned off"}: ${file ?? id}. The server answers in its console, and records it in the world when it saves.`);
+}
+
+// ---------------------------------------------------------------- Modrinth (mods and plugins, item 33)
+
+const MODRINTH_API = "https://api.modrinth.com/v2";
+/** Which Modrinth loader a server type installs for. Purpur runs Paper plugins; vanilla takes none. */
+const MODRINTH_LOADER = { fabric: "fabric", quilt: "quilt", forge: "forge", neoforge: "neoforge", paper: "paper", purpur: "paper" };
+
+/** The folder a server type's content goes in, and what to call it in words. */
+const contentFolder = (type) => (["paper", "purpur"].includes(type) ? { folder: "plugins", word: "plugin" } : { folder: "mods", word: "mod" });
+
+/** One Modrinth API call. null when the project is unknown (404); plain words for anything else. Nothing is
+ *  invented: a page that is not JSON is reported, never parsed as if it were. */
+async function modrinthApi(path) {
+  let res;
+  try {
+    res = await fetchRetry(`${MODRINTH_API}${path}`, { timeoutMs: 30_000 });
+  } catch (err) {
+    throw new Error(`Modrinth could not be reached (${err.message}). It needs the internet. Nothing was changed; try again when you are back online.`);
+  }
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`Modrinth answered HTTP ${res.status}. Nothing was changed; try again later.`);
+  try { return await res.json(); } catch {
+    throw new Error("Modrinth answered something that is not JSON — an unusual reply, perhaps a proxy or a broken page in between. Nothing was changed.");
+  }
+}
+
+/** A Modrinth API call that sends JSON (the hash lookups are POSTs). Same plain-word errors as modrinthApi. */
+async function modrinthApiPost(path, body) {
+  let res;
+  try {
+    res = await fetchRetry(`${MODRINTH_API}${path}`, {
+      timeoutMs: 30_000,
+      init: { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
+    });
+  } catch (err) {
+    throw new Error(`Modrinth could not be reached (${err.message}). It needs the internet. Nothing was changed; try again when you are back online.`);
+  }
+  if (!res.ok) throw new Error(`Modrinth answered HTTP ${res.status} to a ${path} lookup. Nothing was changed; try again later.`);
+  try { return await res.json(); } catch {
+    throw new Error("Modrinth answered something that is not JSON — an unusual reply, perhaps a proxy or a broken page in between. Nothing was changed.");
+  }
+}
+
+/** The sha512 of a file: the check Modrinth's own records use, so a file can be recognised without trusting its name. */
+const fileSha512 = (p) => createHash("sha512").update(readFileSync(p)).digest("hex");
+
+/** The Minecraft version to search and install for: the configured one, or the newest for "latest". */
+async function modrinthMinecraft(dir, cfg) {
+  if (cfg.version && cfg.version !== "latest") return cfg.version;
+  const newest = await latestVersion(cfg.type).catch(() => null);
+  if (!newest?.version) throw new Error(`Could not work out the newest Minecraft version for ${cfg.type}. Set one first: ${hint("[5] Install", "mc-local install " + cfg.type + " <version>")}`);
+  return newest.version;
+}
+
+/** The Modrinth setup for this server, or a plain refusal for a server that takes no mods or plugins. */
+function modrinthSetup(dir, cfg) {
+  const loader = MODRINTH_LOADER[cfg.type];
+  if (!loader) {
+    throw new Error(`${cfg.type} has no mods or plugins: only fabric, forge, neoforge (mods) and paper, purpur (plugins) take them. Nothing was changed.`);
+  }
+  const { folder, word } = contentFolder(cfg.type);
+  return { loader, folder, word, target: join(dir, folder) };
+}
+
+/** A mod's readiness for another Minecraft version, without changing anything: for each file in mods/, is it on
+ *  Modrinth, and does that project have a build for `target`? Never throws — a check that cannot run (no network, a
+ *  changed API) is reported as `checked: false`, so an update is never blocked by the check itself. */
+async function modCompat(dir, cfg, target) {
+  const target_ = String(target);
+  const { loader, folder, target: folderPath } = modrinthSetup(dir, cfg);
+  const files = existsSync(folderPath) ? readdirSync(folderPath).filter((f) => /\.jar$/i.test(f)).sort() : [];
+  const out = { checked: false, target: target_, folder, ready: [], waiting: [], unknown: [], files };
+  if (!files.length) return out;
+  let known;
+  try {
+    known = await modrinthApiPost("/version_files", { hashes: files.map((f) => fileSha512(join(folderPath, f))), algorithm: "sha512" });
+  } catch { return out; } // no network, or not Modrinth's day: the caller keeps its own words
+  out.checked = true;
+  for (const f of files) {
+    const version = known?.[fileSha512(join(folderPath, f))];
+    if (!version?.project_id) { out.unknown.push(f); continue; }
+    let builds;
+    try {
+      builds = await modrinthApi(`/project/${encodeURIComponent(version.project_id)}/version?game_versions=${encodeURIComponent(JSON.stringify([target_]))}&loaders=${encodeURIComponent(JSON.stringify([loader]))}`);
+    } catch { out.checked = false; return out; }
+    const name = version.name ?? f;
+    if (Array.isArray(builds) && builds.length) out.ready.push({ file: f, name, newest: builds[0].version_number ?? "" });
+    else out.waiting.push({ file: f, name });
+  }
+  return out;
+}
+
+/** `mc-local modrinth compat [version]` — a preview of what an update would do to the mods, changing nothing. */
+async function modrinthCompat(dir, versionArg) {
+  const cfg = loadConfig(dir);
+  const { folder } = modrinthSetup(dir, cfg);
+  const target = versionArg && versionArg !== "latest" ? versionArg : await modrinthMinecraft(dir, cfg);
+  const r = await modCompat(dir, cfg, target);
+  if (!r.files.length) return console.log(`No .jar files in ${folder}/ — nothing to check.`);
+  if (!r.checked) throw new Error(`Could not ask Modrinth about the files in ${folder}/ just now. Nothing was changed; try again when the connection is back.`);
+  console.log(`${folder}/ against Minecraft ${target}:`);
+  for (const x of r.ready) console.log(`  ${x.file.padEnd(32)} ${green("ready")}${x.newest ? dim(` — ${x.newest}`) : ""}`);
+  for (const x of r.waiting) console.log(`  ${x.file.padEnd(32)} ${red("not yet")} — ${x.name} has no build for ${target} on ${cfg.type}`);
+  for (const f of r.unknown) console.log(`  ${f.padEnd(32)} ${dim("not on Modrinth — cannot be checked")}`);
+  if (!r.waiting.length) console.log(green(`Every mod on Modrinth has a build for ${target}.`));
+  else console.log(`\n${r.waiting.length} mod(s) have no build for ${target} yet: an update to it would stop the server from starting until they catch up. You can wait, or update anyway and they are moved aside.`);
+}
+
+/** `mc-local modrinth outdated` — which installed files have a newer version on Modrinth, judged by each file's own
+ *  sha512 against Modrinth's records (a name proves nothing). Read-only, so it is safe while the server runs;
+ *  `--update` installs the newer ones, and that needs the server stopped. */
+async function modrinthOutdated(dir, flags = {}) {
+  const cfg = loadConfig(dir);
+  const { loader, folder, target } = modrinthSetup(dir, cfg);
+  const minecraft = await modrinthMinecraft(dir, cfg);
+  const files = existsSync(target) ? readdirSync(target).filter((f) => /\.jar$/i.test(f)).sort() : [];
+  if (!files.length) return console.log(`No .jar files in ${folder}/ — nothing to check. Add one: mc-local modrinth install <slug>`);
+  const hashes = new Map(files.map((f) => [f, fileSha512(join(target, f))]));
+  // Which project+version each file is. Modrinth simply leaves out a hash it does not know.
+  const known = await modrinthApiPost("/version_files", { hashes: [...hashes.values()], algorithm: "sha512" });
+  const unknown = files.filter((f) => !known?.[hashes.get(f)]);
+  const knownFiles = files.filter((f) => known?.[hashes.get(f)]);
+  if (!knownFiles.length) {
+    console.log(`None of the ${files.length} file(s) in ${folder}/ are on Modrinth (${files.join(", ")}), so there is nothing to compare. Nothing was changed.`);
+    return;
+  }
+  // The newest version of each project for this server's loader and Minecraft.
+  const newest = await modrinthApiPost("/version_files/update", {
+    hashes: knownFiles.map((f) => hashes.get(f)), algorithm: "sha512",
+    loaders: [loader], game_versions: [minecraft],
+  });
+  const rows = knownFiles.map((f) => {
+    const current = known[hashes.get(f)];
+    const next = newest?.[hashes.get(f)] ?? null;
+    const name = current.files?.find((x) => x.primary)?.filename ?? current.version_number ?? "?";
+    return { file: f, current, next, name, update: next && next.id !== current.id };
+  });
+  const todo = rows.filter((r) => r.update);
+  console.log(`${folder}/ — checked against Modrinth for ${loader} on Minecraft ${minecraft}:`);
+  for (const r of rows) {
+    console.log(r.update
+      ? `  ${r.file.padEnd(32)} ${r.current.version_number} → ${green(String(r.next.version_number))}  (update available)`
+      : `  ${r.file.padEnd(32)} ${r.current.version_number}  ${dim("up to date")}`);
+  }
+  for (const f of unknown) console.log(`  ${f.padEnd(32)} ${dim("not on Modrinth — left alone (added by hand, or from another site)")}`);
+  if (!todo.length) return console.log(green("Everything from Modrinth is up to date. Nothing was changed."));
+  if (!flags.update) return console.log(`\n${todo.length} update(s) available. Install them: ${hint("[M] then [U]", "mc-local modrinth outdated --update")}`);
+  if (isRunning(dir)) throw new Error(`Stop the server first (${hint("[2]", "mc-local stop")}): the files are loaded when it starts, and on Windows they are locked while it runs.`);
+  for (const r of todo) {
+    // Reuse the install path, so the sha512 check, the dependency install and the .disabled handling stay in one place.
+    const slug = r.current.project_id;
+    console.log(`Updating ${r.file} → ${r.next.version_number}…`);
+    await modrinthInstall(dir, [slug]);
+  }
+  console.log(green(`Updated ${todo.length} file(s). Start the server (${hint("[1]", "mc-local start")}) to load them.`));
+}
+
+/** `mc-local modrinth search <words>` — what Modrinth has for this server's Minecraft and loader. */
+async function modrinthSearch(dir, query, flags = {}) {
+  const cfg = loadConfig(dir);
+  const { loader, word } = modrinthSetup(dir, cfg);
+  const minecraft = await modrinthMinecraft(dir, cfg);
+  const q = String(query ?? "").trim();
+  if (!q) throw new Error("What should be searched for? mc-local modrinth search <words>");
+  const found = await modrinthApi(`/search?query=${encodeURIComponent(q)}&limit=15&facets=${encodeURIComponent(JSON.stringify([[`categories:${loader}`], [`versions:${minecraft}`]]))}`);
+  const hits = Array.isArray(found?.hits) ? found.hits : [];
+  console.log(`Modrinth: ${word}s for ${loader} on Minecraft ${minecraft} matching "${q}" (${found?.total_hits ?? hits.length} found):`);
+  if (!hits.length) return console.log(`  nothing found. Try other words, or see whether it exists for ${minecraft} yet.`);
+  for (const h of hits) console.log(`  ${String(h.slug).padEnd(28)} ${h.title}  ${dim(`${h.downloads?.toLocaleString?.("en-US") ?? "?"} downloads`)}`);
+  console.log(dim(`  Install one: mc-local modrinth install <slug>`));
+}
+
+/** Installs one project, then its required dependencies (never optional ones), each checked with its own sha512. */
+async function modrinthInstall(dir, slugs, flags = {}) {
+  const cfg = loadConfig(dir);
+  const { loader, folder, word, target } = modrinthSetup(dir, cfg);
+  if (isRunning(dir)) throw new Error(`Stop the server first (${hint("[2]", "mc-local stop")}): it loads ${word}s when it starts, and on Windows the files are locked while it runs.`);
+  const minecraft = await modrinthMinecraft(dir, cfg);
+  const asked = slugs.map((x) => String(x).trim()).filter(Boolean);
+  if (!asked.length) throw new Error(`Which ${word}? mc-local modrinth install <slug> [<slug> …]  (find one: mc-local modrinth search <words>)`);
+  mkdirSync(target, { recursive: true });
+  const done = new Set();
+  const installOne = async (slugOrId, why = null, depth = 0) => {
+    if (depth > 5) throw new Error(`Dependencies nest more than 5 deep from ${slugOrId}; nothing more was installed.`);
+    if (done.has(slugOrId)) return;
+    done.add(slugOrId);
+    const project = await modrinthApi(`/project/${encodeURIComponent(slugOrId)}`);
+    if (!project) throw new Error(`There is no Modrinth project called ${slugOrId}.${why ? ` (it is a required dependency of ${why})` : ""} Nothing was changed.`);
+    const name = project.title ?? project.slug;
+    // A client-only mod does not crash a server here and there: it stops it from starting at all.
+    if (project.server_side === "unsupported") {
+      throw new Error(`${name} is a client-only ${word} (Modrinth says it does not work on a server). Installing it would stop your server from starting, so it was not installed.`);
+    }
+    const versions = await modrinthApi(`/project/${encodeURIComponent(project.id ?? slugOrId)}/version?game_versions=${encodeURIComponent(JSON.stringify([minecraft]))}&loaders=${encodeURIComponent(JSON.stringify([loader]))}`);
+    if (!Array.isArray(versions) || !versions.length) {
+      throw new Error(`${name} has no version for Minecraft ${minecraft} on ${loader}. Nothing was installed. (Its page may still have one for another loader or an older Minecraft.)`);
+    }
+    const v = versions[0]; // Modrinth lists newest first
+    const file = (v.files ?? []).find((f) => f.primary) ?? (v.files ?? [])[0];
+    if (!file?.url || !file.hashes?.sha512) {
+      throw new Error(`${name} ${v.version_number ?? ""} has no download with a sha512 to check. mc-local only installs files it can verify, so nothing was installed.`);
+    }
+    const dest = join(target, file.filename);
+    if (/[\\/]/.test(file.filename) || file.filename.startsWith(".")) {
+      throw new Error(`${name}'s file name "${file.filename}" is not a plain file name, so it was not saved.`);
+    }
+    // The same file already there and matching: nothing to do.
+    if (existsSync(dest) && createHash("sha512").update(readFileSync(dest)).digest("hex") === file.hashes.sha512.toLowerCase()) {
+      console.log(`${name} ${v.version_number ?? ""} is already installed (${file.filename}); nothing downloaded.`);
+    } else {
+      // Two versions of one mod in the folder is what stops a modded server. Which files belong to this project is
+      // asked of Modrinth (its whole version list), never guessed from a name: each old one is kept aside as
+      // <name>.disabled — which loaders skip — and never deleted.
+      const history = await modrinthApi(`/project/${encodeURIComponent(project.id ?? slugOrId)}/version`);
+      const mine = new Set((Array.isArray(history) ? history : []).flatMap((x) => (x.files ?? []).map((f) => f.filename)));
+      for (const other of mine) {
+        if (other === file.filename || !existsSync(join(target, other))) continue;
+        renameSync(join(target, other), join(target, `${other}.disabled`));
+        console.log(`Replaced ${other}: it is kept aside as ${other}.disabled (loaders skip it), and ${file.filename} goes in its place.`);
+      }
+      needSpace(dir, file.size ?? 0, `${word} download`);
+      console.log(`Downloading ${name} ${v.version_number ?? ""} (${((file.size ?? 0) / 1048576).toFixed(1)} MB)…`);
+      try {
+        await download(file.url, dest, { sha512: file.hashes.sha512, jar: true }, `${name} ${file.filename}`);
+      } catch (err) {
+        throw new Error(`${name}: ${err.message} Nothing was installed for it.`);
+      }
+      console.log(green(`Installed ${file.filename} in ${folder}/`));
+    }
+    // Required dependencies, each in turn. Optional ones are the player's choice, so they are only mentioned.
+    for (const dep of v.dependencies ?? []) {
+      if (dep.dependency_type !== "required" || !dep.project_id) continue;
+      const before = done.size;
+      await installOne(dep.project_id, name, depth + 1);
+      if (done.size > before) console.log(dim(`  (${name} needs it)`));
+    }
+    for (const dep of (v.dependencies ?? []).filter((d) => d.dependency_type === "optional" && d.project_id)) {
+      console.log(dim(`  Optional for ${name}: ${dep.project_id} (not installed; add it yourself if you want it)`));
+    }
+  };
+  for (const slug of asked) await installOne(slug);
+  console.log(`Done. Start the server (${hint("[1]", "mc-local start")}) to load ${folder}/.`);
+}
+
+/** ops.json as Minecraft keeps it: the operator level lives in that file, not in a command (vanilla `/op` always
+ *  sets 4), which is why changing a level means writing the file — only while the server is stopped, since a running
+ *  server owns it and writes it back on its own schedule. */
+function readOps(dir) {
+  const p = join(dir, "ops.json");
+  if (!existsSync(p)) return [];
+  let list;
+  try { list = JSON.parse(readFileSync(p, "utf-8")); } catch {
+    throw new Error(`ops.json can't be read (it is damaged). Minecraft also refuses to start with a broken one, so fix or remove it: ${p}`);
+  }
+  if (!Array.isArray(list)) throw new Error(`ops.json does not hold a list of operators (damaged). Fix or remove it: ${p}`);
+  return list;
+}
+
+/** `mc-local ops [list]` / `mc-local ops set <name> <level>` — who is an operator, and their level 1-4. */
+function ops(dir, action = "list", name, level) {
+  const list = readOps(dir);
+  const act = action || "list";
+  if (act !== "set") {
+    if (act !== "list") throw new Error(`Unknown ops command: ${act}. Use: mc-local ops [list | set <name> <level 1-4>]`);
+    if (!list.length) return console.log(`No operators in ${dir}. Make one while the server runs (${hint("[P] Players", "mc-local command op <name>")}), then set a level here.`);
+    console.log(`Operators of ${dir} — the level is 1 (can bypass spawn protection) to 4 (full, that is what /op sets):`);
+    for (const o of list) console.log(`  ${String(o.name).padEnd(20)} ${o.level ?? 4}`);
+    return;
+  }
+  if (isRunning(dir)) {
+    throw new Error(`Stop the server first (${hint("[2]", "mc-local stop")}): an operator level is stored in ops.json, and a running server writes that file itself, so a change now would be lost.`);
+  }
+  if (!PLAYER_NAME.test(String(name ?? ""))) throw new Error(`'${name}' is not a Minecraft player name (3-16 letters, numbers or _)`);
+  const lvl = String(level ?? "").trim();
+  if (!/^[1-4]$/.test(lvl)) throw new Error(`The level must be 1, 2, 3 or 4 (not '${lvl}'). 1 = can bypass spawn protection, 4 = full operator rights (what /op gives).`);
+  const entry = list.find((o) => o?.name === name);
+  if (!entry) {
+    throw new Error(`${name} is not an operator here. Make them one while the server runs (${hint("[P] Players → op", "mc-local command op " + name)}), stop it, then set the level — mc-local never invents a UUID or adds an operator offline.`);
+  }
+  entry.level = Number(lvl);
+  const p = join(dir, "ops.json");
+  const tmp = `${p}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(list, null, 2)); // written to a temp file and renamed: never a half-written ops.json
+  renameSync(tmp, p);
+  console.log(`Operator level of ${name} set to ${lvl}. It applies the next time the server starts.`);
+}
+
+/** A PNG's size from its own header (the IHDR chunk, always first): the signature, then the width and height as
+ *  big-endian 32-bit numbers. null when the file is not a PNG or is too short to say — never a guess. */
+function pngSize(bytes) {
+  const SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  if (bytes.length < 24 || !bytes.subarray(0, 8).equals(SIG)) return null;
+  if (bytes.subarray(12, 16).toString("latin1") !== "IHDR") return null; // the first chunk must be IHDR
+  return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+}
+
+/** `mc-local icon <file.png>` — the picture players see beside the server name. Minecraft wants exactly 64×64. */
+function icon(dir, file) {
+  if (!file) throw new Error("Which picture? Give a PNG: mc-local icon <file.png> (it must be 64×64 pixels)");
+  const from = resolve(dir, file);
+  if (!existsSync(from)) throw new Error(`${from} not found`);
+  const bytes = readFileSync(from);
+  const size = pngSize(bytes);
+  if (!size) throw new Error(`${basename(from)} is not a PNG (its first bytes are not a PNG header), or it is too short to read. Minecraft needs a 64×64 PNG.`);
+  if (size.width !== 64 || size.height !== 64) {
+    throw new Error(`${basename(from)} is ${size.width}×${size.height} pixels; Minecraft needs exactly 64×64. Resize it (any image editor, or an online resizer) and try again.`);
+  }
+  // A running server has the icon open, and would keep showing the old one until it restarts.
+  if (isRunning(dir)) throw new Error(`Stop the server first (${hint("[2]", "mc-local stop")}): it reads server-icon.png when it starts, so a new picture is shown only after a restart.`);
+  copyFileSync(from, join(dir, "server-icon.png"));
+  console.log(`Server icon set from ${basename(from)} (64×64). Players see it beside the server name once the server starts.`);
 }
 
 /** Rejects names that could escape the target folder or touch anything but a world folder. A world folder is
@@ -2931,19 +3544,7 @@ async function restore(dir, file, flags = {}) {
       restored.add(parts[0]);
       const target = join(staging, ...parts);
       if (isDir) { mkdirSync(target, { recursive: true }); continue; }
-      const head = read(e.offset, 30);
-      if (head.readUInt32LE(0) !== 0x04034b50) throw new Error(`${e.name}: broken entry`);
-      const start = e.offset + 30 + head.readUInt16LE(26) + head.readUInt16LE(28);
-      const raw = read(start, e.csize);
-      let data = null;
-      if (e.method === 0) data = raw;
-      else if (e.method === 8) {
-        // Never inflate past the size the entry declares: a crafted zip could otherwise expand to gigabytes.
-        try { data = zlib.inflateRawSync(raw, { maxOutputLength: Math.max(1, e.size) }); }
-        catch { throw new Error(`${e.name} is damaged (does not unpack to its stated size)`); }
-      }
-      if (!data) throw new Error(`${e.name}: unsupported compression method ${e.method}`);
-      if (data.length !== e.size || crc32(data) !== e.crc) throw new Error(`${e.name} is damaged (checksum mismatch)`);
+      const data = readZipEntry(e, read);
       if (e.name === `${levelName(dir)}/level.dat`) backupVersion = levelDataVersion(data);
       mkdirSync(dirname(target), { recursive: true });
       writeFileSync(target, data);
@@ -3088,6 +3689,7 @@ const MENU_TEXT = {
     stopFirst: "  Stop the server first ([2]).",
     typeNote: { paper: "  (recommended: fast, supports plugins)", fabric: "  (mods)", forge: "  (mods — Forge)", neoforge: "  (mods — NeoForge)" },
     typeAsk: "\n  Server type [1]: ",
+    fabricApiAsk: "  Most Fabric mods need Fabric API. Add it to mods/ now? [Y/n] ",
     typeBad: (n, names) => `  Not a valid choice — type 1-${n} or a name (${names}).`,
     verAsk: "  Minecraft version (Enter = the newest, or e.g. 1.21.11): ",
     backupNow: "Make a backup now", safeRunning: "  (safe while running)", restore: "Restore",
@@ -3117,11 +3719,19 @@ const MENU_TEXT = {
     javaVerAsk: (n) => `  Java version [${n}]: `,
     updateAsk: (t, v) => `  Update ${t} ${v} to the newest version? The worlds are backed up first. [Y/n] `,
     updateModsAsk: (t, v, n) => `  Update ${t} ${v} to the newest version? Your ${n} mod(s) are made for ${v}: if Minecraft changes, they are moved to\n  mods-before-${v}/ and you put new versions in mods/. The worlds are backed up first. [y/N] `,
+    updateModsWaiting: (list, v) => `  No build for ${v} yet: ${list} — updating now would leave the server unable to start until they catch up. Waiting is the safe choice.`,
+    updateModsReady: (list, v) => `  Already have a build for ${v}: ${list} — install those first if you update ([M] then [U]).`,
     wl: "  Whitelist :", allowed: "  Allowed   :", ops: "  Operators :", nobody: "nobody yet",
+    banned: "  Banned    :", bannedIps: "  Banned IPs:",
     wlOn: "on", wlOff: "off", wlOnNote: " — only the players below can join", wlOffNote: " — anyone with the address can try to join",
     p1: "Allow a player (whitelist add)", p2: "Remove a player from the whitelist",
     p3: (on) => `Turn the whitelist ${on ? "off" : "on"}`, p4: "Make a player an operator (op)",
     p5: "Remove an operator (deop)", back: "Enter = back", choosePlain: "\n  Choose: ",
+    p6: "Ban a player", p7: "Pardon a player (unban)", p8: "Ban an IP address", p9: "Pardon an IP address",
+    ipAsk: "  IP address (e.g. 192.168.1.20): ",
+    opLevelAsk: "  Operator level 1-4 (Enter = 4, what /op gives): ",
+    opLevelLater: (n, lvl) => `  ${n} is now a level-4 operator. Level ${lvl} is saved in ops.json, which the running server owns, so it applies after: [2] stop, then mc-local ops set ${n} ${lvl} (or set it here once stopped).`,
+    ipBad: (n) => `  '${n}' is not an IP address, so nothing was sent.`,
     wlTurned: (on) => `  Whitelist turned ${on ? "on" : "off"}. It applies when the server starts.`,
     addSelf: "  Add your own name too ([1]), or you can't join either.",
     startFirstPlayers: "  Start the server first ([1]) — Minecraft checks the player's account when you add them.",
@@ -3134,7 +3744,12 @@ const MENU_TEXT = {
     modsNone: "  No mods yet. Put mod files (.jar) in that folder ([9] opens the server folder), then restart.",
     modOn: "on", modOff: "off",
     modsStopFirst: "  Stop the server first ([2]) to change mods — they are loaded when it starts.",
-    modPick: "\n  Mod number (Enter = back): ",
+    modPick: "\n  Mod number, [A] to add one, [U] for updates (Enter = back): ",
+    modsAdd: "Add a mod from Modrinth (search, then install)",
+    modsOutdated: "Check for updates on Modrinth",
+    modsUpdateAsk: "\n  Install the newer versions now? The old files are kept aside as .disabled. [y/N] ",
+    modsSearchAsk: "  Search Modrinth for: ",
+    modsSlugAsk: "  Install which one? Type its slug from the list (Enter = none): ",
     modTurnOff: "Turn it off", modTurnOn: "Turn it on", modRemove: "Remove it",
     modRemoveAsk: (n) => `  Delete ${n}? (to keep the file, turn it off instead) [y/N] `,
     mG: "Game settings (name, difficulty, players, view distance)",
@@ -3166,6 +3781,15 @@ const MENU_TEXT = {
     wsActive: "active",
     wsPlays: (n) => `  The server plays: ${n}`,
     ws1: "Create a new world", ws2: "Switch to another world", ws3: "Rename a world", ws4: "Delete a world",
+    ws5: "Import a world (a folder or .zip)",
+    ws6: "Datapacks (turn on/off)",
+    dpTitle: "DATAPACKS",
+    dpNone: "  This world has no datapacks recorded yet: Minecraft writes them when it saves. Start the server once (and stop it), then come back.",
+    dpNoFiles: "  No packs in world/datapacks yet — put a .zip there, or a folder with pack.mcmeta in it.",
+    dpBuiltin: (list) => `  Built-in: ${list}`,
+    dpTurnOn: "Turn it on", dpTurnOff: "Turn it off",
+    wsImportAsk: "  Folder or .zip to import (e.g. .minecraft/saves/My World): ",
+    wsImportName: "  Name for it here (Enter = from the file name): ",
     wsNewAsk: "  New world name (letters, digits, - or _): ",
     wsSeedAsk: "  Seed (Enter = random): ",
     wsTypeAsk: "  Type — default, flat, amplified or large_biomes [default]: ",
@@ -3176,6 +3800,8 @@ const MENU_TEXT = {
     wsDelConfirm: (n) => `  Type '${n}' to delete it — it is kept aside, not destroyed: `,
     wsDelNo: "  Not deleted: the name did not match.",
     gsRules: "Game rules (keepInventory, doDaylightCycle, mobGriefing, …)",
+    gsIcon: "Server icon (a 64×64 PNG)",
+    iconAsk: "  Path to a 64×64 PNG (Enter = back): ",
     grTitle: "GAME RULES",
     grNone: "  This world has no game rules saved yet: Minecraft writes them when it saves. Start the server once (and stop it), then come back.",
     grHint: (n) => `  Type a number, or another rule's name (${n} in all). Enter = back`,
@@ -3226,6 +3852,7 @@ const MENU_TEXT = {
     stopFirst: "  أوقف السيرفر أولاً ([2]).",
     typeNote: { paper: "  (مُوصى به: سريع ويدعم الإضافات)", fabric: "  (مودات)", forge: "  (مودات — Forge)", neoforge: "  (مودات — NeoForge)" },
     typeAsk: "\n  نوع السيرفر [1]: ",
+    fabricApiAsk: "  معظم مودات Fabric تحتاج Fabric API. إضافته إلى mods/ الآن؟ [Y/n] ",
     typeBad: (n, names) => `  اختيار غير صحيح — اكتب رقماً من 1 إلى ${n} أو اسماً (${names}).`,
     verAsk: "  إصدار ماينكرافت (Enter = الأحدث، أو مثلاً 1.21.11): ",
     backupNow: "عمل نسخة احتياطية الآن", safeRunning: "  (آمن أثناء التشغيل)", restore: "استرجاع",
@@ -3255,11 +3882,19 @@ const MENU_TEXT = {
     javaVerAsk: (n) => `  إصدار Java [${n}]: `,
     updateAsk: (t, v) => `  تحديث ${t} ${v} إلى أحدث إصدار؟ تُؤخذ نسخة احتياطية من العوالم أولاً. [Y/n] `,
     updateModsAsk: (t, v, n) => `  تحديث ${t} ${v} إلى أحدث إصدار؟ المودات (${n}) مصنوعة لـ ${v}: إن تغيّر إصدار ماينكرافت تُنقل إلى\n  mods-before-${v}/ وتضع نسخاً جديدة منها في mods/. تُؤخذ نسخة احتياطية من العوالم أولاً. [y/N] `,
+    updateModsWaiting: (list, v) => `  لا يوجد إصدار لـ ${v} بعد: ${list} — التحديث الآن يترك السيرفر غير قادر على التشغيل حتى تلحق. الانتظار هو الخيار الآمن.`,
+    updateModsReady: (list, v) => `  لديها إصدار لـ ${v}: ${list} — ثبّتها أولاً إن حدّثت ([M] ثم [U]).`,
     wl: "  القائمة البيضاء :", allowed: "  المسموح لهم     :", ops: "  المشرفون        :", nobody: "لا أحد بعد",
+    banned: "  المحظورون       :", bannedIps: "  عناوين محظورة   :",
     wlOn: "مفعّلة", wlOff: "متوقفة", wlOnNote: " — يدخل فقط اللاعبون أدناه", wlOffNote: " — أي شخص لديه العنوان يمكنه محاولة الدخول",
     p1: "السماح للاعب (whitelist add)", p2: "إزالة لاعب من القائمة البيضاء",
     p3: (on) => (on ? "إيقاف القائمة البيضاء" : "تفعيل القائمة البيضاء"), p4: "جعل لاعب مشرفاً (op)",
     p5: "إزالة مشرف (deop)", back: "Enter = رجوع", choosePlain: "\n  اختر: ",
+    p6: "حظر لاعب", p7: "رفع الحظر عن لاعب", p8: "حظر عنوان IP", p9: "رفع الحظر عن عنوان IP",
+    ipAsk: "  عنوان IP (مثلاً 192.168.1.20): ",
+    opLevelAsk: "  مستوى المشرف 1-4 (Enter = 4، وهو ما يمنحه /op): ",
+    opLevelLater: (n, lvl) => `  ${n} الآن مشرف بمستوى 4. المستوى ${lvl} يُحفظ في ops.json الذي يملكه السيرفر أثناء التشغيل، فيُطبَّق بعد: [2] إيقاف، ثم mc-local ops set ${n} ${lvl}.`,
+    ipBad: (n) => `  '${n}' ليس عنوان IP، لذلك لم يُرسل شيء.`,
     wlTurned: (on) => `  ${on ? "فُعّلت" : "أُوقفت"} القائمة البيضاء. يُطبّق ذلك عند تشغيل السيرفر.`,
     addSelf: "  أضف اسمك أيضاً ([1])، وإلا فلن تستطيع الدخول أنت كذلك.",
     startFirstPlayers: "  شغّل السيرفر أولاً ([1]) — ماينكرافت يتحقق من حساب اللاعب عند إضافته.",
@@ -3271,7 +3906,12 @@ const MENU_TEXT = {
     modsNone: "  لا توجد مودات بعد. ضع ملفات المودات (.jar) في ذلك المجلد ([9] يفتح مجلد السيرفر)، ثم أعد التشغيل.",
     modOn: "مفعّل", modOff: "متوقف",
     modsStopFirst: "  أوقف السيرفر أولاً ([2]) لتغيير المودات — تُحمَّل عند تشغيله.",
-    modPick: "\n  رقم المود (Enter = رجوع): ",
+    modPick: "\n  رقم المود، أو [A] لإضافة واحد، أو [U] للتحديثات (Enter = رجوع): ",
+    modsAdd: "إضافة مود من Modrinth (بحث ثم تثبيت)",
+    modsOutdated: "التحقق من التحديثات في Modrinth",
+    modsUpdateAsk: "\n  تثبيت الإصدارات الأحدث الآن؟ تُحفظ الملفات القديمة جانباً بصيغة .disabled. [y/N] ",
+    modsSearchAsk: "  ابحث في Modrinth عن: ",
+    modsSlugAsk: "  أي واحد تريد تثبيته؟ اكتب الـ slug من القائمة (Enter = لا شيء): ",
     modTurnOff: "إيقافه", modTurnOn: "تفعيله", modRemove: "حذفه",
     modRemoveAsk: (n) => `  حذف ${n}؟ (للاحتفاظ بالملف أوقفه بدلاً من ذلك) [y/N] `,
     mG: "إعدادات اللعبة (الاسم، الصعوبة، اللاعبون، مسافة الرؤية)",
@@ -3303,6 +3943,15 @@ const MENU_TEXT = {
     wsActive: "الحالي",
     wsPlays: (n) => `  العالَم الذي يلعبه السيرفر: ${n}`,
     ws1: "إنشاء عالَم جديد", ws2: "التبديل إلى عالَم آخر", ws3: "إعادة تسمية عالَم", ws4: "حذف عالَم",
+    ws5: "استيراد عالَم (مجلد أو ملف .zip)",
+    ws6: "حزم البيانات (تفعيل/إيقاف)",
+    dpTitle: "حزم البيانات",
+    dpNone: "  لا توجد حزم بيانات مسجّلة لهذا العالَم بعد: ماينكرافت يكتبها عند الحفظ. شغّل السيرفر مرة واحدة (ثم أوقفه) وارجع.",
+    dpNoFiles: "  لا توجد حزم في world/datapacks بعد — ضع ملف .zip هناك، أو مجلداً بداخله pack.mcmeta.",
+    dpBuiltin: (list) => `  المدمجة: ${list}`,
+    dpTurnOn: "تفعيلها", dpTurnOff: "إيقافها",
+    wsImportAsk: "  المجلد أو ملف .zip للاستيراد (مثلاً .minecraft/saves/My World): ",
+    wsImportName: "  الاسم هنا (Enter = من اسم الملف): ",
     wsNewAsk: "  اسم العالَم الجديد (حروف إنجليزية أو أرقام أو - أو _): ",
     wsSeedAsk: "  البذرة/Seed (Enter = عشوائية): ",
     wsTypeAsk: "  النوع — default أو flat أو amplified أو large_biomes [default]: ",
@@ -3313,6 +3962,8 @@ const MENU_TEXT = {
     wsDelConfirm: (n) => `  اكتب '${n}' لحذفه — يُحفظ جانباً ولا يُمحى: `,
     wsDelNo: "  لم يُحذف: الاسم غير مطابق.",
     gsRules: "قواعد اللعبة (keepInventory و doDaylightCycle و mobGriefing …)",
+    gsIcon: "أيقونة السيرفر (صورة PNG بحجم 64×64)",
+    iconAsk: "  مسار صورة PNG بحجم 64×64 (Enter = رجوع): ",
     grTitle: "قواعد اللعبة",
     grNone: "  لا توجد قواعد لعبة محفوظة لهذا العالَم بعد: ماينكرافت يكتبها عند الحفظ. شغّل السيرفر مرة واحدة (ثم أوقفه) وارجع.",
     grHint: (n) => `  اكتب رقماً، أو اسم قاعدة أخرى (المجموع ${n}). Enter = رجوع`,
@@ -3389,11 +4040,16 @@ async function menu(dir) {
         const mark = up ? dim(rule.live ? t.gsNow : t.gsRestart) : "";
         console.log(`  ${amber(`[${i + 1}]`)} ${t.gs[rule.key].padEnd(20)} ${shown(rule)}${mark}`);
       });
-      console.log(`  ${amber("[0]")} ${t.gsRules}`);
+      console.log(`  ${amber("[0]")} ${t.gsRules}   ${amber("[N]")} ${t.gsIcon}`);
       console.log(`  ${dim(t.back)}`);
       const pick = await askLine(t.gsPick);
       if (!pick) return;
       if (pick === "0") { await gameRulesScreen(); continue; }
+      if (pick.toLowerCase() === "n") {
+        const file = await askLine(t.iconAsk);
+        if (file) await run("icon", file);
+        continue;
+      }
       const rule = /^\d+$/.test(pick) ? GAME_SETTINGS[Number(pick) - 1] : null;
       if (!rule) { console.log(red(t.invalid)); continue; }
       const label = t.gs[rule.key];
@@ -3417,6 +4073,34 @@ async function menu(dir) {
     }
   };
 
+  /** [W] → [6]: the world's datapacks — what is there and which are on, and turning one on or off. */
+  const dataPacksScreen = async () => {
+    for (;;) {
+      const t = T();
+      const saved = savedDataPacks(dir);
+      if (!saved) { console.log(red(t.dpNone)); return; }
+      const found = packFiles(dir);
+      const state = (f) => (isPackOn(saved, f) ? green(t.modOn) : dim(t.modOff));
+      console.log(`\n  ${amber(t.dpTitle)}  ${dim("· " + levelName(dir))}`);
+      if (!found.length) console.log(dim(t.dpNoFiles));
+      found.forEach((f, i) => console.log(`  ${amber(`[${i + 1}]`)} ${f.padEnd(32)} ${state(f)}`));
+      const builtin = [...saved.enabled, ...saved.disabled].filter((x) => !x.startsWith("file/"));
+      if (builtin.length) console.log(dim(t.dpBuiltin(builtin.map((b) => `${b} ${saved.enabled.includes(b) ? t.modOn : t.modOff}`).join(", "))));
+      const pick = await askLine(t.gsPick);
+      if (!pick) return;
+      if (!/^\d+$/.test(pick) || !found[Number(pick) - 1]) { console.log(red(t.invalid)); continue; }
+      const file = found[Number(pick) - 1];
+      const on = isPackOn(saved, file);
+      console.log(`  ${amber("[1]")} ${on ? t.dpTurnOff : t.dpTurnOn}   ${dim(t.back)}`);
+      const act = await askLine(t.choosePlain);
+      if (!act) continue;
+      if (act !== "1") { console.log(red(t.invalid)); continue; }
+      // Asked now: the server may have started or stopped since the screen was drawn.
+      if (!isRunning(dir)) { console.log(red(t.grStartFirst)); continue; }
+      await run("datapacks", on ? "disable" : "enable", file);
+    }
+  };
+
   /** [W]: worlds — what is here, make one, play another, rename, delete. Each action runs the `worlds` command
    *  itself, so the checks live in one place and a refusal can't be dodged from the menu. */
   const worldsScreen = async () => {
@@ -3434,7 +4118,9 @@ async function menu(dir) {
       console.log(`  ${amber("[1]")} ${t.ws1}`);
       console.log(`  ${amber("[2]")} ${t.ws2}`);
       console.log(`  ${amber("[3]")} ${t.ws3}`);
-      console.log(`  ${amber("[4]")} ${t.ws4}   ${dim(t.back)}`);
+      console.log(`  ${amber("[4]")} ${t.ws4}`);
+      console.log(`  ${amber("[5]")} ${t.ws5}`);
+      console.log(`  ${amber("[6]")} ${t.ws6}   ${dim(t.back)}`);
       const pick = await askLine(t.gsPick);
       if (!pick) return;
       const names = worldBaseNames(dir).join(", ");
@@ -3459,6 +4145,16 @@ async function menu(dir) {
         if (!from) continue;
         const to = await askLine(t.wsRenTo);
         if (to) await run("worlds", "rename", from, to);
+        continue;
+      }
+      if (pick === "6") { await dataPacksScreen(); continue; }
+      if (pick === "5") {
+        const path = await askLine(t.wsImportAsk);
+        if (!path) continue;
+        const as = await askLine(t.wsImportName);
+        const args = ["worlds", "import", path];
+        if (as) args.push("--name", as);
+        await run(...args);
         continue;
       }
       if (pick === "4") {
@@ -3549,7 +4245,7 @@ async function menu(dir) {
     console.log(`  ${item(3, t.m3, 22)}${item(7, t.m7)}`);
     console.log(`  ${item(4, t.m4, 22)}${item(8, t.m8)}`);
     console.log(`  ${item(9, t.m9, 22)}${item("P", t.mP)}`);
-    const modded = hasJar && ["fabric", ...MODDED].includes(cfg.type);
+    const modded = hasJar && MOD_LOADERS.includes(cfg.type);
     if (modded) console.log(`  ${item("M", t.mM)}`);
     console.log(`  ${item("G", t.mG)}`);
     console.log(`  ${item("W", t.mW)}`);
@@ -3603,7 +4299,12 @@ async function menu(dir) {
         const type = !typed ? SERVER_TYPES[0] : /^\d+$/.test(typed) ? SERVER_TYPES[Number(typed) - 1] : SERVER_TYPES.find((x) => x === typed);
         if (!type) { console.log(red(t.typeBad(SERVER_TYPES.length, SERVER_TYPES.join(", ")))); break; }
         const ver = (await askLine(t.verAsk)) || "latest";
-        if ((await run("install", type, ver)) === 0) await offerJava(loadConfig(dir));
+        if ((await run("install", type, ver)) === 0) {
+          // Most Fabric mods need Fabric API; asking here keeps the answer in the menu's own words.
+          const needsApi = type === "fabric" && !(existsSync(join(dir, "mods")) && readdirSync(join(dir, "mods")).some((f) => /fabric-api/i.test(f)));
+          if (needsApi && !saidNo(await askLine(t.fabricApiAsk))) await run("modrinth", "install", "fabric-api");
+          await offerJava(loadConfig(dir));
+        }
         break;
       }
       case "6": {
@@ -3663,7 +4364,23 @@ async function menu(dir) {
         // `picked`: the update was already chosen from a list, so only the mods warning is asked.
         const confirm = async (picked = false) => {
           const mods = modFiles(dir, cfg);
-          if (mods.length) return saidYes(await askLine(t.updateModsAsk(cfg.type, cfg.version, mods.length))) ? ["--force"] : null;
+          if (mods.length) {
+            // Before asking, say which mods already have a build for the new Minecraft and which do not: that is
+            // what makes "wait" or "go ahead" an informed choice. A check that cannot run just says nothing.
+            try {
+              const newest = await resolveDownload(cfg.type, "latest");
+              if (cfg.type in MODRINTH_LOADER && newest?.version && newest.version !== cfg.version) {
+                const compat = await modCompat(dir, cfg, newest.version);
+                if (compat.checked && compat.waiting.length) {
+                  console.log(red(t.updateModsWaiting(compat.waiting.map((x) => x.file).join(", "), newest.version)));
+                }
+                if (compat.checked && compat.ready.length) {
+                  console.log(dim(t.updateModsReady(compat.ready.map((x) => x.file).join(", "), newest.version)));
+                }
+              }
+            } catch { /* the update itself will explain anything that is wrong */ }
+            return saidYes(await askLine(t.updateModsAsk(cfg.type, cfg.version, mods.length))) ? ["--force"] : null;
+          }
           return picked || !saidNo(await askLine(t.updateAsk(cfg.type, cfg.version))) ? [] : null;
         };
         if (isRunning(dir)) {
@@ -3693,11 +4410,30 @@ async function menu(dir) {
         if (!modded) { console.log(red(t.invalid)); break; }
         const list = modList(dir);
         console.log(t.modsIn(cfg.type, cfg.version, join(dir, "mods")));
-        if (!list.length) { console.log(dim(t.modsNone)); break; }
+        if (!list.length) console.log(dim(t.modsNone));
         list.forEach((m, i) => console.log(`  ${amber(`[${i + 1}]`)} ${m.name}  ${m.on ? green(t.modOn) : dim(t.modOff)}`));
+        console.log(`  ${amber("[A]")} ${t.modsAdd}   ${amber("[U]")} ${t.modsOutdated}`);
         if (isRunning(dir)) { console.log(amber(t.modsStopFirst)); break; } // asked now: it may have started since
         const pick = await askLine(t.modPick);
         if (!pick) continue;
+        if (pick.toLowerCase() === "u") {
+          // Read-only check, so it works while the server runs; installing the newer files needs it stopped.
+          await run("modrinth", "outdated");
+          if (isRunning(dir)) break; // the check said what it found; it cannot be installed now
+          const yes = await askLine(t.modsUpdateAsk);
+          if (saidYes(yes)) await run("modrinth", "outdated", "--update");
+          break;
+        }
+        if (pick.toLowerCase() === "a") {
+          // Find one, then install it: the search shows what Modrinth has for this server's Minecraft and loader.
+          const words = await askLine(t.modsSearchAsk);
+          if (!words) continue;
+          await run("modrinth", "search", "--", words);
+          const slug = await askLine(t.modsSlugAsk);
+          if (!slug) continue;
+          await run("modrinth", "install", "--", slug);
+          break;
+        }
         const m = /^\d+$/.test(pick) ? list[Number(pick) - 1] : null;
         if (!m) { console.log(red(t.invalid)); break; }
         console.log(`  ${item(1, m.on ? t.modTurnOff : t.modTurnOn)}   ${item(2, t.modRemove)}   ${dim(t.back)}`);
@@ -3721,10 +4457,14 @@ async function menu(dir) {
         console.log(`${t.wl} ${on ? green(t.wlOn) + dim(t.wlOnNote) : t.wlOff + dim(t.wlOffNote)}`);
         console.log(`${t.allowed} ${list(playerNames(dir, "whitelist.json"))}`);
         console.log(`${t.ops} ${list(playerNames(dir, "ops.json"))}`);
+        console.log(`${t.banned} ${list(playerNames(dir, "banned-players.json"))}`);
+        console.log(`${t.bannedIps} ${list(jsonField(dir, "banned-ips.json", "ip"))}`);
         console.log();
         console.log(`  ${item(1, t.p1, 35)}${item(2, t.p2)}`);
         console.log(`  ${item(3, t.p3(on), 35)}${item(4, t.p4)}`);
-        console.log(`  ${item(5, t.p5, 35)}${dim(t.back)}`);
+        console.log(`  ${item(5, t.p5, 35)}${item(6, t.p6)}`);
+        console.log(`  ${item(7, t.p7, 35)}${item(8, t.p8)}`);
+        console.log(`  ${item(9, t.p9, 35)}${dim(t.back)}`);
         const pick = await askLine(t.choosePlain);
         if (!pick) continue;
         const up = isRunning(dir); // asked now: the server may have started or stopped since the menu was drawn
@@ -3737,13 +4477,26 @@ async function menu(dir) {
           if (!on) console.log(dim(t.addSelf));
           break;
         }
-        const action = { 1: "whitelist add", 2: "whitelist remove", 4: "op", 5: "deop" }[pick];
+        const action = { 1: "whitelist add", 2: "whitelist remove", 4: "op", 5: "deop", 6: "ban", 7: "pardon", 8: "ban-ip", 9: "pardon-ip" }[pick];
         if (!action) { console.log(red(t.invalid)); break; }
         // Minecraft looks the account up itself; with the server stopped there is nothing to ask.
         if (!up) { console.log(t.startFirstPlayers); break; }
-        const name = await askLine(t.nameAsk);
-        if (!PLAYER_NAME.test(name)) { console.log(red(t.nameBad(name))); break; }
+        const ipAction = action.endsWith("-ip") || pick === "9";
+        const name = await askLine(ipAction ? t.ipAsk : t.nameAsk);
+        if (ipAction ? !isIp(name) : !PLAYER_NAME.test(name)) {
+          console.log(red(ipAction ? t.ipBad(name) : t.nameBad(name)));
+          break;
+        }
         await run("command", "--", `${action} ${name}`);
+        // /op always grants level 4. Any other level lives in ops.json, so it is applied once the server is stopped:
+        // say so now, while the player is being made an operator.
+        if (action === "op") {
+          const lvl = (await askLine(t.opLevelAsk)).trim();
+          if (lvl && lvl !== "4") {
+            console.log(amber(t.opLevelLater(name, lvl)));
+            break;
+          }
+        }
         break;
       }
       case "9": {
@@ -3772,7 +4525,8 @@ const OPTIONS = {
   "backup-every": { type: "string" }, keep: { type: "string" }, auto: { type: "boolean" }, share: { type: "string" }, lang: { type: "string" },
   "accept-eula": { type: "boolean" }, "auto-restart": { type: "string" }, "start-timeout": { type: "string" }, watchdog: { type: "string" }, motd: { type: "string" },
   "when-empty": { type: "boolean" }, cancel: { type: "boolean" }, "restart-daily": { type: "string" },
-  seed: { type: "string" }, type: { type: "string" }, yes: { type: "boolean" },
+  seed: { type: "string" }, type: { type: "string" }, yes: { type: "boolean" }, name: { type: "string" },
+  update: { type: "boolean" }, "fabric-api": { type: "boolean" },
 };
 
 /** `command` sends the rest of the line exactly as typed. Minecraft commands are full of negative numbers
@@ -3811,7 +4565,7 @@ try {
 const { values: flags, positionals } = parsed;
 const cmd = flags.help ? "help" : positionals[0] || "help";
 /** How many words each command takes after its name; one more is a mistake, not something to ignore. */
-const MAX_ARGS = { menu: 1, init: 1, start: 1, console: 1, stop: 1, restart: 1, status: 1, backup: 1, restore: 1, install: 2, java: 1, update: 1, mods: 2, worlds: 4, gamerules: 4, help: Infinity, command: Infinity };
+const MAX_ARGS = { menu: 1, init: 1, start: 1, console: 1, stop: 1, restart: 1, status: 1, backup: 1, restore: 1, install: 2, java: 1, update: 1, mods: 2, worlds: 4, gamerules: 4, datapacks: 3, icon: 1, ops: 4, modrinth: Infinity, help: Infinity, command: Infinity };
 if (positionals.length - 1 > (MAX_ARGS[cmd] ?? Infinity)) {
   const extra = positionals[MAX_ARGS[cmd] + 1];
   console.error(`Error: unexpected '${extra}' after 'mc-local ${positionals.slice(0, MAX_ARGS[cmd] + 1).join(" ")}'.` +
@@ -3864,6 +4618,25 @@ try {
     case "gamerules":
       await gamerules(dir, positionals[1], positionals[2], positionals[3]);
       break;
+    case "datapacks":
+      await datapacks(dir, positionals[1], positionals[2]);
+      break;
+    case "icon":
+      icon(dir, positionals[1]);
+      break;
+    case "ops":
+      ops(dir, positionals[1], positionals[2], positionals[3]);
+      break;
+    case "modrinth": {
+      const [action, ...rest] = positionals.slice(1);
+      if (action === "search") await modrinthSearch(dir, rest.join(" "), flags);
+      else if (action === "compat") await modrinthCompat(dir, rest[0]);
+      else if (action === "outdated" || action === "update") await modrinthOutdated(dir, flags);
+      else if (action === "install") await modrinthInstall(dir, rest, flags);
+      else if (!action) throw new Error("Usage: mc-local modrinth search <words> | modrinth install <slug> [<slug> …]");
+      else throw new Error(`Unknown modrinth command: ${action}. Use: search <words> or install <slug>`);
+      break;
+    }
     case "backup":
       await backup(dir, { auto: !!flags.auto });
       break;

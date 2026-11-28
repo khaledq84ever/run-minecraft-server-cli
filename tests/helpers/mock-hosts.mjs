@@ -154,6 +154,27 @@ globalThis.fetch = async (input) => {
     if (m[1].endsWith(".sha256.txt")) return new Response(`${hash("sha256", bytes)}  ${m[1].slice(0, -".sha256.txt".length)}\n`);
     return fileResponse(bytes, "java-");
   }
+  if (u.hostname === "maven.quiltmc.org") {
+    if (path.endsWith("/quilt-installer/maven-metadata.xml")) {
+      const xml = "<?xml version=\"1.0\"?>\n<metadata><groupId>org.quiltmc</groupId><artifactId>quilt-installer</artifactId>"
+        + "<versioning><latest>0.15.1</latest><release>0.15.1</release><versions><version>0.15.1</version></versions></versioning></metadata>";
+      return new Response(xml, { status: 200, headers: { "content-type": "application/xml" } });
+    }
+    // The installer jar and its checksum must describe the same bytes, as the real maven does.
+    const installerBytes = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from("quilt-installer")]);
+    if (/\/quilt-installer\/[^/]+\/quilt-installer-[^/]+\.jar\.sha1$/.test(path)) {
+      return new Response(`${hash("sha1", installerBytes)}  quilt-installer.jar\n`);
+    }
+    if (/\/quilt-installer\/[^/]+\/quilt-installer-[^/]+\.jar$/.test(path)) {
+      return fileResponse(installerBytes, "quilt-installer-");
+    }
+  }
+  if (u.hostname === "meta.quiltmc.org") {
+    if (path === "/v3/versions/loader") {
+      return json(empty ? [] : [{ version: "0.31.0-beta.6" }, { version: "0.30.2" }, { version: "0.31.0-beta.5" }, { version: "0.29.0" }]);
+    }
+    if (path === "/v3/versions/game") return json([{ version: LATEST, stable: true }, { version: "1.21.11", stable: true }]);
+  }
   if (u.hostname === "java.invalid") {
     return fileResponse(fault === "java-bad-archive" ? Buffer.from("this is not an archive") : readFileSync(process.env.MOCK_JAVA_TGZ), "java-");
   }

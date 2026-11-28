@@ -19,6 +19,8 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   [7] Settings (RAM, port, backups, sharing, restarts) [8] Get Java [9] Open folder [P] Players (whitelist, ops)
   [G] Game settings (motd, difficulty, gamemode, max players, pvp, view/simulation distance, hardcore, online mode)
   [W] Worlds (list, create [--seed/--type], switch, rename, delete — kept aside, never destroyed)
+  [G] then [0] Game rules (the world's own rules, changed through the running server's console);
+  `mc-local gamerules [set <rule> <value>]` is the command form; status adds the world's seed and spawn point
   [U] Update to the newest (backs up first) [L] Arabic/English [0] Exit; [M] Mods appears only on a
   Fabric/Forge/NeoForge server; [R] Repair settings appears only when
   mc-local.json is broken (the menu shows the problem and stays open; [R] or `mc-local init` keeps what can still be read and copies the old file to mc-local.json.bad-<time>).
@@ -75,17 +77,78 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   Minecraft builds the world at the next start, mc-local never generates one. Names: 1-32 of [A-Za-z0-9_-], so they are
   safe folder names. delete never destroys: the folders move into deleted-<name>-<time>/, it refuses the active world,
   and the CLI needs the typed name (the menu asks for it) or --yes.
+- worlds import <folder|zip> [--name]: importWorld() copies a save folder (copyTree) or unpacks a zip through
+  readZipEntry()/safeZipPath() into .import-<time>, then renames it into place — a failure removes the staging folder.
+  A zip whose entries share one top-level folder is unwrapped. Never overwrites an existing world, never switches to the
+  imported one, refuses while the server runs, refuses any entry that would escape, and requires a level.dat that
+  readNbt() can read.
+- status shows the active world, its size, seed and spawn: worldInfo() reads them from the world's own files with
+  readNbt() (a pure-Node NBT reader; values keep their tag type). Every layout is probed rather than branched on a
+  version number: seed from data/minecraft/world_gen_settings.dat, else Data.WorldGenSettings.seed (1.16-1.21.4), else
+  Data.RandomSeed; spawn from level.dat Data.spawn.pos (IntArray or a list of three), else SpawnX/Y/Z. A missing or
+  damaged file prints neither line — never a guessed seed. A Long stays a BigInt to the screen, so a 64-bit seed is
+  exact (as a double 7565188815313189879 prints …190000, a seed that never existed). readNbt validates every length
+  before allocating, caps depth at 512 and unpacking at 256 MB, and uses null-prototype compounds.
 - backup covers every world folder in the folder (worldFolders()), so a second world is not silently left out; restore
   accepts any safe top-level folder that holds a level.dat in the archive (still refusing server.jar, mods/, .. and
   absolute paths), and its newer-Minecraft check compares the active level-name's level.dat.
-- [P] Players: whitelist on/off (server.properties while stopped, console command while running); add/remove/op/deop
-  only while running; names must be 3-16 of [A-Za-z0-9_] so typed text can't add a second command.
+- gamerules / [G] → [0]: savedGameRules() reads the world's own rules — data/minecraft/game_rules.dat when the world
+  has it (1.21.5+ and 26.x), else level.dat's Data.GameRules — so the list is never hardcoded and a Byte rule reads as
+  true/false while an Int rule reads as a number. Setting one requires the running server (a rule belongs to the world
+  and Minecraft writes it when it saves, so it is never written behind a live server); the value is checked first
+  (true/false/on/off/نعم/لا or a whole number), the name must be a plain rule name, and only then is
+  `gamerule <name> <value>` sent. An unknown rule names close matches. The message says the rule was *sent* — the
+  server's own confirmation appears in its console; mc-local does not claim the server accepted it.
+- [P] Players: whitelist on/off (server.properties while stopped, console command while running); add/remove/op/deop/
+  ban/pardon/ban-ip/pardon-ip only while running; names must be 3-16 of [A-Za-z0-9_] and IPs must parse as IPv4/IPv6
+  (isIp), so typed text can't add a second command. Banned players and IPs are listed from banned-players.json and
+  banned-ips.json (jsonField, because that file stores "ip", not "name"). [P] leaves on an empty line without the pause.
+- ops / [P]: readOps() parses ops.json (a damaged or non-list file is reported and never overwritten). Vanilla /op sets
+  level 4 only, so `mc-local ops set <name> <level 1-4>` edits the entry's level slot with the server stopped, writing
+  temp-file + rename and keeping uuid/name/bypassesPlayerLimit/unknown fields. An unknown player is refused rather than
+  given a made-up uuid — they must be opped by the running server first. [P] op now asks for a level after the console
+  /op and says a level below 4 applies after a restart.
+- datapacks / [W] → [6]: savedDataPacks() reads level.dat Data.DataPacks.Enabled/Disabled (Minecraft's own record), and
+  packFiles() lists world/datapacks (*.zip, or a folder with pack.mcmeta). isPackOn() counts both spellings because
+  Minecraft records a zip as "file/pack.zip" and a folder as "file/pack". Enable/disable need the running server and send
+  `datapack enable|disable "<id>"` (always quoted: one Brigadier argument); a name not in that world is refused before
+  anything is sent. Reading needs no server.
+- icon / [G] → [N]: pngSize() reads the PNG signature and IHDR (bytes 16–24) with no dependency and refuses anything
+  that is not exactly 64×64 (naming the real size) or has no readable header; the file is copied to server-icon.png and
+  refused while the server runs (it reads the icon at start). The roadmap's "tell the user how to resize it" is the
+  message's advice; mc-local never resizes an image itself.
 - [G] Game settings: GAME_SETTINGS (mc-local.mjs) drives one screen for motd, difficulty, gamemode, max-players, pvp,
   view-distance, simulation-distance, hardcore and online-mode. gameValue() checks every answer before anything is
   written (choice, 1-1000, 3-32, on/off, or a motd through motdLine(); a bad one changes nothing and names what is
   allowed). The motd is shown unescaped; Java escapes are written back. While the server runs, only difficulty is live
   (a console command, after the file is written) — the other eight are refused with "Stop the server first", because a
   running server holds them in memory and rewrites server.properties. online-mode off and hardcore on warn first.
+- install fabric / --fabric-api / menu [5]: offerFabricApi() runs after a fabric install only. It detects an existing
+  Fabric API jar in mods/ (/fabric-api/i and .jar), adds it through modrinthInstall only when --fabric-api was given (the
+  menu asks in its own words instead, because the prompt belongs to the parent), and never fails the install when the
+  fetch fails — the server is already in place, so it only warns and says how to add it later.
+- modrinth / [M] → [A]: Modrinth API v2, zero dependencies. modrinthLoader maps fabric/forge/neoforge/paper, and
+  purpur→paper; vanilla is refused (it takes no mods). search facets are [[categories:<loader>],[versions:<mc>]].
+  install resolves newest version for the Minecraft+loader, takes the primary file, and requires a sha512 (download()
+  now verifies sha512 as well as sha256/sha1/md5) — a file without one is refused, never installed unverified. Required
+  dependencies are installed recursively (depth 5, visited set); optional ones are only named. A project whose
+  server_side is "unsupported" is refused: it is client-only and would stop the server from starting. Another version
+  of the same project already in the folder is found from the project's whole version list (never guessed from a name)
+  and moved aside as <file>.disabled, the same convention as `mods off`. Refused while the server runs.
+  tests/helpers/mock-modrinth.mjs stands in for api/cdn.modrinth.com offline (MOCK_MODRINTH_FAULT: corrupt, offline,
+  api-garbage, http500, notfound).
+- modrinth compat / update's mods refusal: modCompat() reads each file's sha512, looks the project up, then asks
+  /project/<id>/version?game_versions=[target]&loaders=[loader]; an empty list is the real "no build yet" signal (verified
+  live: lithium 1.21.1 → ready for 26.3; asked about a version nothing supports → waiting). It never throws: any failure
+  returns { checked: false }, so update() keeps its original message word for word (there is a test for exactly that) and
+  the menu [U] question just loses its extra lines. update() appends, never replaces: ready files (install them first via
+  [M]→[U]) and waiting files (waiting is the safe choice), then the unchanged tail with --force.
+- modrinth outdated / [M] → [U]: read-only check that changes nothing on disk. Each file's sha512 (fileSha512) is looked
+  up with POST /version_files (a hash Modrinth does not know is simply absent → reported as "not on Modrinth", never
+  guessed), then POST /version_files/update with loaders+game_versions gives the newest version per hash; an update is
+  `next.id !== current.id`. --update reuses modrinthInstall (so sha512 checking, dependencies and the .disabled
+  handling live in one place) and needs the server stopped; the check itself is safe while it runs. modrinthApiPost
+  and fetchRetry({init}) send the POSTs with the same plain-word errors as the GETs.
 - mods / [M]: lists mods/ (*.jar = on, *.jar.disabled = off — loaders skip it; checked on a real Fabric 26.3 server
   with Fabric API: 42 mods loaded on, 4 off); off/on renames, remove deletes (the menu asks [y/N] first). A mod is
   picked by its list number or a name that is in mods/, so a typed path can't reach another file. Changes are refused

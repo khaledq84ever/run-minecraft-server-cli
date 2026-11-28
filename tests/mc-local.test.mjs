@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, chmodSync, utimesSync, unlinkSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, chmodSync, utimesSync, unlinkSync, rmSync, statSync, appendFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir, uptime } from "node:os";
 import { join } from "node:path";
@@ -24,6 +24,7 @@ function run(args, { eula = true, ...opts } = {}) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const statSize = (p) => statSync(p).size;
 
 function waitFor(getText, re, ms = 15000) {
   const deadline = Date.now() + ms;
@@ -56,6 +57,13 @@ function fakeJava(dir) {
   writeFileSync(js, `
 if (process.argv.includes("-version")) {
   console.error('openjdk version "' + (process.env.FAKE_JAVA_VERSION || "25.0.1") + '" 2026-10-20');
+  process.exit(0);
+}
+if (process.argv.includes("install") && process.argv.includes("server")) { // the Quilt installer: writes a launch jar
+  console.log("Installing Quilt server launcher");
+  if (process.env.FAKE_QUILT_FAIL) { console.log("There was an error installing"); process.exit(1); }
+  if (process.env.FAKE_QUILT_NO_JAR) { console.log("(pretending to finish without writing the jar)"); process.exit(0); }
+  require("fs").writeFileSync("quilt-server-launch.jar", "launcher");
   process.exit(0);
 }
 if (process.argv.includes("--installServer")) { // a Forge/NeoForge installer: writes FAKE_INSTALL_OUT's argument files
@@ -1915,9 +1923,11 @@ test("menu [5]: the server type can be typed by name; a wrong answer installs no
   }
   await waitFor(() => out, /Choose/);
   out = "";
-  menu.stdin.write("5\nFabric\n\n");
+  // since v1.30.0 a fabric install asks about Fabric API: the version's Enter, then "n".
+  menu.stdin.write("5\nFabric\n\nn\n");
   await waitFor(() => out, /Press Enter to return/, 30000);
   assert.match(out, /Downloading fabric 26\.3/);
+  assert.match(out, /need Fabric API/, "it offers Fabric API");
   menu.stdin.write("\n0\n");
   assert.equal(await exited, 0, out);
   } finally { menu.kill(); } // a failed step must not leave the menu running (it holds the test run open)
@@ -1993,7 +2003,8 @@ test("menu [P]: whitelist and operators — lists, on/off while stopped, add/op/
     await waitFor(() => server.out, /Done \(/);
     for (const [pick, name, sent] of [["1", "Notch", "whitelist add Notch"], ["4", "Jeb_", "op Jeb_"], ["5", "Steve", "deop Steve"], ["2", "Alex", "whitelist remove Alex"]]) {
       out = "";
-      menu.stdin.write(`p\n${pick}\n${name}\n`);
+      // op asks one more question since v1.26.0: the operator level (Enter = 4, what /op gives).
+      menu.stdin.write(`p\n${pick}\n${name}\n${pick === "4" ? "\n" : ""}`);
       await waitFor(() => out, /Press Enter/);
       await waitFor(() => server.out, new RegExp(`got: ${sent}`));
       menu.stdin.write("\n");
@@ -3388,11 +3399,1039 @@ test("menu [G] → [0]: the game rules screen lists the common rules and explain
     await waitFor(() => server.out, /got: gamerule minecraft:random_tick_speed 5/);
     await waitFor(() => out, /GAME RULES/); // the screen is drawn again after the change
     assert.match(out, /random_tick_speed\s+3/, "the saved value is shown until the server saves again");
-    menu.stdin.write("\n\n0\n"); // back to the settings, back to the menu, exit
+    out = "";
+    menu.stdin.write("\n"); // Enter: back from the rules to the game settings
+    await waitFor(() => out, /GAME SETTINGS/);
+    menu.stdin.write("\n"); // Enter: back to the menu
+    await waitFor(() => out, /Press Enter/);
+    menu.stdin.write("\n"); // the pause before the menu is drawn again
+    await waitFor(() => out, /Choose/);
+    out = "";
+    menu.stdin.write("0\n");
     assert.equal(await exited, 0, out);
   } finally {
     menu.kill();
     await run(["stop", "--dir", dir]);
     server.proc.kill();
   }
+});
+
+test("status prints a 64-bit seed exactly — never the rounded number a double would give", async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "world", "data", "minecraft"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), nbtFile([["Data", 10, nbtC([["DataVersion", 3, nbtI(5023)]])]]));
+  const exact = 7565188815313189879n; // above 2^53: as a double this prints …190000
+  writeFileSync(join(dir, "world", "data", "minecraft", "world_gen_settings.dat"),
+    nbtFile([["data", 10, nbtC([["seed", 4, nbtL(exact)]])]]));
+  const r = await run(["status", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, new RegExp(`^Seed:\\s+${exact}$`, "m"), r.out);
+  assert.doesNotMatch(r.out, /7565188815313190000/, "a rounded seed is a seed that never existed");
+});
+
+test("status shows a seed of 0 and a spawn of 0,1,0 — zero is a value, not 'nothing'", async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "world", "data", "minecraft"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), nbtFile([["Data", 10, nbtC([
+    ["DataVersion", 3, nbtI(5023)],
+    ["spawn", 10, nbtC([["pos", 11, nbtIA([0, 1, 0])]])],
+  ])]]));
+  writeFileSync(join(dir, "world", "data", "minecraft", "world_gen_settings.dat"),
+    nbtFile([["data", 10, nbtC([["seed", 4, nbtL(0)]])]]));
+  const r = await run(["status", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /^Seed:\s+0$/m, r.out);
+  assert.match(r.out, /^Spawn:\s+0, 1, 0$/m, r.out);
+});
+
+test("status reads a 1.16–1.21.4 world, where the seed sits in level.dat Data.WorldGenSettings", async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "world"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), nbtFile([["Data", 10, nbtC([
+    ["DataVersion", 3, nbtI(4189)],
+    ["WorldGenSettings", 10, nbtC([["seed", 4, nbtL(1234567890123n)]])],
+    ["SpawnX", 3, nbtI(8)], ["SpawnY", 3, nbtI(72)], ["SpawnZ", 3, nbtI(-8)],
+  ])]]));
+  const r = await run(["status", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /^Seed:\s+1234567890123$/m, r.out);
+  assert.match(r.out, /^Spawn:\s+8, 72, -8$/m, r.out);
+});
+
+test("a crafted or damaged world file cannot hang status or blow up memory", async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "world", "data", "minecraft"), { recursive: true });
+  // A file that claims a list of 2 billion values but holds none: the reader must refuse, not allocate.
+  const liar = Buffer.concat([
+    Buffer.from([10]), nbtStr(""),
+    Buffer.from([10]), nbtStr("data"),
+    Buffer.from([9, 0, 1, 120, 3]), nbtI(0x7fffffff), // list of Ints named x, claiming 2147483647 entries
+    Buffer.from([0]), Buffer.from([0]),
+  ]);
+  writeFileSync(join(dir, "world", "data", "minecraft", "world_gen_settings.dat"), liar);
+  // And a file nested far deeper than any real one.
+  const deep = Buffer.concat([Buffer.from([10]), nbtStr(""),
+    ...Array.from({ length: 2000 }, () => Buffer.concat([Buffer.from([10]), nbtStr("n")])), Buffer.from([0])]);
+  writeFileSync(join(dir, "world", "level.dat"), deep);
+  const started = Date.now();
+  const r = await run(["status", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.ok(Date.now() - started < 15000, "status finished promptly");
+  assert.doesNotMatch(r.out, /^Seed:/m);
+  assert.doesNotMatch(r.out, /^Spawn:/m);
+});
+
+// ---------------------------------------------------------------- importing a world (roadmap item 26)
+
+test("worlds import: a save folder is copied in as a new world, and the active world is left alone", async () => {
+  const { dir } = await fakeServer();
+  makeWorld(dir, "world", "mine");
+  const save = join(tmp(), "My Singleplayer World"); // as .minecraft/saves names it: spaces, capitals
+  mkdirSync(join(save, "region"), { recursive: true });
+  writeFileSync(join(save, "level.dat"), nbtLevelDat({ seed: 77, spawn: [1, 2, 3] }));
+  writeFileSync(join(save, "region", "r.0.0.mca"), Buffer.alloc(2048));
+
+  const r = await run(["worlds", "import", save, "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Imported .*singleplayer.*world/i, r.out);
+  const imported = readdirSync(dir).find((f) => /^My_Singleplayer_World$/i.test(f) || /singleplayer/i.test(f));
+  assert.ok(imported, readdirSync(dir).join(", "));
+  assert.equal(readFileSync(join(dir, imported, "level.dat"), "utf-8") === "", false);
+  assert.equal(statSize(join(dir, imported, "region", "r.0.0.mca")), 2048);
+  // the world being played was not touched, and nothing was switched
+  assert.equal(readFileSync(join(dir, "world", "level.dat"), "utf-8"), "mine");
+  // A fresh server.properties has no level-name line (the game's default is world): importing must not add one.
+  assert.doesNotMatch(readFileSync(join(dir, "server.properties"), "utf-8"), /^level-name=/m);
+  assert.match(r.out, /worlds use /, "it says how to play the imported world");
+});
+
+test("worlds import: a zip is read, including one that wraps the world in a single folder; zip-slip is refused", async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "world"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), "mine");
+  const zip = join(tmp(), "world.zip");
+  const levelDat = nbtFile([["Data", 10, nbtC([["DataVersion", 3, nbtI(5023)]])]]);
+  writeFileSync(zip, makeZip({ "bundle/level.dat": levelDat, "bundle/region/r.0.0.mca": "x".repeat(64) }));
+  const r = await run(["worlds", "import", zip, "--name", "fromzip", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(readFileSync(join(dir, "fromzip", "level.dat")), levelDat);
+  assert.equal(statSize(join(dir, "fromzip", "region", "r.0.0.mca")), 64);
+
+  for (const evil of ["../escape/level.dat", "/abs/level.dat", "a/../../evil/level.dat", "C:/evil/level.dat"]) {
+    const bad = join(tmp(), "bad.zip");
+    writeFileSync(bad, makeZip({ "level.dat": levelDat, [evil]: "pwned" }));
+    const b = await run(["worlds", "import", bad, "--name", "evilworld", "--dir", dir]);
+    assert.equal(b.code, 1, evil);
+    assert.match(b.err, /refus|escape|not a world|outside/i, evil);
+    assert.equal(existsSync(join(dir, "evilworld")), false, evil);
+    assert.equal(existsSync(join(dir, "..", "escape")), false, evil);
+  }
+});
+
+test("worlds import: refuses to overwrite a world, a folder with no level.dat, a running server, and cleans up after a failure", async () => {
+  const { dir } = await fakeServer();
+  makeWorld(dir, "world");
+  makeWorld(dir, "taken", "theirs");
+  const save = join(tmp(), "save");
+  mkdirSync(save, { recursive: true });
+  writeFileSync(join(save, "level.dat"), nbtFile([["Data", 10, nbtC([["DataVersion", 3, nbtI(5023)]])]]));
+
+  const clash = await run(["worlds", "import", save, "--name", "taken", "--dir", dir]);
+  assert.equal(clash.code, 1);
+  assert.match(clash.err, /already exists/i);
+  assert.equal(readFileSync(join(dir, "taken", "level.dat"), "utf-8"), "theirs", "the existing world is untouched");
+
+  const notWorld = join(tmp(), "notaworld");
+  mkdirSync(join(notWorld, "stuff"), { recursive: true });
+  const r = await run(["worlds", "import", notWorld, "--name", "nope", "--dir", dir]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /level\.dat/i);
+  assert.equal(existsSync(join(dir, "nope")), false);
+  assert.equal(readdirSync(dir).some((f) => f.startsWith(".import-")), false, "no staging folder is left behind");
+
+  const s = startBg(["start", "--dir", dir]);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    const running = await run(["worlds", "import", save, "--name", "later", "--dir", dir]);
+    assert.equal(running.code, 1);
+    assert.match(running.err, /Stop the server first/);
+  } finally {
+    await run(["stop", "--dir", dir]);
+    s.proc.kill();
+  }
+});
+
+test("menu [W] → [5]: imports a world from a folder and stops overwriting anything", async () => {
+  const { dir } = await fakeServer();
+  makeWorld(dir, "world");
+  const save = join(tmp(), "Imported Save");
+  mkdirSync(join(save), { recursive: true });
+  writeFileSync(join(save, "level.dat"), nbtLevelDat({ seed: 5, spawn: [2, 64, 2] }));
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /\[W\] Worlds/);
+    out = "";
+    menu.stdin.write(`w\n5\n${save}\n\n`); // [5], the folder, Enter = name from the file name
+    await waitFor(() => out, /Imported .*Imported_Save/i);
+    assert.ok(existsSync(join(dir, "Imported_Save", "level.dat")), readdirSync(dir).join(", "));
+    // importing the same one again is refused, and the screen stays up
+    out = "";
+    menu.stdin.write(`5\n${save}\n\n`);
+    await waitFor(() => out, /already exists/i);
+    assert.match(readFileSync(join(dir, "world", "level.dat"), "utf-8"), /./, "the active world is untouched");
+    out = "";
+    menu.stdin.write("\n\n0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
+});
+
+// ---------------------------------------------------------------- bans (roadmap item 29)
+
+test("menu [P]: shows bans, bans and pardons players and IPs through the console", async () => {
+  const { dir } = await fakeServer();
+  writeFileSync(join(dir, "banned-players.json"), JSON.stringify([{ uuid: "u3", name: "Griefer", reason: "x" }]));
+  writeFileSync(join(dir, "banned-ips.json"), JSON.stringify([{ ip: "10.1.2.3", reason: "y" }]));
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  const server = startBg(["start", "--dir", dir]);
+  /** Opens [P], answers it, then walks back through the pause to the main menu's own prompt ("Choose 0-9"). */
+  const step = async (keys, expect) => {
+    out = "";
+    menu.stdin.write(`p\n${keys}`);
+    await waitFor(() => out + server.out, expect); // the command's echo comes from the server, the rest from the menu
+    await waitFor(() => out, /Press Enter/);
+    menu.stdin.write("\n"); // leave the pause
+    await waitFor(() => out, /Choose 0-9/);
+  };
+  try {
+    await waitFor(() => out, /\[P\] Players/);
+    await waitFor(() => server.out, /Done \(/);
+    out = "";
+    menu.stdin.write("p\n");
+    await waitFor(() => out, /Choose: /); // the [P] screen's own prompt: an empty line leaves it
+    assert.match(out, /Banned\s*:\s*Griefer/, out);
+    assert.match(out, /Banned IPs?\s*:\s*10\.1\.2\.3/, out);
+    assert.match(out, /\[6\] Ban a player/, out);
+    menu.stdin.write("\n"); // leave [P] without changing anything
+    await waitFor(() => out, /Choose 0-9/);
+
+    await step("6\nNotch\n", /got: ban Notch/);
+    await step("7\nGriefer\n", /got: pardon Griefer/);
+    await step("8\n10.1.2.3\n", /got: ban-ip 10\.1\.2\.3/);
+    await step("9\n10.1.2.3\n", /got: pardon-ip 10\.1\.2\.3/);
+    await step("6\nbad name\n", /not a Minecraft player name/);
+    await step("8\nnot-an-ip\n", /not an IP address/);
+    assert.doesNotMatch(server.out, /got: ban bad/);
+    assert.doesNotMatch(server.out, /got: ban-ip not-an-ip/);
+
+    out = "";
+    menu.stdin.write("0\n");
+    assert.equal(await exited, 0, out);
+  } finally {
+    menu.kill();
+    await run(["stop", "--dir", dir]);
+    server.proc.kill();
+  }
+});
+
+// ---------------------------------------------------------------- datapacks (roadmap item 31)
+
+/** A world whose level.dat records which packs are on and off, as Minecraft writes it. */
+function withDataPacks(dir, { enabled = ["vanilla"], disabled = [] } = {}) {
+  mkdirSync(join(dir, "world"), { recursive: true });
+  // A TAG_List's payload is [element type][count][values]; nbtC already writes the list's own tag type.
+  const packList = (xs) => Buffer.concat([Buffer.from([8]), nbtI(xs.length), ...xs.map((x) => nbtStr(x))]);
+  writeFileSync(join(dir, "world", "level.dat"), nbtFile([["Data", 10, nbtC([
+    ["DataVersion", 3, nbtI(5023)],
+    ["DataPacks", 10, nbtC([
+      ["Enabled", 9, packList(enabled)],
+      ["Disabled", 9, packList(disabled)],
+    ])],
+  ])]]));
+}
+
+test("datapacks: lists the packs in the world's datapacks folder and which are on, read from the save", async () => {
+  const { dir } = await fakeServer();
+  withDataPacks(dir, { enabled: ["vanilla", "file/mypack.zip"], disabled: ["file/oldpack"] });
+  mkdirSync(join(dir, "world", "datapacks", "folderpack"), { recursive: true });
+  writeFileSync(join(dir, "world", "datapacks", "folderpack", "pack.mcmeta"), "{}");
+  writeFileSync(join(dir, "world", "datapacks", "mypack.zip"), "zipbytes");
+  writeFileSync(join(dir, "world", "datapacks", "oldpack.zip"), "zipbytes");
+  const r = await run(["datapacks", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /mypack\.zip.*\bon\b/, r.out);
+  assert.match(r.out, /oldpack\.zip.*\boff\b/, r.out);
+  assert.match(r.out, /folderpack\s+\boff\b|folderpack.*not in the world yet/i, r.out);
+  assert.match(r.out, /vanilla/, "built-in packs are shown too");
+});
+
+test("datapacks enable/disable: refused while stopped, sent to the running server while running", async () => {
+  const { dir } = await fakeServer();
+  withDataPacks(dir, { enabled: ["vanilla"], disabled: ["file/oldpack"] });
+  mkdirSync(join(dir, "world", "datapacks"), { recursive: true });
+  writeFileSync(join(dir, "world", "datapacks", "mypack.zip"), "zipbytes");
+  writeFileSync(join(dir, "world", "datapacks", "oldpack.zip"), "zipbytes");
+
+  const stopped = await run(["datapacks", "enable", "mypack", "--dir", dir]);
+  assert.equal(stopped.code, 1);
+  assert.match(stopped.err, /Start the server first/);
+
+  const s = startBg(["start", "--dir", dir]);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    const unknown = await run(["datapacks", "enable", "nosuchpack", "--dir", dir]);
+    assert.equal(unknown.code, 1);
+    assert.match(unknown.err, /no datapack called nosuchpack/i);
+    assert.match(unknown.err, /mypack/, "it lists the packs that are there");
+    assert.doesNotMatch(s.out, /got: datapack enable .*nosuchpack/);
+
+    const bad = await run(["datapacks", "enable", "my pack; stop", "--dir", dir]);
+    assert.equal(bad.code, 1, "a name that is not a pack name is never sent");
+
+    const on = await run(["datapacks", "enable", "mypack", "--dir", dir]);
+    assert.equal(on.code, 0, on.err);
+    await waitFor(() => s.out, /got: datapack enable "file\/mypack\.zip"/);
+    const off = await run(["datapacks", "disable", "oldpack", "--dir", dir]);
+    assert.equal(off.code, 0, off.err);
+    await waitFor(() => s.out, /got: datapack disable "file\/oldpack\.zip"/);
+    // The built-in vanilla pack is named without the file/ prefix.
+    const van = await run(["datapacks", "disable", "vanilla", "--dir", dir]);
+    assert.equal(van.code, 0, van.err);
+    await waitFor(() => s.out, /got: datapack disable "vanilla"/); // quoted like every pack name: one argument
+  } finally {
+    await run(["stop", "--dir", dir]);
+    s.proc.kill();
+  }
+});
+
+test("datapacks: a world that has never saved its packs says so instead of guessing", async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "world", "datapacks"), { recursive: true });
+  writeFileSync(join(dir, "world", "datapacks", "mypack.zip"), "x");
+  const r = await run(["datapacks", "--dir", dir]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /no datapacks recorded yet|start the server once/i);
+});
+
+test("menu [W] → [6]: lists datapacks and turns one on through the running server", async () => {
+  const { dir } = await fakeServer();
+  withDataPacks(dir, { enabled: ["vanilla"], disabled: ["file/oldpack"] });
+  mkdirSync(join(dir, "world", "datapacks"), { recursive: true });
+  writeFileSync(join(dir, "world", "datapacks", "mypack.zip"), "z");
+  writeFileSync(join(dir, "world", "datapacks", "oldpack.zip"), "z");
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  const server = startBg(["start", "--dir", dir]);
+  try {
+    await waitFor(() => out, /\[W\] Worlds/);
+    await waitFor(() => server.out, /Done \(/);
+    out = "";
+    menu.stdin.write("w\n6\n");
+    await waitFor(() => out, /DATAPACKS/);
+    assert.match(out, /oldpack\.zip\s+off/, out);
+    assert.match(out, /Built-in:.*vanilla/, out);
+    out = "";
+    menu.stdin.write("1\n1\n"); // first pack (mypack), action 1 = turn it on
+    await waitFor(() => out + server.out, /got: datapack enable "file\/mypack\.zip"/, 5000);
+    await waitFor(() => out, /Datapack turned on: mypack\.zip/); // the command ran, and the screen is drawn again
+    assert.match(out, /mypack\.zip\s+off/, "the saved state is shown until the server saves the world");
+    out = "";
+    menu.stdin.write("\n"); // back to the worlds screen
+    await waitFor(() => out, /WORLDS/);
+    menu.stdin.write("\n"); // back to the main menu
+    await waitFor(() => out, /Press Enter/);
+    menu.stdin.write("\n"); // leave the pause
+    await waitFor(() => out, /Choose 0-9/);
+    out = "";
+    menu.stdin.write("0\n");
+    assert.equal(await exited, 0, out);
+  } finally {
+    menu.kill();
+    await run(["stop", "--dir", dir]);
+    server.proc.kill();
+  }
+});
+
+// ---------------------------------------------------------------- server icon (roadmap item 32)
+
+/** A real PNG header: signature, IHDR with the given size, then a minimal IEND. Only the header is inspected. */
+function pngBytes(width, height) {
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(25);
+  ihdr.writeUInt32BE(13, 0); ihdr.write("IHDR", 4, "latin1");
+  ihdr.writeUInt32BE(width, 8); ihdr.writeUInt32BE(height, 12);
+  ihdr[16] = 8; ihdr[17] = 6; // 8-bit RGBA
+  const crc = Buffer.alloc(4);
+  const iend = Buffer.concat([Buffer.alloc(4), Buffer.from("IEND", "latin1"), crc]);
+  return Buffer.concat([sig, ihdr, iend]);
+}
+
+test("icon: a 64×64 PNG is copied to server-icon.png; a wrong size or a non-PNG is refused in words", async () => {
+  const { dir } = await fakeServer();
+  const ok = join(tmp(), "icon.png");
+  writeFileSync(ok, pngBytes(64, 64));
+  const good = await run(["icon", ok, "--dir", dir]);
+  assert.equal(good.code, 0, good.err);
+  assert.deepEqual(readFileSync(join(dir, "server-icon.png")), pngBytes(64, 64));
+  assert.match(good.out, /64.64|64×64/);
+
+  const big = join(tmp(), "big.png");
+  writeFileSync(big, pngBytes(128, 128));
+  const bad = await run(["icon", big, "--dir", dir]);
+  assert.equal(bad.code, 1);
+  assert.match(bad.err, /64.64/);
+  assert.match(bad.err, /128.128/, "it says what size the file actually is");
+  assert.deepEqual(readFileSync(join(dir, "server-icon.png")), pngBytes(64, 64), "a refused icon changes nothing");
+
+  const notPng = join(tmp(), "icon.jpg");
+  writeFileSync(notPng, Buffer.from("definitely not a png"));
+  const nope = await run(["icon", notPng, "--dir", dir]);
+  assert.equal(nope.code, 1);
+  assert.match(nope.err, /not a PNG/i);
+
+  const missing = await run(["icon", join(tmp(), "nope.png"), "--dir", dir]);
+  assert.equal(missing.code, 1);
+  assert.match(missing.err, /not found/i);
+});
+
+test("icon: refused while the server runs, and a cut-off PNG header is not trusted", async () => {
+  const { dir } = await fakeServer();
+  const cut = join(tmp(), "cut.png");
+  writeFileSync(cut, pngBytes(64, 64).subarray(0, 20)); // signature and part of IHDR only
+  const r = await run(["icon", cut, "--dir", dir]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /not a PNG|damaged|too short/i);
+
+  const ok = join(tmp(), "good.png");
+  writeFileSync(ok, pngBytes(64, 64));
+  const s = startBg(["start", "--dir", dir]);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    const running = await run(["icon", ok, "--dir", dir]);
+    assert.equal(running.code, 1);
+    assert.match(running.err, /Stop the server first/);
+  } finally {
+    await run(["stop", "--dir", dir]);
+    s.proc.kill();
+  }
+});
+
+test("menu [G] → [N]: sets the server icon from a 64×64 PNG, and reports a wrong size", async () => {
+  const { dir } = await fakeServer();
+  const ok = join(tmp(), "icon.png");
+  writeFileSync(ok, pngBytes(64, 64));
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /\[G\] Game settings/);
+    out = "";
+    menu.stdin.write(`g\nn\n${ok}\n`);
+    await waitFor(() => out, /Server icon set/);
+    assert.deepEqual(readFileSync(join(dir, "server-icon.png")), pngBytes(64, 64));
+    out = "";
+    const big = join(tmp(), "big2.png");
+    writeFileSync(big, pngBytes(32, 32));
+    menu.stdin.write(`n\n${big}\n`); // still on the settings screen
+    await waitFor(() => out, /32×32/);
+    assert.deepEqual(readFileSync(join(dir, "server-icon.png")), pngBytes(64, 64), "a refused icon changes nothing");
+    out = "";
+    menu.stdin.write("\n"); // back to the menu
+    await waitFor(() => out, /Press Enter/);
+    menu.stdin.write("\n");
+    await waitFor(() => out, /Choose 0-9/);
+    out = "";
+    menu.stdin.write("0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
+});
+
+// ---------------------------------------------------------------- ops levels (roadmap item 30)
+
+/** ops.json as Minecraft writes it. The level lives here, not in a command: vanilla /op always sets 4. */
+const writeOps = (dir, ops) => writeFileSync(join(dir, "ops.json"), JSON.stringify(ops, null, 2));
+
+test("ops: lists operators with their level, and sets a level while the server is stopped", async () => {
+  const { dir } = await fakeServer();
+  writeOps(dir, [
+    { uuid: "1111", name: "Steve", level: 4, bypassesPlayerLimit: false },
+    { uuid: "2222", name: "Alex", level: 2, bypassesPlayerLimit: true },
+  ]);
+  const list = await run(["ops", "--dir", dir]);
+  assert.equal(list.code, 0, list.err);
+  assert.match(list.out, /Steve\s+4/, list.out);
+  assert.match(list.out, /Alex\s+2/, list.out);
+
+  const r = await run(["ops", "set", "Steve", "3", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  const after = JSON.parse(readFileSync(join(dir, "ops.json"), "utf-8"));
+  assert.equal(after.find((o) => o.name === "Steve").level, 3);
+  assert.equal(after.find((o) => o.name === "Steve").uuid, "1111", "the uuid is kept");
+  assert.equal(after.find((o) => o.name === "Alex"), undefined === undefined ? after.find((o) => o.name === "Alex") : null, "other entries stay");
+  assert.equal(after.find((o) => o.name === "Alex").level, 2, "the other operator is untouched");
+});
+
+test("ops set: a bad level or an unknown player is refused and changes nothing; a running server is refused", async () => {
+  const { dir } = await fakeServer();
+  writeOps(dir, [{ uuid: "1111", name: "Steve", level: 4, bypassesPlayerLimit: false }]);
+  const before = readFileSync(join(dir, "ops.json"), "utf-8");
+  for (const [name, level] of [["Steve", "0"], ["Steve", "5"], ["Steve", "two"], ["Steve", ""]]) {
+    const r = await run(["ops", "set", name, level, "--dir", dir]);
+    assert.equal(r.code, 1, `${name} ${level}`);
+  }
+  assert.equal(readFileSync(join(dir, "ops.json"), "utf-8"), before, "nothing was written");
+
+  const unknown = await run(["ops", "set", "NotAnOp", "3", "--dir", dir]);
+  assert.equal(unknown.code, 1);
+  assert.match(unknown.err, /not an operator/i);
+  assert.match(unknown.err, /\[P\]|op /, "it says how to make them one");
+
+  const badName = await run(["ops", "set", "bad name; stop", "3", "--dir", dir]);
+  assert.equal(badName.code, 1);
+
+  const s = startBg(["start", "--dir", dir]);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    const running = await run(["ops", "set", "Steve", "2", "--dir", dir]);
+    assert.equal(running.code, 1);
+    assert.match(running.err, /Stop the server first/);
+  } finally {
+    await run(["stop", "--dir", dir]);
+    s.proc.kill();
+  }
+});
+
+test("ops: a damaged ops.json is reported in words, and never overwritten", async () => {
+  const { dir } = await fakeServer();
+  writeFileSync(join(dir, "ops.json"), '[{"uuid":"1111","name":"Steve",');
+  const before = readFileSync(join(dir, "ops.json"), "utf-8");
+  const list = await run(["ops", "--dir", dir]);
+  assert.equal(list.code, 1);
+  assert.match(list.err, /ops\.json/i);
+  const set = await run(["ops", "set", "Steve", "3", "--dir", dir]);
+  assert.equal(set.code, 1);
+  assert.equal(readFileSync(join(dir, "ops.json"), "utf-8"), before, "a damaged file is left exactly as it was");
+});
+
+test("menu [P] → op asks for a level, applies it through the console, and says what will happen at restart", async () => {
+  const { dir } = await fakeServer();
+  writeOps(dir, [{ uuid: "1111", name: "Steve", level: 4, bypassesPlayerLimit: false }]);
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  const server = startBg(["start", "--dir", dir]);
+  try {
+    await waitFor(() => out, /\[P\] Players/);
+    await waitFor(() => server.out, /Done \(/);
+    out = "";
+    menu.stdin.write("p\n4\nJeb_\n4\n"); // op Jeb_ with level 4
+    await waitFor(() => out + server.out, /got: op Jeb_/);
+    await waitFor(() => out, /Press Enter/);
+    menu.stdin.write("\n");
+    await waitFor(() => out, /Choose 0-9/);
+    out = "";
+    menu.stdin.write("p\n4\nSteve\n2\n"); // now lower Steve to 2
+    await waitFor(() => out + server.out, /level 2|restart/i);
+    await waitFor(() => out, /Press Enter/);
+    menu.stdin.write("\n");
+    await waitFor(() => out, /Choose 0-9/);
+    out = "";
+    menu.stdin.write("0\n");
+    assert.equal(await exited, 0, out);
+  } finally {
+    menu.kill();
+    await run(["stop", "--dir", dir]);
+    server.proc.kill();
+  }
+});
+
+// ---------------------------------------------------------------- Modrinth (roadmap item 33)
+
+const MR = fileURLToPath(new URL("./helpers/mock-modrinth.mjs", import.meta.url));
+/** Runs mc-local with api.modrinth.com and cdn.modrinth.com replaced by the stand-in (no real network). */
+const mrRun = (args, env = {}, opts = {}) =>
+  run(args, { ...opts, env: { ...process.env, NODE_OPTIONS: `--import=${pathToFileURL(MR).href}`, MC_LOCAL_RETRY_MS: "5", ...env } });
+const mrServer = async (type = "fabric") => {
+  const { dir } = await fakeServer();
+  const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ ...cfg, type }));
+  return dir;
+};
+const mrBytes = (name) => { const b = Buffer.alloc(4096, `${name};`); b.set([0x50, 0x4b, 0x03, 0x04]); return b; };
+
+test("modrinth search: finds mods for this server's Minecraft and loader, and says what it filtered on", async () => {
+  const dir = await mrServer("fabric");
+  const r = await mrRun(["modrinth", "search", "test", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /testmod/i, r.out);
+  assert.match(r.out, /26\.3/, "it names the Minecraft version it searched for");
+  assert.match(r.out, /fabric/, "and the loader");
+  assert.match(r.out, /install/i, "it says how to install what it found");
+});
+
+test("modrinth install: puts the jar in mods/, checks sha512, and brings required dependencies only", async () => {
+  const dir = await mrServer("fabric");
+  const r = await mrRun(["modrinth", "install", "testmod", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  const mods = readdirSync(join(dir, "mods")).sort();
+  assert.deepEqual(mods, ["testlib-1.0.jar", "testmod-2.0.jar"], mods.join(", "));
+  assert.deepEqual(readFileSync(join(dir, "mods", "testmod-2.0.jar")), mrBytes("testmod-2.0.jar"));
+  assert.match(r.out, /testlib/i, "it says which dependency it added");
+  assert.match(r.out, /testmod-2\.0/, "it installed the newest version for this Minecraft");
+  assert.doesNotMatch(r.out, /testmod-1\.0/, "not an older one");
+});
+
+test("modrinth install: an optional dependency is not added", async () => {
+  const dir = await mrServer("fabric");
+  const r = await mrRun(["modrinth", "install", "optdep", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(readdirSync(join(dir, "mods")), ["optdep-1.0.jar"]);
+});
+
+test("modrinth install: a client-only mod is refused — it would stop the server from starting", async () => {
+  const dir = await mrServer("fabric");
+  const r = await mrRun(["modrinth", "install", "clientonly", "--dir", dir]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /client/i);
+  assert.match(r.err, /server/i);
+  assert.equal(existsSync(join(dir, "mods", "clientonly-1.0.jar")), false);
+});
+
+test("modrinth install: a file that fails its sha512 is thrown away, not installed", async () => {
+  const dir = await mrServer("fabric");
+  const r = await mrRun(["modrinth", "install", "testmod", "--dir", dir], { MOCK_MODRINTH_FAULT: "corrupt" });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /sha512|verification|check/i);
+  assert.equal(existsSync(join(dir, "mods", "testmod-2.0.jar")), false, "a corrupt file is never kept");
+  assert.equal(existsSync(join(dir, "mods", "testlib-1.0.jar")), false, "and its dependency is not fetched either");
+});
+
+test("modrinth: no connection, a broken API answer and an unknown project all give plain words", async () => {
+  const dir = await mrServer("fabric");
+  const off = await mrRun(["modrinth", "search", "test", "--dir", dir], { MOCK_MODRINTH_FAULT: "offline" });
+  assert.equal(off.code, 1);
+  assert.match(off.err, /internet|connection|not answering/i);
+
+  const junk = await mrRun(["modrinth", "search", "test", "--dir", dir], { MOCK_MODRINTH_FAULT: "api-garbage" });
+  assert.equal(junk.code, 1);
+  assert.match(junk.err, /modrinth|answer|JSON|unexpected|unusual/i);
+
+  const missing = await mrRun(["modrinth", "install", "nope", "--dir", dir], { MOCK_MODRINTH_FAULT: "notfound" });
+  assert.equal(missing.code, 1);
+  assert.match(missing.err, /no Modrinth project|not found/i);
+  assert.doesNotMatch(missing.err, /undefined|NaN|\[object/);
+});
+
+test("modrinth install: plugins go to plugins/ for Paper, and vanilla has nothing to install into", async () => {
+  const paper = await mrServer("paper");
+  const r = await mrRun(["modrinth", "install", "paperplugin", "--dir", paper]);
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(readdirSync(join(paper, "plugins")), ["paperplugin-1.0.jar"]);
+
+  const vanilla = await mrServer("vanilla");
+  const v = await mrRun(["modrinth", "install", "testmod", "--dir", vanilla]);
+  assert.equal(v.code, 1);
+  assert.match(v.err, /vanilla/i);
+});
+
+test("modrinth install: already installed says so; another version of the same mod is refused, not doubled", async () => {
+  const dir = await mrServer("fabric");
+  assert.equal((await mrRun(["modrinth", "install", "testmod", "--dir", dir])).code, 0);
+  const again = await mrRun(["modrinth", "install", "testmod", "--dir", dir]);
+  assert.equal(again.code, 0, again.err);
+  assert.match(again.out, /already/i);
+  assert.deepEqual(readdirSync(join(dir, "mods")).sort(), ["testlib-1.0.jar", "testmod-2.0.jar"], "nothing downloaded twice");
+
+  // Two versions of one mod in mods/ stops a modded server: the old one is moved aside (as `mods off` does —
+  // loaders skip .disabled) and never deleted, so the player can go back to it.
+  rmSync(join(dir, "mods", "testmod-2.0.jar"));
+  writeFileSync(join(dir, "mods", "testmod-1.0.jar"), mrBytes("testmod-1.0.jar"));
+  const clash = await mrRun(["modrinth", "install", "testmod", "--dir", dir]);
+  assert.equal(clash.code, 0, clash.err);
+  const active = readdirSync(join(dir, "mods")).filter((f) => f.endsWith(".jar")).sort();
+  assert.deepEqual(active, ["testlib-1.0.jar", "testmod-2.0.jar"], "only one version of the mod is loaded");
+  assert.ok(existsSync(join(dir, "mods", "testmod-1.0.jar.disabled")), "the old version is kept aside, not deleted");
+  assert.match(clash.out, /testmod-1\.0\.jar/, "it names the file it moved aside");
+});
+
+test("modrinth: refused while the server runs, for every action that writes", async () => {
+  const dir = await mrServer("fabric");
+  mkdirSync(join(dir, "mods"), { recursive: true });
+  const s = startBg(["start", "--dir", dir]);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    const r = await mrRun(["modrinth", "install", "testmod", "--dir", dir]);
+    assert.equal(r.code, 1);
+    assert.match(r.err, /Stop the server first/);
+  } finally {
+    await run(["stop", "--dir", dir]);
+    s.proc.kill();
+  }
+});
+
+test("menu [M] → [A]: searches Modrinth and installs what is chosen, even when mods/ starts empty", async () => {
+  const dir = await mrServer("fabric"); // a fabric server on 26.3, so [M] is offered
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, NODE_OPTIONS: `--import=${pathToFileURL(MR).href}`, MC_LOCAL_RETRY_MS: "5" },
+  });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /\[M\] Mods/);
+    out = "";
+    menu.stdin.write("m\n"); // no mods yet: the screen still offers [A]
+    await waitFor(() => out, /\[A\] Add a mod from Modrinth/);
+    out = "";
+    menu.stdin.write("a\ntest\n"); // [A], then the search words
+    await waitFor(() => out, /testmod/, 12000);
+    out = "";
+    menu.stdin.write("testmod\n"); // install the one chosen from the list
+    await waitFor(() => out, /Done\. Start the server/, 20000); // the whole install, dependencies included
+    assert.ok(existsSync(join(dir, "mods", "testmod-2.0.jar")), readdirSync(join(dir, "mods")).join(", "));
+    assert.ok(existsSync(join(dir, "mods", "testlib-1.0.jar")), "its required dependency came with it");
+    out = "";
+    menu.stdin.write("\n"); // the pause after the mods screen
+    await waitFor(() => out, /Choose 0-9/);
+    out = "";
+    menu.stdin.write("0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
+});
+
+// ---------------------------------------------------------------- mod update check (roadmap item 35)
+
+/** mods/ holding the older testmod plus a file Modrinth has never seen (a hand-added jar). */
+const modsWithOld = (dir) => {
+  mkdirSync(join(dir, "mods"), { recursive: true });
+  writeFileSync(join(dir, "mods", "testmod-1.0.jar"), mrBytes("testmod-1.0.jar"));
+  writeFileSync(join(dir, "mods", "handmade.jar"), Buffer.from("not from modrinth"));
+};
+
+test("modrinth outdated: compares each file's sha512 with Modrinth and names what has an update", async () => {
+  const dir = await mrServer("fabric");
+  modsWithOld(dir);
+  const r = await mrRun(["modrinth", "outdated", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /testmod-1\.0\.jar/, r.out);
+  assert.match(r.out, /testmod-2\.0|2\.0/, "it says which newer version is there");
+  assert.match(r.out, /handmade\.jar.*(not on Modrinth|unknown)/i, "a jar nobody knows is named as such, not guessed at");
+  assert.equal(readFileSync(join(dir, "mods", "testmod-1.0.jar"), "utf-8").length > 0, true, "checking changes nothing on disk");
+});
+
+test("modrinth update: installs the newer file only after --update, and keeps the old one aside", async () => {
+  const dir = await mrServer("fabric");
+  modsWithOld(dir);
+  const r = await mrRun(["modrinth", "outdated", "--update", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  const active = readdirSync(join(dir, "mods")).filter((f) => f.endsWith(".jar")).sort();
+  assert.ok(active.includes("testmod-2.0.jar"), active.join(", "));
+  assert.ok(!active.includes("testmod-1.0.jar"), "the old version is no longer loaded");
+  assert.ok(existsSync(join(dir, "mods", "testmod-1.0.jar.disabled")), "kept aside, never deleted");
+  assert.ok(existsSync(join(dir, "mods", "handmade.jar")), "a jar Modrinth does not know is left exactly alone");
+  assert.ok(existsSync(join(dir, "mods", "testlib-1.0.jar")), "a required dependency came with the new version");
+});
+
+test("modrinth outdated: everything up to date says so plainly", async () => {
+  const dir = await mrServer("fabric");
+  mkdirSync(join(dir, "mods"), { recursive: true });
+  writeFileSync(join(dir, "mods", "testmod-2.0.jar"), mrBytes("testmod-2.0.jar"));
+  const r = await mrRun(["modrinth", "outdated", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /up to date|nothing to update/i, r.out);
+});
+
+test("modrinth outdated: no jars, no connection, and a stopped-vs-running server are all handled", async () => {
+  const empty = await mrServer("fabric");
+  const none = await mrRun(["modrinth", "outdated", "--dir", empty]);
+  assert.equal(none.code, 0, none.err);
+  assert.match(none.out, /no .*jars|nothing to check/i);
+
+  const dir = await mrServer("fabric");
+  modsWithOld(dir);
+  const off = await mrRun(["modrinth", "outdated", "--dir", dir], { MOCK_MODRINTH_FAULT: "offline" });
+  assert.equal(off.code, 1);
+  assert.match(off.err, /Modrinth could not be reached/i);
+
+  // Checking is read-only, so it is fine while the server runs; installing is not.
+  const s = startBg(["start", "--dir", dir]);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    const check = await mrRun(["modrinth", "outdated", "--dir", dir]);
+    assert.equal(check.code, 0, check.err);
+    const write = await mrRun(["modrinth", "outdated", "--update", "--dir", dir]);
+    assert.equal(write.code, 1);
+    assert.match(write.err, /Stop the server first/);
+  } finally {
+    await run(["stop", "--dir", dir]);
+    s.proc.kill();
+  }
+});
+
+test("menu [M] → [U]: shows which mods have updates and installs them only after a yes", async () => {
+  const dir = await mrServer("fabric");
+  modsWithOld(dir);
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, NODE_OPTIONS: `--import=${pathToFileURL(MR).href}`, MC_LOCAL_RETRY_MS: "5" },
+  });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /\[M\] Mods/);
+    out = "";
+    menu.stdin.write("m\nu\n"); // [M], then [U]
+    await waitFor(() => out, /update available/i, 12000);
+    assert.match(out, /testmod-2\.0/, out);
+    // Answer no: nothing may change.
+    await waitFor(() => out, /Install the newer versions now/i);
+    out = "";
+    menu.stdin.write("\n"); // Enter = no
+    await waitFor(() => out, /Press Enter/);
+    assert.ok(existsSync(join(dir, "mods", "testmod-1.0.jar")), "a no leaves the old file in place");
+    assert.ok(!existsSync(join(dir, "mods", "testmod-2.0.jar")), "and installs nothing");
+
+    // Now answer yes.
+    out = "";
+    menu.stdin.write("\nm\nu\n");
+    await waitFor(() => out, /Install the newer versions now/i, 12000);
+    out = "";
+    menu.stdin.write("y\n");
+    await waitFor(() => out, /Updated 1 file/, 12000);
+    assert.ok(existsSync(join(dir, "mods", "testmod-2.0.jar")), readdirSync(join(dir, "mods")).join(", "));
+    out = "";
+    menu.stdin.write("\n"); // the pause after [M]
+    await waitFor(() => out, /Choose 0-9/);
+    out = "";
+    menu.stdin.write("0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
+});
+
+// ---------------------------------------------------------------- mod compatibility pre-check (roadmap item 36)
+
+/** mods/ holding one mod with a build for the target Minecraft, one without, and one Modrinth has never seen. */
+const modsForCompat = (dir) => {
+  mkdirSync(join(dir, "mods"), { recursive: true });
+  writeFileSync(join(dir, "mods", "testmod-1.0.jar"), mrBytes("testmod-1.0.jar"));
+  writeFileSync(join(dir, "mods", "stuckmod-1.0.jar"), mrBytes("stuckmod-1.0.jar"));
+  writeFileSync(join(dir, "mods", "handmade.jar"), Buffer.from("not from modrinth"));
+};
+
+test("modrinth compat: names which mods are ready for the target Minecraft and which are not", async () => {
+  const dir = await mrServer("fabric");
+  modsForCompat(dir);
+  const r = await mrRun(["modrinth", "compat", "26.3", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /testmod-1\.0\.jar.*(ready|has a version|available)/i, r.out);
+  assert.match(r.out, /stuckmod-1\.0\.jar.*(not yet|no version|waiting)/i, r.out);
+  assert.match(r.out, /handmade\.jar.*not on Modrinth/i, r.out);
+  assert.equal(readFileSync(join(dir, "mods", "testmod-1.0.jar"), "utf-8").length > 0, true, "checking writes nothing");
+});
+
+test("modrinth compat: with no version named it checks the newest Minecraft, and handles an empty mods/", async () => {
+  const dir = await mrServer("fabric");
+  modsForCompat(dir);
+  const r = await mrRun(["modrinth", "compat", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /26\.3/, "it says which Minecraft it checked for");
+  assert.match(r.out, /stuckmod/i);
+
+  const empty = await mrServer("fabric");
+  const none = await mrRun(["modrinth", "compat", "--dir", empty]);
+  assert.equal(none.code, 0, none.err);
+  assert.match(none.out, /no \.jar files|nothing to check/i);
+});
+
+test("update: the mods refusal names which mods have a build for the target and which must wait", async () => {
+  const dir = await mrServer("fabric");
+  modsForCompat(dir);
+  // The server is on 1.21.1, so `update` aims at the newest (26.3) and must refuse because of mods.
+  const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ ...cfg, version: "1.21.1" }));
+  const r = await run(["update", "--dir", dir], {
+    env: { ...process.env, NODE_OPTIONS: `--import=${pathToFileURL(MOCK).href} --import=${pathToFileURL(MR).href}`, MC_LOCAL_RETRY_MS: "5" },
+  });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /made for Minecraft 1\.21\.1/, "the original warning is still there");
+  assert.match(r.err, /update --force|\[U\] and y/, "and the way to go ahead anyway");
+  assert.match(r.err, /testmod-1\.0\.jar.*(ready|has a version|available)|ready.*testmod/i, "it names the mod that already has a build");
+  assert.match(r.err, /stuckmod-1\.0\.jar.*(not|wait)|not yet.*stuckmod/i, "and the one that must wait");
+});
+
+test("update: when Modrinth cannot be reached the mods warning still works, exactly as before", async () => {
+  const dir = await mrServer("fabric");
+  mkdirSync(join(dir, "mods"), { recursive: true });
+  writeFileSync(join(dir, "mods", "ferritecore-7.0.3-fabric.jar"), mrBytes("ferritecore"));
+  const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ ...cfg, version: "1.21.1" }));
+  // Only the download hosts are mocked: Modrinth is a host nobody answers, so the check cannot run.
+  const r = await run(["update", "--dir", dir], {
+    env: { ...process.env, NODE_OPTIONS: `--import=${pathToFileURL(MOCK).href}`, MC_LOCAL_RETRY_MS: "5" },
+  });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /1 mod in mods\/ \(ferritecore-7\.0\.3-fabric\.jar\) is made for Minecraft 1\.21\.1, so the server would not start on 26\.3\. Nothing was changed\./);
+  assert.doesNotMatch(r.err, /Modrinth could not be reached/, "a check that cannot run must not change the message");
+});
+
+test("menu [U] with mods: says which mods are not ready for the new Minecraft before asking", async () => {
+  const dir = await mrServer("fabric");
+  modsForCompat(dir);
+  const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ ...cfg, version: "1.21.1" }));
+  writeFileSync(join(dir, "server.jar"), "x");
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, NODE_OPTIONS: `--import=${pathToFileURL(MOCK).href} --import=${pathToFileURL(MR).href}`, MC_LOCAL_RETRY_MS: "5" },
+  });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /\[U\] Update/);
+    out = "";
+    menu.stdin.write("u\n");
+    await waitFor(() => out, /No build for 26\.3 yet/, 15000);
+    assert.match(out, /stuckmod-1\.0\.jar/, "the mod that must wait is named");
+    assert.match(out, /Already have a build for 26\.3/, "and so is the one that is ready");
+    assert.match(out, /Already have a build for 26\.3.*testmod-1\.0\.jar/s, out);
+    // Answer no: nothing is updated.
+    await waitFor(() => out, /\[y\/N\]/);
+    menu.stdin.write("\n");
+    await waitFor(() => out, /Press Enter/);
+    assert.ok(!existsSync(join(dir, "mods-before-1.21.1")), "a no updates nothing");
+    out = "";
+    menu.stdin.write("\n");
+    await waitFor(() => out, /Choose 0-9/);
+    out = "";
+    menu.stdin.write("0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
+});
+
+// ---------------------------------------------------------------- Fabric API auto-add (roadmap item 41)
+
+test("install fabric: offers Fabric API, and puts it in mods/ only when the answer is yes", async () => {
+  const dir = tmp();
+  await run(["init", dir, "--java", fakeJava(dir)]);
+  const env = { NODE_OPTIONS: `--import=${pathToFileURL(MOCK).href} --import=${pathToFileURL(MR).href}`, MC_LOCAL_RETRY_MS: "5" };
+  // yes
+  const yes = await run(["install", "fabric", "26.3", "--dir", dir, "--fabric-api"], { env });
+  assert.equal(yes.code, 0, yes.err);
+  assert.ok(existsSync(join(dir, "mods", "fabric-api-1.0.jar")), readdirSync(join(dir, "mods")).join(", "));
+  assert.match(yes.out, /Fabric API/);
+
+  // a fresh folder, answering no (the prompt is asked, and nothing is added)
+  const no = tmp();
+  await run(["init", no, "--java", fakeJava(no)]);
+  const r = await run(["install", "fabric", "26.3", "--dir", no], { env });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Fabric API/, "it mentions Fabric API");
+  assert.equal(existsSync(join(no, "mods", "fabric-api-1.0.jar")), false, "nothing added without a yes");
+});
+
+test("install fabric: no Fabric API offer for other servers, and --fabric-api is ignored there", async () => {
+  const dir = tmp();
+  await run(["init", dir, "--java", fakeJava(dir)]);
+  const env = { NODE_OPTIONS: `--import=${pathToFileURL(MOCK).href} --import=${pathToFileURL(MR).href}`, MC_LOCAL_RETRY_MS: "5" };
+  const r = await run(["install", "paper", "26.3", "--dir", dir, "--fabric-api"], { env });
+  assert.equal(r.code, 0, r.err);
+  assert.doesNotMatch(r.out, /Fabric API/);
+  assert.equal(existsSync(join(dir, "mods", "fabric-api-1.0.jar")), false);
+});
+
+test("menu [5] fabric: asks about Fabric API in the menu's words and adds it on a yes", async () => {
+  const dir = tmp();
+  await run(["init", dir, "--java", fakeJava(dir)]);
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, NODE_OPTIONS: `--import=${pathToFileURL(MOCK).href} --import=${pathToFileURL(MR).href}`, MC_LOCAL_RETRY_MS: "5" },
+  });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /Set up the newest Minecraft server/);
+    menu.stdin.write("n\n"); // no first-run setup: [5] is being tested
+    await waitFor(() => out, /Choose 0-9/);
+    out = "";
+    menu.stdin.write("5\n3\n26.3\n"); // 3 = fabric, newest of the mocked versions
+    await waitFor(() => out, /need Fabric API/, 20000);
+    menu.stdin.write("y\n");
+    await waitFor(() => out, /Installed fabric-api-1\.0\.jar/, 20000);
+    assert.ok(existsSync(join(dir, "mods", "fabric-api-1.0.jar")), readdirSync(join(dir, "mods")).join(", "));
+    out = "";
+    menu.stdin.write("\n"); // the pause after the menu work
+    await waitFor(() => out, /Choose 0-9/);
+    out = "";
+    menu.stdin.write("0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
+});
+
+// ---------------------------------------------------------------- Quilt loader (roadmap item 42)
+
+test("install quilt: picks the newest stable loader (not a beta), runs the installer, and starts from its launch jar", async () => {
+  const dir = tmp();
+  await run(["init", dir, "--java", fakeJava(dir), "--port", String(await freePort())]);
+  const env = { ...process.env, MOCK_FAULT: "", MC_LOCAL_RETRY_MS: "5", NODE_OPTIONS: `--import=${pathToFileURL(MOCK).href}` };
+  const r = await run(["install", "quilt", "26.3", "--dir", dir], { env });
+  assert.equal(r.code, 0, r.err);
+  assert.ok(existsSync(join(dir, "quilt-server-launch.jar")), readdirSync(dir).join(", "));
+  const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  assert.equal(cfg.type, "quilt");
+  assert.equal(cfg.loader, "0.30.2", "the newest stable loader: 0.31.0-beta.6 is skipped");
+  assert.match(r.out, /Installed Quilt 0\.30\.2/);
+
+  // The server starts from the launch jar the installer wrote, not from server.jar.
+  const s = startBg(["start", "--dir", dir]);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    const argv = JSON.parse(readFileSync(join(dir, "argv.json"), "utf-8"));
+    assert.ok(argv.includes("quilt-server-launch.jar"), argv.join(" "));
+    assert.ok(argv.includes("nogui"));
+  } finally {
+    await run(["stop", "--dir", dir]);
+    s.proc.kill();
+  }
+});
+
+test("install quilt: a failed installer says so in words and leaves no settings claiming success", async () => {
+  const dir = tmp();
+  await run(["init", dir, "--java", fakeJava(dir)]);
+  const env = { ...process.env, MOCK_FAULT: "", MC_LOCAL_RETRY_MS: "5", FAKE_QUILT_FAIL: "1", NODE_OPTIONS: `--import=${pathToFileURL(MOCK).href}` };
+  const r = await run(["install", "quilt", "26.3", "--dir", dir], { env });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /Quilt installer failed/i);
+  assert.doesNotMatch(readFileSync(join(dir, "mc-local.json"), "utf-8"), /"type": ?"quilt"/, "the settings do not claim a server that is not there");
+  assert.ok(!existsSync(join(dir, "quilt-server-launch.jar")));
+});
+
+test("install quilt: an installer that exits 0 without writing the launch jar is a failure, not a success", async () => {
+  const dir = tmp();
+  await run(["init", dir, "--java", fakeJava(dir)]);
+  const env = { ...process.env, MOCK_FAULT: "", MC_LOCAL_RETRY_MS: "5", FAKE_QUILT_NO_JAR: "1", NODE_OPTIONS: `--import=${pathToFileURL(MOCK).href}` };
+  const r = await run(["install", "quilt", "26.3", "--dir", dir], { env });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /did not write quilt-server-launch\.jar/);
 });

@@ -106,8 +106,15 @@ start. Friends on the same Wi-Fi can always use your PC's local address (shown i
 menu is translated: messages from the commands it runs stay English. Arabic needs a terminal that shows right-to-left
 text (macOS Terminal and most Linux terminals do; the Windows console and Windows Terminal may show the letters in the
 wrong order).
-**[P] Players** shows who is allowed and who is an operator, turns the whitelist on or off, and adds or removes
-players and operators (adding needs the server running, because Minecraft checks the account).
+**[P] Players** shows who is allowed, who is an operator, and who is banned (players and IPs), turns the whitelist on
+or off, and adds or removes players and operators or bans and pardons them (those actions need the server running,
+because Minecraft checks the account). A name that isn't a Minecraft name, or text that isn't a valid IP address, is
+never sent to the console.
+Vanilla `/op` always grants **level 4**; levels 1–3 live in `ops.json`, which the running server owns. So `[P]` asks for
+a level when you op someone and says plainly that a level below 4 applies after you stop the server — and
+`mc-local ops [list | set <name> <level>]` does it then, writing `ops.json` to a temp file and renaming it, keeping the
+uuid and every other field. Adding an operator offline is refused: only the running server can resolve a name to a uuid,
+and mc-local will not invent one.
 **[G] Game settings** edits the nine settings owners change most in `server.properties` — server name, difficulty,
 game mode, max players, PvP, view distance, simulation distance, hardcore and online mode. Every answer is checked
 before it is written (a bad one changes nothing and says what is allowed; the name may be Arabic and keeps § colours).
@@ -120,6 +127,44 @@ Minecraft builds it at the next start), switch to another one, rename one (all t
 the active name follows), or delete one. A delete never removes anything: the folders are moved into
 `deleted-<name>-<time>/`, and the active world and the menu's typed confirmation are both required. Every world in the
 folder is included in a backup, not only the one being played.
+`mc-local worlds import <folder-or-zip> [--name <name>]` brings in a world made elsewhere — a singleplayer save, or a
+backup folder — including a zip that wraps the world in one folder. It never overwrites a world and never switches to
+the new one; the files are unpacked into a staging folder and only then renamed into place, so a failure leaves the
+server folder exactly as it was. Entries that would land outside the world are refused, and the imported `level.dat` is
+read as a real world file before it is accepted.
+`mc-local status` also shows the active world's **seed** and **spawn point**, read from the world's own save rather than
+guessed (a world whose files are missing or damaged shows neither). The layout is probed, not assumed: the seed comes
+from `world/data/minecraft/world_gen_settings.dat` or `level.dat` (`Data.WorldGenSettings.seed`, or `Data.RandomSeed` in
+older worlds), the spawn from `level.dat` (`Data.spawn.pos`, or `SpawnX/Y/Z`). A 64-bit seed is printed exactly, digit
+for digit.
+**Game rules** sit behind [G] then [0]: the rules your world actually has (read from its save, so no rule is invented),
+with their values. Changing one runs `gamerule` in the running server, because a rule belongs to the world and Minecraft
+writes it when it saves — with the server stopped the screen says so instead of editing the save behind its back.
+**Datapacks** sit behind [W] then [6]: the packs in `world/datapacks` (a `.zip`, or a folder with `pack.mcmeta`) and
+whether each is on, read from the world's own record. Turning one on or off is done by the running server — Minecraft
+records datapacks in the world when it saves. `mc-local datapacks [list | enable <pack> | disable <pack>]` is the
+command form; a name that is not a pack in that world is refused, and a pack name is quoted so it is always one argument.
+**Server icon** is [G] then [N], or `mc-local icon <file.png>`: the PNG's own header is read to check it really is a
+PNG and exactly 64×64 (a wrong size is named, e.g. "128×128"), and it is copied to `server-icon.png` while the server is
+stopped.
+**Modrinth** — `mc-local modrinth search <words>` finds mods (or Paper plugins) for *this* server's Minecraft version
+and loader, and `mc-local modrinth install <slug>` installs one into `mods/` (or `plugins/`). Every file is checked
+against the sha512 Modrinth publishes before it is kept, and required dependencies are installed with it — optional ones
+are only named. Two things it refuses, both of which would otherwise break a server: a **client-only** mod (Modrinth says
+it does not work on a server) and a file whose checksum does not match. Installing a different version of a mod you
+already have keeps the old file aside as `<name>.jar.disabled` (which loaders skip) instead of leaving two versions in
+`mods/`. In the menu it is **[M] → [A]**; that is also the one place a server with an empty `mods/` folder still offers a
+way to add something.
+`mc-local modrinth compat [version]` says, before an update, which of your mods already have a build for that Minecraft
+and which do not — for example `ready — mc26.3-0.26.4-fabric` against `not yet — has no build for 99.9 on fabric`. It
+only reads. When `update` (or `[U]` in the menu) refuses because of mods, it now names which ones are ready to install
+first and which must wait, so "wait or go ahead" is an informed choice. If Modrinth cannot be reached the check is
+skipped and the warning reads exactly as it did before — a failed check never blocks or changes an update.
+`mc-local modrinth outdated` compares every file in `mods/`/`plugins/` with Modrinth **by its own sha512**, so a renamed
+file is still recognised and a jar from anywhere else is reported as "not on Modrinth — left alone" rather than guessed
+at. It lists what has a newer version and changes nothing on disk; `--update` (or `[M]` then `[U]`, which asks first)
+installs the newer ones and keeps each old file aside as `.disabled`. Checking is read-only, so it works while the server
+runs; installing needs it stopped.
 **[M] Mods** (Fabric, Forge and NeoForge servers) lists the mods in `server/mods`, turns one off or back on, or
 deletes it after asking. A mod that is off is kept as `<name>.jar.disabled`, which the loader skips, so you can try
 the server without it and turn it back on later. Change mods while the server is stopped; they load when it starts.
@@ -172,6 +217,9 @@ offers to install it — newest Paper plus **Java 25** — with one Enter. `star
 needs by itself (into `<folder>/java`) when none is set up; a Java you chose with `--java` is never swapped.
 The server jar is always downloaded from its official source, never bundled (Mojang's EULA forbids redistributing it).
 
+A **Fabric** install offers **[Fabric API](https://modrinth.com/mod/fabric-api)** (`--fabric-api` on the command line, or
+`[Y/n]` in the menu) — most Fabric mods need it, and a server missing it fails with a mod-loading error that never names
+the reason. It is never added silently, and if it cannot be fetched the server itself still installs.
 Supported engines: **paper · vanilla · fabric · purpur · forge · neoforge**. Forge and NeoForge (for mods) are set
 up by running their official installer (checksum-verified) inside the server folder — it fetches Minecraft and its
 libraries — and start from the argument file it writes; put mods in `server/mods`. Forge runs for Minecraft 1.17 and newer. Config lives in `mc-local.json`, created on `init`. If it gets damaged (cut off by a crash, a full disk, a bad hand edit), `mc-local init` or menu [R] repairs it: what can still be read is kept and the old file is copied to `mc-local.json.bad-<time>`.
