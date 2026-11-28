@@ -91,6 +91,7 @@ Works the same on **Windows, macOS and Linux**. Download this repo (Code → Dow
   [4] Send a command        [8] Get Java automatically
   [9] Open server folder    [P] Players (whitelist, operators)
   [G] Game settings (name, difficulty, game mode, players, PvP, view distance, hardcore, online mode)
+  [W] Worlds (list, create, switch, rename, delete)
   [M] Mods (turn on/off, remove)         ← only on a Fabric, Forge or NeoForge server
   [U] Update to the newest Minecraft (backs up first)   [L] العربية   [0] Exit
 ```
@@ -113,6 +114,12 @@ before it is written (a bad one changes nothing and says what is allowed; the na
 While the server runs, difficulty is applied at once through its console and the other eight ask you to stop first — a
 running Minecraft server keeps them in memory and writes `server.properties` itself, so a change made under it could
 vanish. Turning online mode off, or hardcore on, prints a plain warning first.
+**[W] Worlds** lists every world folder in `server/` with its size and which one the server plays (`level-name` in
+`server.properties`). You can create a world (name, seed, and the type — default, flat, amplified or large biomes;
+Minecraft builds it at the next start), switch to another one, rename one (all three of its folders move together, and
+the active name follows), or delete one. A delete never removes anything: the folders are moved into
+`deleted-<name>-<time>/`, and the active world and the menu's typed confirmation are both required. Every world in the
+folder is included in a backup, not only the one being played.
 **[M] Mods** (Fabric, Forge and NeoForge servers) lists the mods in `server/mods`, turns one off or back on, or
 deletes it after asking. A mod that is off is kept as `<name>.jar.disabled`, which the loader skips, so you can try
 the server without it and turn it back on later. Change mods while the server is stopped; they load when it starts.

@@ -9,6 +9,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, readdi
 import { createServer } from "node:net";
 import { tmpdir, uptime } from "node:os";
 import { join } from "node:path";
+import * as zlib from "node:zlib";
 
 const CLI = fileURLToPath(new URL("../mc-local.mjs", import.meta.url));
 const WIN = process.platform === "win32";
@@ -3013,4 +3014,385 @@ test("start announces the backup schedule; --backup-every rejects nonsense", asy
   assert.match(s.out, /Automatic backups every 15 min \(keeping the newest 10\)/);
   assert.equal((await run(["stop", dir])).code, 0);
   await s.exited;
+});
+
+// ---------------------------------------------------------------- worlds (roadmap item 25)
+
+/** A world folder the way Minecraft leaves it: a level.dat (here: a few bytes) and a region file. */
+function makeWorld(dir, name, bytes = "nbt") {
+  mkdirSync(join(dir, name), { recursive: true });
+  writeFileSync(join(dir, name, "level.dat"), bytes);
+  return join(dir, name);
+}
+
+test("worlds: lists every world, marks the active one, and shows its size", async () => {
+  const { dir } = await fakeServer();
+  makeWorld(dir, "world");
+  makeWorld(dir, "world_nether");
+  mkdirSync(join(dir, "world", "region"), { recursive: true });
+  writeFileSync(join(dir, "world", "region", "r.0.0.mca"), Buffer.alloc(2048));
+  const r = await run(["worlds", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /world\s+active/);
+  assert.match(r.out, /nether/i);
+  assert.match(r.out, /2\.0 KB|2048/, r.out);
+});
+
+test("worlds new: sets level-name, level-seed and level-type; a bad name or an existing world changes nothing", async () => {
+  const { dir } = await fakeServer();
+  makeWorld(dir, "world");
+  const props = () => readFileSync(join(dir, "server.properties"), "utf-8");
+  const r = await run(["worlds", "new", "arena", "--seed", "12345", "--type", "flat", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(props(), /^level-name=arena$/m);
+  assert.match(props(), /^level-seed=12345$/m);
+  assert.match(props(), /^level-type=minecraft:flat$/m);
+  assert.match(r.out, /arena.*first start|first start.*arena/is);
+
+  const again = await run(["worlds", "new", "world", "--dir", dir]);
+  assert.equal(again.code, 1);
+  assert.match(again.err, /already exists/i);
+
+  for (const bad of ["../escape", "with space", "", "a/b", "x".repeat(33)]) {
+    const b = await run(["worlds", "new", bad, "--dir", dir]);
+    assert.equal(b.code, 1, bad);
+  }
+  assert.match(props(), /^level-name=arena$/m, "a refused name changes nothing");
+
+  const badType = await run(["worlds", "new", "third", "--type", "swampy", "--dir", dir]);
+  assert.equal(badType.code, 1);
+  assert.match(badType.err, /default, flat, amplified, large_biomes/);
+  assert.equal(existsSync(join(dir, "third")), false);
+});
+
+test("worlds use and rename: level-name follows; a rename moves every folder of that world", async () => {
+  const { dir } = await fakeServer();
+  const props = () => readFileSync(join(dir, "server.properties"), "utf-8");
+  makeWorld(dir, "world");
+  makeWorld(dir, "arena");
+  makeWorld(dir, "arena_nether");
+  writeFileSync(join(dir, "arena", "mine.txt"), "keep me");
+
+  const use = await run(["worlds", "use", "arena", "--dir", dir]);
+  assert.equal(use.code, 0, use.err);
+  assert.match(props(), /^level-name=arena$/m);
+  const missing = await run(["worlds", "use", "nowhere", "--dir", dir]);
+  assert.equal(missing.code, 1);
+  assert.match(missing.err, /no world called nowhere/i);
+  assert.match(missing.err, /arena/);
+  assert.match(props(), /^level-name=arena$/m, "a missing world changes nothing");
+
+  const ren = await run(["worlds", "rename", "arena", "pvp", "--dir", dir]);
+  assert.equal(ren.code, 0, ren.err);
+  assert.equal(existsSync(join(dir, "arena")), false);
+  assert.equal(existsSync(join(dir, "arena_nether")), false);
+  assert.equal(readFileSync(join(dir, "pvp", "mine.txt"), "utf-8"), "keep me");
+  assert.equal(existsSync(join(dir, "pvp_nether", "level.dat")), true);
+  assert.match(props(), /^level-name=pvp$/m, "the active world's new name is the level-name");
+
+  const clash = await run(["worlds", "rename", "world", "pvp", "--dir", dir]);
+  assert.equal(clash.code, 1);
+  assert.match(clash.err, /already exists/i);
+  assert.equal(existsSync(join(dir, "world", "level.dat")), true);
+});
+
+test("worlds delete: never the active world or a running server; moves it aside only with its typed name (or --yes)", async () => {
+  const { dir } = await fakeServer();
+  makeWorld(dir, "world");
+  makeWorld(dir, "old");
+  makeWorld(dir, "old_nether");
+
+  const active = await run(["worlds", "delete", "world", "--dir", dir]);
+  assert.equal(active.code, 1);
+  assert.match(active.err, /active|level-name/i);
+  assert.equal(existsSync(join(dir, "world", "level.dat")), true);
+
+  const noYes = await run(["worlds", "delete", "old", "--dir", dir]);
+  assert.equal(noYes.code, 1);
+  assert.match(noYes.err, /type the world's name|--yes/i);
+  assert.equal(existsSync(join(dir, "old", "level.dat")), true, "nothing is removed without the confirmation");
+
+  const yes = await run(["worlds", "delete", "old", "--yes", "--dir", dir]);
+  assert.equal(yes.code, 0, yes.err);
+  assert.equal(existsSync(join(dir, "old")), false);
+  assert.equal(existsSync(join(dir, "old_nether")), false);
+  const kept = readdirSync(dir).find((f) => f.startsWith("deleted-old-"));
+  assert.ok(kept, readdirSync(dir).join(", "));
+  assert.equal(readFileSync(join(dir, kept, "old", "level.dat"), "utf-8"), "nbt", "the world is kept aside, not destroyed");
+  assert.match(yes.out, new RegExp(kept));
+
+  const s = startBg(["start", "--dir", dir]);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    const running = await run(["worlds", "delete", "world", "--yes", "--dir", dir]);
+    assert.equal(running.code, 1);
+    assert.match(running.err, /Stop the server first/);
+  } finally {
+    await run(["stop", "--dir", dir]);
+    s.proc.kill();
+  }
+});
+
+test("backup covers every world in the folder, and restore brings them all back", async () => {
+  const { dir } = await fakeServer();
+  makeWorld(dir, "world", "main-v1");
+  makeWorld(dir, "arena", "arena-v1");
+  const b = await run(["backup", dir]);
+  assert.equal(b.code, 0, b.err);
+  const zip = readdirSync(dir).find((f) => f.endsWith(".zip"));
+  writeFileSync(join(dir, "arena", "level.dat"), "arena-v2");
+  const r = await run(["restore", zip, "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(readFileSync(join(dir, "arena", "level.dat"), "utf-8"), "arena-v1");
+  assert.equal(readFileSync(join(dir, "world", "level.dat"), "utf-8"), "main-v1");
+});
+
+test("menu [W]: lists the worlds, creates one, switches to it, and a wrong answer changes nothing", async () => {
+  const { dir } = await fakeServer();
+  makeWorld(dir, "world");
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  const props = () => readFileSync(join(dir, "server.properties"), "utf-8");
+  try {
+    await waitFor(() => out, /\[W\] Worlds/);
+    out = "";
+    menu.stdin.write("w\n");
+    await waitFor(() => out, /WORLDS/);
+    assert.match(out, /world\s+active/, out);
+    out = "";
+    menu.stdin.write("1\narena\n\n\n"); // name, seed (Enter = random), type (Enter = default)
+    await waitFor(() => out, /Created arena/);
+    assert.match(props(), /^level-name=arena$/m);
+    out = "";
+    menu.stdin.write("2\nworld\n"); // switch back
+    await waitFor(() => out, /Now playing world/);
+    assert.match(props(), /^level-name=world$/m);
+    out = "";
+    menu.stdin.write("2\nnowhere\n");
+    await waitFor(() => out, /no world called nowhere/i);
+    assert.match(props(), /^level-name=world$/m);
+    out = "";
+    menu.stdin.write("\n\n0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
+});
+
+// ---------------------------------------------------------------- status: seed, spawn, world size (roadmap item 27)
+
+/** A real (gzipped NBT) level.dat holding the tags the game writes, so the reader is tested on the format. */
+function nbtLevelDat({ seed = 0, spawn = [0, 64, 0], dataVersion = 5023 } = {}) {
+  const str = (s) => { const b = Buffer.from(s, "utf8"); const len = Buffer.alloc(2); len.writeUInt16BE(b.length); return Buffer.concat([len, b]); };
+  const int = (v, k) => { const b = Buffer.alloc(4); b.writeInt32BE(v); return Buffer.concat([Buffer.from([3]), str(k), b]); };
+  const long = (v, k) => { const b = Buffer.alloc(8); b.writeBigInt64BE(BigInt(v)); return Buffer.concat([Buffer.from([4]), str(k), b]); };
+  // 1.21 and earlier: everything sits inside one "Data" compound.
+  const data = Buffer.concat([
+    int(dataVersion, "DataVersion"),
+    long(seed, "RandomSeed"),
+    int(spawn[0], "SpawnX"), int(spawn[1], "SpawnY"), int(spawn[2], "SpawnZ"),
+    int(0, "SpawnAngle"),
+  ]);
+  const children = Buffer.concat([Buffer.from([10]), str("Data"), data, Buffer.from([0])]);
+  const root = Buffer.concat([Buffer.from([10]), str(""), children, Buffer.from([0])]); // TAG_Compound "", children, TAG_End
+  return zlib.gzipSync(root);
+}
+
+
+test("status shows the world: which one, its size, the seed and the spawn point", async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "world", "region"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), nbtLevelDat({ seed: 1234567890, spawn: [12, 70, -34] }));
+  writeFileSync(join(dir, "world", "region", "r.0.0.mca"), Buffer.alloc(4096));
+  const r = await run(["status", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /^World:\s+world \(active\).*\d+(\.\d+)? (KB|MB)$/m, r.out); // the size sits on the World line
+  assert.match(r.out, /^Seed:\s+1234567890$/m, r.out);
+  assert.match(r.out, /^Spawn:\s+12, 70, -34$/m, r.out);
+});
+
+test("status omits seed and spawn when the world has no readable level.dat, and never invents them", async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "world"), { recursive: true }); // a world folder with no level.dat
+  const r = await run(["status", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /^World:\s+world/m, r.out);
+  assert.doesNotMatch(r.out, /^Seed:/m, r.out);
+  assert.doesNotMatch(r.out, /^Spawn:/m, r.out);
+
+  writeFileSync(join(dir, "world", "level.dat"), "not gzipped nbt at all");
+  const bad = await run(["status", dir]);
+  assert.equal(bad.code, 0, bad.err);
+  assert.doesNotMatch(bad.out, /^Seed:/m, "a damaged level.dat is not guessed at");
+});
+
+test("status names the world the server actually plays, not one called world", async () => {
+  const { dir } = await fakeServer();
+  writeFileSync(join(dir, "server.properties"), readFileSync(join(dir, "server.properties"), "utf-8").replace(/^level-name=.*$/m, "") + "level-name=arena\n");
+  mkdirSync(join(dir, "arena"), { recursive: true });
+  writeFileSync(join(dir, "arena", "level.dat"), nbtLevelDat({ seed: -42, spawn: [0, 65, 0] }));
+  const r = await run(["status", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /^World:\s+arena\b/m, r.out);
+  assert.match(r.out, /^Seed:\s+-42$/m, r.out);
+  assert.match(r.out, /^Spawn:\s+0, 65, 0$/m, r.out);
+});
+
+/** Writers for the NBT Minecraft actually writes — used to pin the layout of a real 26.x world. */
+const nbtStr = (s) => { const b = Buffer.from(s, "utf8"); const l = Buffer.alloc(2); l.writeUInt16BE(b.length); return Buffer.concat([l, b]); };
+const nbtI = (v) => { const b = Buffer.alloc(4); b.writeInt32BE(v); return b; };
+const nbtL = (v) => { const b = Buffer.alloc(8); b.writeBigInt64BE(BigInt(v)); return b; };
+const nbtIA = (arr) => Buffer.concat([nbtI(arr.length), ...arr.map(nbtI)]);
+/** entries: [name, tagType, payload]; the compound's TAG_End is included. */
+const nbtC = (entries) => Buffer.concat([...entries.flatMap(([n, t, buf]) => [Buffer.from([t]), nbtStr(n), buf]), Buffer.from([0])]);
+const nbtFile = (entries) => zlib.gzipSync(Buffer.concat([Buffer.from([10]), nbtStr(""), nbtC(entries)]));
+
+test("status reads a 26.x world the way the game stores it: seed in world_gen_settings.dat, spawn in level.dat", async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "world", "data", "minecraft"), { recursive: true });
+  // level.dat as Minecraft 26.3 writes it: no RandomSeed, no SpawnX — spawn.pos is an IntArray.
+  writeFileSync(join(dir, "world", "level.dat"), nbtFile([
+    ["Data", 10, nbtC([
+      ["DataVersion", 3, nbtI(5023)],
+      ["LevelName", 8, nbtStr("world")],
+      ["spawn", 10, nbtC([
+        ["pos", 11, nbtIA([5, 70, -9])],
+        ["dimension", 8, nbtStr("minecraft:overworld")],
+      ])],
+    ])],
+  ]));
+  writeFileSync(join(dir, "world", "data", "minecraft", "world_gen_settings.dat"), nbtFile([
+    ["data", 10, nbtC([
+      ["seed", 4, nbtL(1234567890123)],
+      ["generate_structures", 1, Buffer.from([1])],
+    ])],
+    ["DataVersion", 3, nbtI(5023)],
+  ]));
+  const r = await run(["status", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /^Seed:\s+1234567890123$/m, r.out);
+  assert.match(r.out, /^Spawn:\s+5, 70, -9$/m, r.out);
+});
+
+test("status survives a damaged level.dat and world_gen_settings.dat without failing or inventing values", async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "world", "data", "minecraft"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), nbtFile([["Data", 10, nbtC([["DataVersion", 3, nbtI(5023)]])]]).subarray(0, 30)); // cut off mid-file
+  writeFileSync(join(dir, "world", "data", "minecraft", "world_gen_settings.dat"), Buffer.from("not nbt"));
+  const r = await run(["status", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /^World:\s+world/m, r.out);
+  assert.doesNotMatch(r.out, /^Seed:/m, r.out);
+  assert.doesNotMatch(r.out, /^Spawn:/m, r.out);
+});
+
+// ---------------------------------------------------------------- game rules (roadmap item 28)
+
+/** A world with saved game rules, the way 26.x stores them: data/minecraft/game_rules.dat holds them by name. */
+function withGameRules(dir, rules) {
+  mkdirSync(join(dir, "world", "data", "minecraft"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), nbtFile([["Data", 10, nbtC([["DataVersion", 3, nbtI(5023)]])]]));
+  const entries = rules.map(([name, value]) => (typeof value === "number"
+    ? [name, 3, nbtI(value)]
+    : [name, 1, Buffer.from([value === "true" ? 1 : 0])]));
+  writeFileSync(join(dir, "world", "data", "minecraft", "game_rules.dat"), nbtFile([["data", 10, nbtC(entries)]]));
+}
+
+test("gamerules: lists the rules the world has saved, with their values", async () => {
+  const { dir } = await fakeServer();
+  withGameRules(dir, [["minecraft:keep_inventory", "true"], ["minecraft:random_tick_speed", 3], ["minecraft:mob_griefing", "false"]]);
+  const r = await run(["gamerules", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /minecraft:keep_inventory\s+true/);
+  assert.match(r.out, /minecraft:random_tick_speed\s+3/);
+  assert.match(r.out, /minecraft:mob_griefing\s+false/);
+});
+
+test("gamerules: a world that has never been saved says so instead of showing an empty list", async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "world"), { recursive: true });
+  const r = await run(["gamerules", "--dir", dir]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /no game rules yet.*start the server once/i);
+});
+
+test("gamerules set: refused while the server is stopped, checked, then sent to the running server", async () => {
+  const { dir } = await fakeServer();
+  withGameRules(dir, [["minecraft:random_tick_speed", 3], ["minecraft:keep_inventory", "false"]]);
+  const stopped = await run(["gamerules", "set", "minecraft:random_tick_speed", "5", "--dir", dir]);
+  assert.equal(stopped.code, 1);
+  assert.match(stopped.err, /Start the server first/);
+
+  const s0 = startBg(["start", "--dir", dir]);
+  try {
+    await waitFor(() => s0.out, /Done \(/);
+    for (const bad of ["1x", "many", ""]) {
+      const r = await run(["gamerules", "set", "minecraft:random_tick_speed", bad, "--dir", dir]);
+      assert.equal(r.code, 1, bad || "(empty)");
+    }
+    // A value starting with a dash is a value, not an option, once it stands after "--".
+    const neg = await run(["--dir", dir, "gamerules", "set", "minecraft:random_tick_speed", "--", "-1x"]);
+    assert.equal(neg.code, 1, neg.err);
+    assert.doesNotMatch(s0.out, /got: gamerule .* (many|1x)/);
+  } finally {
+    await run(["stop", "--dir", dir]);
+    s0.proc.kill();
+  }
+
+  const s = startBg(["start", "--dir", dir]);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    const unknown = await run(["gamerules", "set", "minecraft:does_not_exist", "true", "--dir", dir]);
+    assert.equal(unknown.code, 1);
+    assert.match(unknown.err, /no game rule called/);
+    const badBool = await run(["gamerules", "set", "minecraft:keep_inventory", "maybe", "--dir", dir]);
+    assert.equal(badBool.code, 1);
+    assert.match(badBool.err, /true or false/);
+    assert.doesNotMatch(s.out, /got: gamerule minecraft:keep_inventory maybe/);
+
+    const ok = await run(["gamerules", "set", "minecraft:random_tick_speed", "5", "--dir", dir]);
+    assert.equal(ok.code, 0, ok.err);
+    await waitFor(() => s.out, /got: gamerule minecraft:random_tick_speed 5/);
+    const bool = await run(["gamerules", "set", "minecraft:keep_inventory", "true", "--dir", dir]);
+    assert.equal(bool.code, 0, bool.err);
+    await waitFor(() => s.out, /got: gamerule minecraft:keep_inventory true/);
+    const off = await run(["gamerules", "set", "minecraft:keep_inventory", "off", "--dir", dir]); // on/off means the same
+    assert.equal(off.code, 0, off.err);
+    await waitFor(() => s.out, /got: gamerule minecraft:keep_inventory false/);
+  } finally {
+    await run(["stop", "--dir", dir]);
+    s.proc.kill();
+  }
+});
+
+test("menu [G] → [0]: the game rules screen lists the common rules and explains when the server must run", async () => {
+  const { dir } = await fakeServer();
+  withGameRules(dir, [["minecraft:keep_inventory", "false"], ["minecraft:random_tick_speed", 3], ["minecraft:mob_griefing", "true"]]);
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  const server = startBg(["start", "--dir", dir]);
+  try {
+    await waitFor(() => out, /\[G\] Game settings/);
+    await waitFor(() => server.out, /Done \(/);
+    out = "";
+    menu.stdin.write("g\n0\n");
+    await waitFor(() => out, /GAME RULES/);
+    assert.match(out, /keep_inventory\s+false/, out);
+    assert.match(out, /random_tick_speed\s+3/, out);
+    out = "";
+    menu.stdin.write("2\n5\n"); // rule 2 in the shortlist = random tick speed → 5
+    await waitFor(() => server.out, /got: gamerule minecraft:random_tick_speed 5/);
+    await waitFor(() => out, /GAME RULES/); // the screen is drawn again after the change
+    assert.match(out, /random_tick_speed\s+3/, "the saved value is shown until the server saves again");
+    menu.stdin.write("\n\n0\n"); // back to the settings, back to the menu, exit
+    assert.equal(await exited, 0, out);
+  } finally {
+    menu.kill();
+    await run(["stop", "--dir", dir]);
+    server.proc.kill();
+  }
 });

@@ -45,6 +45,13 @@ Commands:
   mods [list]             Fabric/Forge/NeoForge: list the mods in mods/ (on and off)
   mods off|on <mod>       Turn a mod off (kept as <mod>.jar.disabled) or back on; <mod> = its number or name
   mods remove <mod>       Delete a mod file (the server must be stopped to change mods)
+  worlds [list]           Every world in the folder: which one the server plays, and its size
+  worlds new <name>       Make a new world (Minecraft builds it at the next start), with --seed and --type
+  worlds use <name>       Play that world from the next start (server.properties level-name)
+  worlds rename <old> <new>  Rename a world's folders; the level-name follows when it was the active one
+  worlds delete <name>    Move a world aside into deleted-<name>-<time>/ (never the active one; --yes for scripts)
+  gamerules [list]        The world's game rules (keepInventory, doDaylightCycle, …) and their values
+  gamerules set <rule> <value>  Change one (the server must be running: it applies and saves it)
 
 Options:
   --dir   <path>          Server directory (default: $MC_LOCAL_DIR or current dir)
@@ -72,6 +79,9 @@ Options:
                           only while it is stopped
   --accept-eula           init/start: you agree to the Minecraft EULA (https://aka.ms/MinecraftEULA), saved in
                           eula.txt; start refuses until you have (the menu asks instead)
+  --seed <seed>           worlds new: the world's seed (a number or one word; default: random)
+  --type <kind>           worlds new: default, flat, amplified or large_biomes (written the 1.16+ way)
+  --yes                   worlds delete: skip the typed confirmation (scripts; the world is kept aside anyway)
 
   --java/--ram/--port/--share/--backup-every/--keep/--auto-restart/--start-timeout/--watchdog/--restart-daily are saved to mc-local.json and used from then on.
 
@@ -81,7 +91,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.21.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.22.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -113,6 +123,12 @@ const SERVER_TYPES = ["paper", "vanilla", "fabric", "purpur", "forge", "neoforge
 /** Installed by their own installer (a Java program) and started through the argument file it writes. */
 const MODDED = ["forge", "neoforge"];
 const WORLDS = ["world", "world_nether", "world_the_end"];
+/** Every world is a folder plus its two dimensions: <name>, <name>_nether, <name>_the_end. */
+const WORLD_SUFFIXES = ["", "_nether", "_the_end"];
+/** A world name that is also a safe folder name: 1–32 letters, digits, - or _. */
+const WORLD_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
+/** server.properties level-type, in the words 1.16 and later read. */
+const WORLD_TYPES = { default: "minecraft:normal", flat: "minecraft:flat", amplified: "minecraft:amplified", large_biomes: "minecraft:large_biomes" };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /** Pause before a retry; the tests shorten it. */
 const RETRY_MS = Number(process.env.MC_LOCAL_RETRY_MS) || 1000;
@@ -1000,6 +1016,65 @@ const GAME_SETTINGS = [
   { key: "online-mode", kind: "bool" },
 ];
 
+// ---------------------------------------------------------------- worlds (item 25: list, create, switch, rename, delete)
+
+/** The folder the server plays: server.properties level-name (Minecraft's own default is world). */
+const levelName = (dir) => (readProperty(dir, "level-name") || "world").trim();
+
+/** Which dimension a world folder is: "" for the overworld, "nether" or "the_end". */
+function worldDim(folder) {
+  const s = WORLD_SUFFIXES.slice(1).find((x) => folder.endsWith(x));
+  return s ? s.slice(1) : "";
+}
+
+/** The world a folder belongs to: world_nether → world. */
+function worldBase(folder) {
+  const dim = worldDim(folder);
+  return dim ? folder.slice(0, -(dim.length + 1)) : folder;
+}
+
+/** Every world folder in the server folder. A folder with a level.dat is one, and the three classic names count
+ *  even without it — a world folder that has lost its level.dat must still be backed up, not silently skipped.
+ *  What a delete kept aside (deleted-*) is not one. */
+function worldFolders(dir) {
+  let names = [];
+  try { names = readdirSync(dir).sort(); } catch { return []; }
+  return names.filter((n) => !n.startsWith(".") && !n.startsWith("deleted-") &&
+    (WORLDS.includes(n) || existsSync(join(dir, n, "level.dat"))));
+}
+
+/** The worlds in this folder, each with the size it takes and whether the server plays it. */
+function listWorlds(dir) {
+  const active = levelName(dir);
+  return worldFolders(dir).map((folder) => {
+    const base = worldBase(folder);
+    let size = 0;
+    try { size = filesSize(dir, [folder]); } catch {} // a name that is a file, not a folder: it has no size to show
+    return { folder, base, dim: worldDim(folder), active: base === active, size };
+  });
+}
+
+/** Every world name here: the folders, plus the level-name itself (a world made but not started yet has no folder). */
+function worldBaseNames(dir) {
+  const bases = [...new Set(worldFolders(dir).map(worldBase))];
+  const active = levelName(dir);
+  return bases.includes(active) ? bases : [active, ...bases];
+}
+
+/** A size as a person reads it: 2.0 KB, 8.4 MB. */
+const humanBytes = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`);
+
+function printWorlds(dir) {
+  const active = levelName(dir);
+  const worlds = listWorlds(dir);
+  console.log(`Worlds in ${dir} — the server plays the one server.properties names (level-name=${active}):`);
+  if (!worlds.length) console.log(`  no world folders yet — the first start makes ${active}, or make another: mc-local worlds new <name>`);
+  for (const w of worlds) {
+    console.log(`  ${w.folder.padEnd(24)} ${(w.active ? "active" : "").padEnd(8)} ${humanBytes(w.size)}${w.dim ? `  (${w.dim})` : ""}`);
+    }
+  if (!worlds.some((w) => w.active)) console.log(`  ${active} is the world the server plays; Minecraft makes it at the next start.`);
+}
+
 /** What a setting is when server.properties has no line for it: what init writes, or Minecraft's own default. */
 const PROPERTY_DEFAULTS = { motd: DEFAULT_MOTD, difficulty: "normal", gamemode: "survival", "max-players": "20", pvp: "true", "view-distance": "10", "simulation-distance": "10", hardcore: "false", "online-mode": "true" };
 
@@ -1622,6 +1697,19 @@ function serverStatus(dir) {
   console.log(`Backups:   ${cfg.backup_every_min > 0 ? `every ${cfg.backup_every_min} min, keep ${cfg.backup_keep}` : "manual only"}`);
   const last = listBackups(dir)[0];
   console.log(`Last:      ${last ? `${last.name} (${ago(last.mtimeMs)})` : "no backup yet — mc-local backup"}`);
+  // The world the server plays: its size, seed and spawn point, read from its own level.dat (nothing guessed).
+  const world = levelName(dir);
+  const worldDir = join(dir, world);
+  const levels = worldFolders(dir);
+  if (levels.length) {
+    let size = 0;
+    try { size = filesSize(dir, levels); } catch {}
+    const dims = levels.filter((f) => worldBase(f) === world).length;
+    console.log(`World:     ${world} (active)${dims > 1 ? ` + ${dims - 1} dimension folder${dims > 2 ? "s" : ""}` : ""}  ${humanBytes(size)}`);
+    const info = worldInfo(dir);
+    if (info.seed !== null) console.log(`Seed:      ${info.seed}`);
+    if (info.spawn) console.log(`Spawn:     ${info.spawn.join(", ")}`);
+  } else console.log(`World:     ${world} (no folder yet — the first start makes it)`);
   if (running) {
     const lan = lanAddress();
     console.log(`Join:      localhost:${cfg.port}${lan ? `  (same network: ${lan}:${cfg.port})` : ""}`);
@@ -2146,6 +2234,100 @@ function mods(dir, action = "list", which) {
     : `Turned ${m.name} on — the server loads it from the next start.`);
 }
 
+// ---------------------------------------------------------------- worlds: the commands
+
+const stopForWorlds = (dir) => {
+  if (isRunning(dir)) throw new Error("Stop the server first (mc-local stop) — it has the world open, and a running server rewrites server.properties.");
+};
+
+/** `mc-local worlds …` — list, new, use, rename, delete. Minecraft builds a world at the first start, so "new"
+ *  means: name it in server.properties and the next start makes it. Nothing here ever deletes a world outright. */
+function worlds(dir, action = "list", a, b, flags = {}) {
+  const act = action || "list";
+  if (act === "list") return printWorlds(dir);
+  if (!["new", "use", "rename", "delete"].includes(act)) {
+    throw new Error(`Unknown worlds command: ${act}. Use: mc-local worlds [new <name> | use <name> | rename <old> <new> | delete <name>]`);
+  }
+  if (act === "new") {
+    stopForWorlds(dir);
+    const name = String(a ?? "").trim();
+    if (!WORLD_NAME.test(name)) throw new Error(`'${name}' can't be a world name: use 1–32 letters, digits, - or _ (no spaces, so it is also a safe folder name)`);
+    const known = worldBaseNames(dir);
+    if (known.includes(name)) throw new Error(`A world called ${name} already exists here (${known.join(", ")}). Pick another name, or switch to it: mc-local worlds use ${name}`);
+    const type = String(flags.type ?? "default");
+    if (!WORLD_TYPES[type]) throw new Error(`--type must be ${Object.keys(WORLD_TYPES).join(", ")} (not '${type}')`);
+    const seed = flags.seed === undefined ? "" : String(flags.seed).trim();
+    if (seed && !/^\S{1,32}$/.test(seed)) throw new Error(`--seed must be one word of at most 32 characters (a number, or text), not '${seed}'`);
+    writeProperty(dir, "level-name", name);
+    writeProperty(dir, "level-type", WORLD_TYPES[type]);
+    writeProperty(dir, "level-seed", seed); // empty = a random seed, and not the old world's seed reused
+    console.log(`Created ${name}: it is the world the server plays from now on, and Minecraft builds it at the first start` +
+      (seed ? ` with seed ${seed}` : " with a random seed") + ` (${type}). Nothing was deleted.`);
+    return;
+  }
+  if (act === "use") {
+    stopForWorlds(dir);
+    const name = String(a ?? "").trim();
+    const known = worldBaseNames(dir);
+    if (!known.includes(name)) throw new Error(`There is no world called ${name} in this folder. Worlds here: ${known.join(", ") || "none"} (make one: mc-local worlds new <name>)`);
+    writeProperty(dir, "level-name", name);
+    console.log(`Now playing ${name}. Start the server to play it (mc-local start).`);
+    return;
+  }
+  if (act === "rename") {
+    stopForWorlds(dir);
+    const from = String(a ?? "").trim(), to = String(b ?? "").trim();
+    const known = worldBaseNames(dir);
+    if (!known.includes(from)) throw new Error(`There is no world called ${from} in this folder. Worlds here: ${known.join(", ") || "none"}`);
+    if (!WORLD_NAME.test(to)) throw new Error(`'${to}' can't be a world name: use 1–32 letters, digits, - or _ (no spaces, so it is also a safe folder name)`);
+    if (known.includes(to)) throw new Error(`A world called ${to} already exists here — pick another name`);
+    // Every folder of that world moves together: arena → pvp, arena_nether → pvp_nether, arena_the_end → …
+    const moved = [];
+    try {
+      for (const f of worldFolders(dir).filter((x) => worldBase(x) === from)) {
+        const target = to + f.slice(from.length);
+        renameSync(join(dir, f), join(dir, target));
+        moved.push([target, f]);
+      }
+    } catch (err) {
+      for (const [target, f] of moved.reverse()) { try { renameSync(join(dir, target), join(dir, f)); } catch {} }
+      throw new Error(`Couldn't rename ${from} to ${to} (${err.message}). Nothing was changed.`);
+    }
+    const wasActive = levelName(dir) === from;
+    if (wasActive) writeProperty(dir, "level-name", to);
+    console.log(`Renamed ${from} to ${to} (${moved.length} folder${moved.length === 1 ? "" : "s"})${wasActive ? ", and it is still the world the server plays" : ""}.`);
+    return;
+  }
+  // delete: the folder(s) are moved into deleted-<name>-<time>/ — a delete that can't be undone by accident.
+  stopForWorlds(dir);
+  const name = String(a ?? "").trim();
+  const known = worldBaseNames(dir);
+  if (!known.includes(name)) throw new Error(`There is no world called ${name} in this folder. Worlds here: ${known.join(", ") || "none"}`);
+  const active = levelName(dir);
+  if (name === active) {
+    throw new Error(`${name} is the world the server plays (level-name=${active}), so it can't be deleted. Switch to another world first (mc-local worlds use <name>), then delete this one.`);
+  }
+  if (!flags.yes) {
+    throw new Error(`Deleting a world is serious: type its name to be sure (the menu asks), or pass --yes: mc-local worlds delete ${name} --yes`);
+  }
+  const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  let container = `deleted-${name}-${ts}`;
+  for (let n = 2; existsSync(join(dir, container)); n++) container = `deleted-${name}-${ts}-${n}`;
+  mkdirSync(join(dir, container));
+  const moved = [];
+  try {
+    for (const f of worldFolders(dir).filter((x) => worldBase(x) === name)) {
+      renameSync(join(dir, f), join(dir, container, f));
+      moved.push(f);
+    }
+  } catch (err) {
+    for (const f of moved) { try { renameSync(join(dir, container, f), join(dir, f)); } catch {} }
+    try { rmSync(join(dir, container), { recursive: true, force: true }); } catch {}
+    throw new Error(`Couldn't move ${name} aside (${err.message}). Nothing was deleted.`);
+  }
+  console.log(`Deleted ${name} (${moved.join(", ")}). It is kept in ${container}/ — move that folder's world folders back to bring the world back.`);
+}
+
 async function update(dir, flags) {
   if (!serverInstalled(dir, loadConfigForMenu(dir).cfg)) throw new Error(hint("No server installed yet — choose [5].", "No server installed yet. Run: mc-local install paper latest"));
   if (flags.cancel) {
@@ -2183,7 +2365,7 @@ async function update(dir, flags) {
       `${mods.length > 1 ? "are" : "is"} made for Minecraft ${cfg.version}, so the server would not start on ${target.version}. ` +
       `Nothing was changed. Get versions of them for ${target.version}, or update anyway with ${hint("[U] and y", "mc-local update --force")} — the old mods are then moved to mods-before-${cfg.version}/.`);
   }
-  if (WORLDS.some((w) => existsSync(join(dir, w)))) {
+  if (worldFolders(dir).length) {
     console.log(`Backing up the worlds before updating ${cfg.type} ${cfg.version} → ${target.version}…`);
     try {
       await backup(dir);
@@ -2209,7 +2391,7 @@ async function update(dir, flags) {
     await installJava(dir, String(problem.need || LATEST_JAVA), {});
   } else if (problem) console.log(`Note: ${problem.message}`);
   console.log(green(`Updated ${cfg.type} ${cfg.version} → ${target.version}.`) +
-    (WORLDS.some((w) => existsSync(join(dir, w))) ? " If anything is wrong, the backup above puts the old worlds back (restore)." : "") +
+    (worldFolders(dir).length ? " If anything is wrong, the backup above puts the old worlds back (restore)." : "") +
     (process.env.MC_LOCAL_STARTS_AFTER_UPDATE ? "" : ` Start it: ${hint("[1]", "mc-local start")}`)); // --when-empty starts it itself
 }
 
@@ -2423,8 +2605,9 @@ function removeLeftovers(dir, pattern, olderThanMs) {
 }
 
 async function backup(dir, { auto = false } = {}) {
-  const worlds = WORLDS.filter((w) => existsSync(join(dir, w)));
-  if (!worlds.length) throw new Error("No world/ directory found.");
+  const all = worldFolders(dir); // every world in the folder, not only the one being played
+  if (!all.length) throw new Error("No world/ directory found (a world folder holds a level.dat).");
+  const worlds = all;
   needSpace(dir, filesSize(dir, worlds), "backup"); // a zip is at most the size of what it holds
   removeLeftovers(dir, /^backup-.*\.zip\.part$/, 15 * 60_000); // a backup in progress writes all the time
   let hold = null;
@@ -2516,12 +2699,180 @@ function readZipIndex(fd) {
   return { entries, read };
 }
 
-/** Rejects names that could escape the target folder or touch anything but the worlds. */
+/** Tag ids in NBT, the format Minecraft writes its .dat files in. */
+const NBT_END = 0, NBT_BYTE = 1, NBT_INT = 3, NBT_LONG = 4, NBT_INT_ARRAY = 11, NBT_COMPOUND_TYPE = 10;
+
+/** A minimal NBT reader (no dependency; enough for level.dat and the world's data/*.dat files). Each value comes
+ *  back as `{ t, v }` so that the tag type survives: a game rule stored as a Byte is a true/false rule, the same
+ *  0/1 stored as an Int is a number. Reads gzipped or raw bytes. Throws on a file that is not NBT. */
+function readNbt(input) {
+  let buf = input;
+  try { buf = zlib.gunzipSync(buf); } catch { /* not gzipped: read the bytes as they are */ }
+  let p = 0;
+  const need = (n) => { if (p + n > buf.length) throw new Error("the file ends in the middle of a value (damaged)"); };
+  const u2 = () => { need(2); const v = buf.readUInt16BE(p); p += 2; return v; };
+  const i4 = () => { need(4); const v = buf.readInt32BE(p); p += 4; return v; };
+  const readStr = () => { const n = u2(); need(n); const s = buf.subarray(p, p + n).toString("utf8"); p += n; return s; };
+  function payload(t) {
+    switch (t) {
+      case 1: { need(1); return { t: 1, v: buf.readInt8(p++) }; }
+      case 2: { need(2); const v = buf.readInt16BE(p); p += 2; return { t: 2, v }; }
+      case 3: return { t: 3, v: i4() };
+      case 4: { need(8); const v = Number(buf.readBigInt64BE(p)); p += 8; return { t: 4, v }; }
+      case 5: { need(4); const v = buf.readFloatBE(p); p += 4; return { t: 5, v }; }
+      case 6: { need(8); const v = buf.readDoubleBE(p); p += 8; return { t: 6, v }; }
+      case 7: { const n = i4(); need(n); const v = buf.subarray(p, p + n); p += n; return { t: 7, v }; }
+      case 8: return { t: 8, v: readStr() };
+      case 9: { // a list of values of one type (an empty list has a type of 0)
+        need(1); const et = buf[p++]; const n = i4();
+        const v = [];
+        for (let i = 0; i < n; i++) v.push(payload(et));
+        return { t: 9, v };
+      }
+      case 10: return { t: 10, v: compound() };
+      case 11: { const n = i4(); const v = []; for (let i = 0; i < n; i++) v.push(i4()); return { t: 11, v }; }
+      case 12: { const n = i4(); const v = []; for (let i = 0; i < n; i++) { need(8); v.push(Number(buf.readBigInt64BE(p))); p += 8; } return { t: 12, v }; }
+      default: throw new Error(`unknown NBT tag ${t} (damaged file?)`);
+    }
+  }
+  function compound() {
+    const obj = {};
+    for (;;) {
+      need(1);
+      const t = buf[p++];
+      if (t === NBT_END) return obj;
+      obj[readStr()] = payload(t);
+    }
+  }
+  need(1);
+  if (buf[p++] !== NBT_COMPOUND_TYPE) throw new Error("not an NBT file");
+  readStr(); // the root compound's name: always empty in Minecraft's files
+  return compound();
+}
+
+/** The .dat file at `path` read as NBT, or null when it is missing or damaged (never a guess). */
+function readNbtFile(path) {
+  try { return existsSync(path) ? readNbt(readFileSync(path)) : null; } catch { return null; }
+}
+
+/** The world the server plays, as a folder. */
+const worldPath = (dir) => join(dir, levelName(dir));
+
+/** The world's seed and spawn point, read from the world's own files: Minecraft 26.x keeps the seed in
+ *  data/minecraft/world_gen_settings.dat and the spawn in level.dat's `spawn.pos`; 1.21 and earlier kept both in
+ *  level.dat (RandomSeed, SpawnX/Y/Z). A value that is not there is null, so status says nothing rather than
+ *  something made up. */
+function worldInfo(dir) {
+  const out = { seed: null, spawn: null, version: null };
+  const world = worldPath(dir);
+  const level = readNbtFile(join(world, "level.dat"));
+  const data = level?.Data?.v ?? null;
+  const gen = readNbtFile(join(world, "data", "minecraft", "world_gen_settings.dat"));
+  const seed = gen?.data?.v?.seed?.v ?? data?.RandomSeed?.v ?? null;
+  if (typeof seed === "number") out.seed = seed;
+  // 26.x: Data.spawn.pos is an IntArray of three; a list of doubles is also accepted (the tag has been either).
+  const raw = data?.spawn?.v?.pos;
+  const nums = raw?.t === NBT_INT_ARRAY ? raw.v : raw?.t === 9 ? raw.v.map((x) => x?.v) : null;
+  if (Array.isArray(nums) && nums.length === 3 && nums.every((x) => typeof x === "number")) {
+    out.spawn = nums.map((x) => Math.round(x));
+  } else if ([data?.SpawnX?.v, data?.SpawnY?.v, data?.SpawnZ?.v].every((x) => typeof x === "number")) {
+    out.spawn = [data.SpawnX.v, data.SpawnY.v, data.SpawnZ.v];
+  }
+  out.version = data?.DataVersion?.v ?? null;
+  return out;
+}
+
+/** A rule name as both formats spell it, for matching only: minecraft:keep_inventory and keepInventory are the
+ *  same rule, and 26.x renamed several. */
+const ruleKey = (name) => String(name).replace(/^minecraft:/i, "").replace(/[^A-Za-z0-9]/g, "").toLowerCase();
+
+/** The rules owners change most, in both spellings 1.21 and 26.x use (only the ones the world actually has are
+ *  offered, so this list never invents a rule). */
+const COMMON_RULES = new Set([
+  "keepinventory", "dodaylightcycle", "advancetime", "doweathercycle", "advanceweather",
+  "domobspawning", "spawnmobs", "spawnmonsters", "mobgriefing", "donaturalregeneration", "naturalregeneration",
+  "naturalhealthregeneration", "falldamage", "firedamage", "drowningdamage", "pvp", "randomtickspeed",
+  "doimmediaterespawn", "immediaterespawn", "sendcommandfeedback", "commandblockoutput", "showdeathmessages",
+  "announceadvancements", "keepprojectiles", "dotiledrops", "blockdrops", "entitydrops",
+]);
+
+/** The world's saved game rules, name → { value, kind } (`kind` is "bool" for a rule Minecraft stored as a Byte
+ *  and "number" for one stored as an Int). 26.x keeps them in data/minecraft/game_rules.dat, 1.21 and earlier in
+ *  level.dat's Data.GameRules. null when the world has no saved rules yet — which is the truth, not "none set". */
+function savedGameRules(dir) {
+  const world = worldPath(dir);
+  const rules = {};
+  let found = false;
+  const direct = readNbtFile(join(world, "data", "minecraft", "game_rules.dat"));
+  for (const [name, node] of Object.entries(direct?.data?.v ?? {})) {
+    if (typeof node?.v !== "number") continue;
+    const bool = node.t === NBT_BYTE;
+    rules[name] = { value: bool ? (node.v ? "true" : "false") : String(node.v), kind: bool ? "bool" : "number" };
+    found = true;
+  }
+  if (!found) {
+    for (const [name, node] of Object.entries(readNbtFile(join(world, "level.dat"))?.Data?.v?.GameRules?.v ?? {})) {
+      if (typeof node?.v !== "string") continue;
+      rules[name] = { value: node.v, kind: /^(true|false)$/i.test(node.v) ? "bool" : "number" };
+      found = true;
+    }
+  }
+  return found ? rules : null;
+}
+
+/** What a typed answer becomes for this rule: "true"/"false" for a true/false rule, a whole number otherwise.
+ *  null when it can't be one — nothing is sent to the server then. */
+function ruleValue(rule, raw) {
+  const text = String(raw).trim();
+  if (rule.kind === "bool") {
+    if (/^(true|on|yes|1)$/i.test(text) || /^نعم$/.test(text)) return "true";
+    if (/^(false|off|no|0)$/i.test(text) || /^لا$/.test(text)) return "false";
+    return null;
+  }
+  return /^-?\d{1,10}$/.test(text) ? String(Number(text)) : null;
+}
+
+/** `mc-local gamerules [set <rule> <value>]` — the world's own rules, and (while the server runs) changing one
+ *  through its console. A rule is part of the world, not server.properties: Minecraft writes it when it saves,
+ *  so it is set by the running server itself, never by editing a file under it. */
+async function gamerules(dir, action = "list", rule, value) {
+  const act = action || "list";
+  const rules = savedGameRules(dir);
+  if (!rules) {
+    throw new Error(`This world has no game rules yet: Minecraft writes them when it saves. Start the server once (${hint("[1]", "mc-local start")}), stop it, then come back.`);
+  }
+  if (act !== "set") {
+    if (act !== "list") throw new Error(`Unknown gamerules command: ${act}. Use: mc-local gamerules [set <rule> <value>]`);
+    const names = Object.keys(rules).sort();
+    console.log(`Game rules of ${levelName(dir)} (${names.length}) — change one while the server runs: mc-local gamerules set <rule> <value>`);
+    for (const name of names) console.log(`  ${name.padEnd(40)} ${rules[name].value}`);
+    return;
+  }
+  if (!isRunning(dir)) {
+    throw new Error(`Start the server first: a game rule belongs to the world, and Minecraft writes it when it saves, so changing it while the server is stopped means editing its save file. Start it (${hint("[1]", "mc-local start")}), set the rule, and it is saved.`);
+  }
+  const key = Object.keys(rules).find((n) => n === rule) ?? Object.keys(rules).find((n) => ruleKey(n) === ruleKey(rule));
+  if (!key) {
+    const near = Object.keys(rules).filter((n) => ruleKey(n).includes(ruleKey(rule))).slice(0, 5);
+    throw new Error(`There is no game rule called ${rule} in this world${near.length ? `. Did you mean: ${near.join(", ")}?` : `. See them all: ${hint("[G] then [0]", "mc-local gamerules")}`}`);
+  }
+  const v = ruleValue(rules[key], value);
+  if (v === null) {
+    throw new Error(rules[key].kind === "bool"
+      ? `${key} is a true or false rule: give true or false (not '${value}')`
+      : `${key} takes a whole number (not '${value}')`);
+  }
+  await sendCommand(dir, `gamerule ${key} ${v}`);
+  console.log(`Game rule sent: ${key} = ${v}. The server answers in its console window, and saves it with the world.`);
+}
+
+/** Rejects names that could escape the target folder or touch anything but a world folder. A world folder is
+ *  any safe top-level name (level-name may be anything); restore() also requires a level.dat inside it. */
 function safeWorldPath(name) {
   if (name.includes("\\") || name.includes("\0") || /^[a-z]:/i.test(name) || name.startsWith("/")) return null;
   const parts = name.split("/").filter((x) => x !== "");
   if (!parts.length || parts.some((x) => x === "." || x === "..")) return null;
-  return WORLDS.includes(parts[0]) ? parts : null;
+  return WORLD_NAME.test(parts[0]) ? parts : null;
 }
 
 function listBackups(dir) {
@@ -2558,9 +2909,22 @@ async function restore(dir, file, flags = {}) {
   try {
     const { entries, read } = readZipIndex(fd);
     needSpace(dir, entries.reduce((sum, e) => sum + e.size, 0), "restore"); // the backup is unpacked beside the world
+    // Every entry must sit in a world folder, and every world folder in the archive must hold a level.dat: that is
+    // what tells a world apart from mods/, plugins/ or anything else a crafted zip could aim at.
+    const tops = new Map();
     for (const e of entries) {
       const parts = safeWorldPath(e.name);
-      if (!parts) throw new Error(`refusing '${e.name}': backups may only contain ${WORLDS.join("/, ")}/`);
+      if (!parts) throw new Error(`refusing '${e.name}': backups may only contain world folders (letters, digits, - or _)`);
+      if (!tops.has(parts[0])) tops.set(parts[0], new Set());
+      tops.get(parts[0]).add(parts.slice(1).join("/"));
+    }
+    for (const [top, files] of tops) {
+      // Same rule as worldFolders(): a level.dat, or one of the classic names (a world that lost its level.dat).
+      if (!files.has("level.dat") && !WORLDS.includes(top)) throw new Error(`refusing '${top}/': it holds no level.dat, so it is not a world folder`);
+    }
+    for (const e of entries) {
+      const parts = safeWorldPath(e.name);
+      if (!parts) throw new Error(`refusing '${e.name}': backups may only contain world folders`);
       const isDir = e.name.endsWith("/");
       // A bare "world" file would be swapped in where the world folder belongs.
       if (parts.length === 1 && !isDir) throw new Error(`refusing '${e.name}': it is a file, but ${parts[0]} must be a folder`);
@@ -2580,14 +2944,14 @@ async function restore(dir, file, flags = {}) {
       }
       if (!data) throw new Error(`${e.name}: unsupported compression method ${e.method}`);
       if (data.length !== e.size || crc32(data) !== e.crc) throw new Error(`${e.name} is damaged (checksum mismatch)`);
-      if (e.name === "world/level.dat") backupVersion = levelDataVersion(data);
+      if (e.name === `${levelName(dir)}/level.dat`) backupVersion = levelDataVersion(data);
       mkdirSync(dirname(target), { recursive: true });
       writeFileSync(target, data);
     }
     if (!restored.size) throw new Error("the backup has no world folders");
     // A world saved by a newer Minecraft than the one this world is on can't be opened by it, or is damaged
     // when it tries. Going the other way (an older backup) is normal: Minecraft upgrades it on start.
-    const current = existsSync(join(dir, "world", "level.dat")) ? levelDataVersion(readFileSync(join(dir, "world", "level.dat"))) : null;
+    const current = existsSync(join(dir, levelName(dir), "level.dat")) ? levelDataVersion(readFileSync(join(dir, levelName(dir), "level.dat"))) : null;
     if (!flags.force && backupVersion !== null && current !== null && backupVersion > current) {
       throw new Error(`the backup was saved by a newer Minecraft (world format ${backupVersion}) than this world (${current}), ` +
         `and an older server can't open it safely. Update the server first (${hint("[U] Update", "mc-local update")}), ` +
@@ -2796,6 +3160,27 @@ const MENU_TEXT = {
     gsOn: "on", gsOff: "off",
     gsOfflineWarn: "  Careful: with online mode off, anyone can join with a cracked account. Keep it on unless you know every player.",
     gsHardcoreWarn: "  Careful: in hardcore, a player who dies can only watch from then on.",
+    mW: "Worlds (list, create, switch, rename, delete)",
+    wsTitle: "WORLDS",
+    wsNone: "  No world folders yet — the first start makes one.",
+    wsActive: "active",
+    wsPlays: (n) => `  The server plays: ${n}`,
+    ws1: "Create a new world", ws2: "Switch to another world", ws3: "Rename a world", ws4: "Delete a world",
+    wsNewAsk: "  New world name (letters, digits, - or _): ",
+    wsSeedAsk: "  Seed (Enter = random): ",
+    wsTypeAsk: "  Type — default, flat, amplified or large_biomes [default]: ",
+    wsUseAsk: (n) => `  World to play (${n}): `,
+    wsRenAsk: (n) => `  World to rename (${n}): `,
+    wsRenTo: "  New name: ",
+    wsDelAsk: (n) => `  World to delete (${n}): `,
+    wsDelConfirm: (n) => `  Type '${n}' to delete it — it is kept aside, not destroyed: `,
+    wsDelNo: "  Not deleted: the name did not match.",
+    gsRules: "Game rules (keepInventory, doDaylightCycle, mobGriefing, …)",
+    grTitle: "GAME RULES",
+    grNone: "  This world has no game rules saved yet: Minecraft writes them when it saves. Start the server once (and stop it), then come back.",
+    grHint: (n) => `  Type a number, or another rule's name (${n} in all). Enter = back`,
+    grAsk: (name, cur, kind) => `  ${name} — ${kind === "bool" ? "true or false" : "a whole number"} [${cur}]: `,
+    grStartFirst: "  The server must be running: it applies the rule and saves it. Start it ([1]), then change the rule.",
   },
   ar: {
     pressEnter: "\n  اضغط Enter للرجوع إلى القائمة… ",
@@ -2912,6 +3297,27 @@ const MENU_TEXT = {
     gsOn: "مفعّل", gsOff: "متوقف",
     gsOfflineWarn: "  تنبيه: مع إيقاف الوضع الأونلاين يمكن لأي شخص الدخول بحساب غير أصلي. أبقِه مفعّلاً إلا إذا كنت تعرف كل اللاعبين.",
     gsHardcoreWarn: "  تنبيه: في الوضع الصلب، من يموت يشاهد فقط من بعدها.",
+    mW: "العوالم (عرض، إنشاء، تبديل، إعادة تسمية، حذف)",
+    wsTitle: "العوالم",
+    wsNone: "  لا توجد مجلدات عوالم بعد — أول تشغيل ينشئ واحداً.",
+    wsActive: "الحالي",
+    wsPlays: (n) => `  العالَم الذي يلعبه السيرفر: ${n}`,
+    ws1: "إنشاء عالَم جديد", ws2: "التبديل إلى عالَم آخر", ws3: "إعادة تسمية عالَم", ws4: "حذف عالَم",
+    wsNewAsk: "  اسم العالَم الجديد (حروف إنجليزية أو أرقام أو - أو _): ",
+    wsSeedAsk: "  البذرة/Seed (Enter = عشوائية): ",
+    wsTypeAsk: "  النوع — default أو flat أو amplified أو large_biomes [default]: ",
+    wsUseAsk: (n) => `  العالَم الذي تريد لعبه (${n}): `,
+    wsRenAsk: (n) => `  العالَم الذي تريد إعادة تسميته (${n}): `,
+    wsRenTo: "  الاسم الجديد: ",
+    wsDelAsk: (n) => `  العالَم الذي تريد حذفه (${n}): `,
+    wsDelConfirm: (n) => `  اكتب '${n}' لحذفه — يُحفظ جانباً ولا يُمحى: `,
+    wsDelNo: "  لم يُحذف: الاسم غير مطابق.",
+    gsRules: "قواعد اللعبة (keepInventory و doDaylightCycle و mobGriefing …)",
+    grTitle: "قواعد اللعبة",
+    grNone: "  لا توجد قواعد لعبة محفوظة لهذا العالَم بعد: ماينكرافت يكتبها عند الحفظ. شغّل السيرفر مرة واحدة (ثم أوقفه) وارجع.",
+    grHint: (n) => `  اكتب رقماً، أو اسم قاعدة أخرى (المجموع ${n}). Enter = رجوع`,
+    grAsk: (name, cur, kind) => `  ${name} — ${kind === "bool" ? "true/false (أو نعم/لا)" : "رقم صحيح"} [${cur}]: `,
+    grStartFirst: "  يجب أن يكون السيرفر يعمل: هو الذي يطبّق القاعدة ويحفظها. شغّله ([1]) ثم غيّر القاعدة.",
     langSet: "  لغة القائمة: العربية. (رسائل الأوامر نفسها تبقى بالإنجليزية.)",
   },
 };
@@ -2983,9 +3389,11 @@ async function menu(dir) {
         const mark = up ? dim(rule.live ? t.gsNow : t.gsRestart) : "";
         console.log(`  ${amber(`[${i + 1}]`)} ${t.gs[rule.key].padEnd(20)} ${shown(rule)}${mark}`);
       });
+      console.log(`  ${amber("[0]")} ${t.gsRules}`);
       console.log(`  ${dim(t.back)}`);
       const pick = await askLine(t.gsPick);
       if (!pick) return;
+      if (pick === "0") { await gameRulesScreen(); continue; }
       const rule = /^\d+$/.test(pick) ? GAME_SETTINGS[Number(pick) - 1] : null;
       if (!rule) { console.log(red(t.invalid)); continue; }
       const label = t.gs[rule.key];
@@ -3006,6 +3414,86 @@ async function menu(dir) {
         await run("command", "--", `${rule.key} ${v.file}`);
         console.log(green(t.gsLive(label, v.shown)));
       } else console.log(green(t.gsSaved(label, v.shown)));
+    }
+  };
+
+  /** [W]: worlds — what is here, make one, play another, rename, delete. Each action runs the `worlds` command
+   *  itself, so the checks live in one place and a refusal can't be dodged from the menu. */
+  const worldsScreen = async () => {
+    for (;;) {
+      const t = T();
+      const active = levelName(dir);
+      const here = listWorlds(dir);
+      console.log(`\n  ${amber(t.wsTitle)}  ${dim("· " + dir)}`);
+      if (!here.length) console.log(dim(t.wsNone));
+      for (const w of here) {
+        console.log(`  ${dim("·")} ${w.folder.padEnd(22)} ${(w.active ? green(t.wsActive) : "").padEnd(8)} ${humanBytes(w.size)}${w.dim ? dim(`  (${w.dim})`) : ""}`);
+      }
+      console.log(dim(t.wsPlays(active)));
+      console.log();
+      console.log(`  ${amber("[1]")} ${t.ws1}`);
+      console.log(`  ${amber("[2]")} ${t.ws2}`);
+      console.log(`  ${amber("[3]")} ${t.ws3}`);
+      console.log(`  ${amber("[4]")} ${t.ws4}   ${dim(t.back)}`);
+      const pick = await askLine(t.gsPick);
+      if (!pick) return;
+      const names = worldBaseNames(dir).join(", ");
+      if (pick === "1") {
+        const name = await askLine(t.wsNewAsk);
+        if (!name) continue;
+        const seed = await askLine(t.wsSeedAsk);
+        const type = await askLine(t.wsTypeAsk);
+        const args = ["worlds", "new", name];
+        if (seed) args.push("--seed", seed);
+        if (type) args.push("--type", type);
+        await run(...args);
+        continue;
+      }
+      if (pick === "2") {
+        const name = await askLine(t.wsUseAsk(names));
+        if (name) await run("worlds", "use", name);
+        continue;
+      }
+      if (pick === "3") {
+        const from = await askLine(t.wsRenAsk(names));
+        if (!from) continue;
+        const to = await askLine(t.wsRenTo);
+        if (to) await run("worlds", "rename", from, to);
+        continue;
+      }
+      if (pick === "4") {
+        const name = await askLine(t.wsDelAsk(names));
+        if (!name) continue;
+        // Typed twice on purpose: the folder is kept aside, but this still has to be a decision, not a slip.
+        if ((await askLine(t.wsDelConfirm(name))).trim() !== name) { console.log(red(t.wsDelNo)); continue; }
+        await run("worlds", "delete", name, "--yes");
+        continue;
+      }
+      console.log(red(t.invalid));
+    }
+  };
+
+  /** [G] → [0]: the world's game rules. Read from the world's own save (never a hardcoded list), and changed
+   *  through the running server's console, because a rule is part of the world, not server.properties. */
+  const gameRulesScreen = async () => {
+    for (;;) {
+      const t = T();
+      const rules = savedGameRules(dir);
+      if (!rules) { console.log(red(t.grNone)); return; }
+      const names = Object.keys(rules); // the order Minecraft wrote them in
+      const common = names.filter((n) => COMMON_RULES.has(ruleKey(n)));
+      const shown = common.length ? common : names.slice(0, 20);
+      console.log(`\n  ${amber(t.grTitle)}  ${dim("· " + levelName(dir))}`);
+      shown.forEach((n, i) => console.log(`  ${amber(`[${i + 1}]`)} ${n.padEnd(38)} ${rules[n].value}`));
+      console.log(dim(t.grHint(names.length)));
+      const pick = await askLine(t.gsPick);
+      if (!pick) return;
+      const name = /^\d+$/.test(pick) ? shown[Number(pick) - 1] : names.find((n) => ruleKey(n) === ruleKey(pick));
+      if (!name) { console.log(red(t.invalid)); continue; }
+      const typed = await askLine(t.grAsk(name, rules[name].value, rules[name].kind));
+      if (!typed) { console.log(dim(t.gsUnchanged)); continue; }
+      if (!isRunning(dir)) { console.log(red(t.grStartFirst)); continue; } // asked now: it may have started or stopped
+      await run("gamerules", "set", name, typed);
     }
   };
 
@@ -3064,6 +3552,7 @@ async function menu(dir) {
     const modded = hasJar && ["fabric", ...MODDED].includes(cfg.type);
     if (modded) console.log(`  ${item("M", t.mM)}`);
     console.log(`  ${item("G", t.mG)}`);
+    console.log(`  ${item("W", t.mW)}`);
     console.log(`  ${item("U", t.mU)}   ${item("L", t.mL)}   ${item(0, t.m0)}`);
     if (broken) console.log(`  ${item("R", t.mR)}`);
     console.log(dim(t.eula));
@@ -3223,6 +3712,9 @@ async function menu(dir) {
       case "g":
         await gameSettings();
         break;
+      case "w":
+        await worldsScreen();
+        break;
       case "p": {
         const on = readProperty(dir, "white-list") === "true";
         const list = (names) => (names.length ? names.join(", ") : dim(t.nobody));
@@ -3280,6 +3772,7 @@ const OPTIONS = {
   "backup-every": { type: "string" }, keep: { type: "string" }, auto: { type: "boolean" }, share: { type: "string" }, lang: { type: "string" },
   "accept-eula": { type: "boolean" }, "auto-restart": { type: "string" }, "start-timeout": { type: "string" }, watchdog: { type: "string" }, motd: { type: "string" },
   "when-empty": { type: "boolean" }, cancel: { type: "boolean" }, "restart-daily": { type: "string" },
+  seed: { type: "string" }, type: { type: "string" }, yes: { type: "boolean" },
 };
 
 /** `command` sends the rest of the line exactly as typed. Minecraft commands are full of negative numbers
@@ -3318,7 +3811,7 @@ try {
 const { values: flags, positionals } = parsed;
 const cmd = flags.help ? "help" : positionals[0] || "help";
 /** How many words each command takes after its name; one more is a mistake, not something to ignore. */
-const MAX_ARGS = { menu: 1, init: 1, start: 1, console: 1, stop: 1, restart: 1, status: 1, backup: 1, restore: 1, install: 2, java: 1, update: 1, mods: 2, help: Infinity, command: Infinity };
+const MAX_ARGS = { menu: 1, init: 1, start: 1, console: 1, stop: 1, restart: 1, status: 1, backup: 1, restore: 1, install: 2, java: 1, update: 1, mods: 2, worlds: 4, gamerules: 4, help: Infinity, command: Infinity };
 if (positionals.length - 1 > (MAX_ARGS[cmd] ?? Infinity)) {
   const extra = positionals[MAX_ARGS[cmd] + 1];
   console.error(`Error: unexpected '${extra}' after 'mc-local ${positionals.slice(0, MAX_ARGS[cmd] + 1).join(" ")}'.` +
@@ -3364,6 +3857,12 @@ try {
       break;
     case "mods":
       mods(dir, positionals[1], positionals[2]);
+      break;
+    case "worlds":
+      worlds(dir, positionals[1], positionals[2], positionals[3], flags);
+      break;
+    case "gamerules":
+      await gamerules(dir, positionals[1], positionals[2], positionals[3]);
       break;
     case "backup":
       await backup(dir, { auto: !!flags.auto });

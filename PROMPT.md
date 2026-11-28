@@ -18,6 +18,7 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   Menu: [1] Start [2] Stop [3] Restart [4] Send command [5] Install/change version [6] Backup/restore
   [7] Settings (RAM, port, backups, sharing, restarts) [8] Get Java [9] Open folder [P] Players (whitelist, ops)
   [G] Game settings (motd, difficulty, gamemode, max players, pvp, view/simulation distance, hardcore, online mode)
+  [W] Worlds (list, create [--seed/--type], switch, rename, delete — kept aside, never destroyed)
   [U] Update to the newest (backs up first) [L] Arabic/English [0] Exit; [M] Mods appears only on a
   Fabric/Forge/NeoForge server; [R] Repair settings appears only when
   mc-local.json is broken (the menu shows the problem and stays open; [R] or `mc-local init` keeps what can still be read and copies the old file to mc-local.json.bad-<time>).
@@ -67,6 +68,16 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   latest, from promotions_slim.json, Minecraft 1.17+. The loader version is saved as "loader".
 - update: refuses while running; no-op when already newest; backs the worlds up FIRST (a failed backup stops it);
   then the newest jar of the same type; then the Java it needs when mc-local manages Java (none chosen or <dir>/java).
+- [W] Worlds: `mc-local worlds [new <name> --seed --type | use <name> | rename <old> <new> | delete <name> --yes]`.
+  A world is level-name (server.properties, default world) plus <name>_nether and <name>_the_end; worldFolders() finds
+  them by their level.dat, so any level-name works. new/use/rename/delete refuse while the server runs (it holds the
+  world open and rewrites server.properties). new only writes level-name/level-type (minecraft:… names)/level-seed —
+  Minecraft builds the world at the next start, mc-local never generates one. Names: 1-32 of [A-Za-z0-9_-], so they are
+  safe folder names. delete never destroys: the folders move into deleted-<name>-<time>/, it refuses the active world,
+  and the CLI needs the typed name (the menu asks for it) or --yes.
+- backup covers every world folder in the folder (worldFolders()), so a second world is not silently left out; restore
+  accepts any safe top-level folder that holds a level.dat in the archive (still refusing server.jar, mods/, .. and
+  absolute paths), and its newer-Minecraft check compares the active level-name's level.dat.
 - [P] Players: whitelist on/off (server.properties while stopped, console command while running); add/remove/op/deop
   only while running; names must be 3-16 of [A-Za-z0-9_] so typed text can't add a second command.
 - [G] Game settings: GAME_SETTINGS (mc-local.mjs) drives one screen for motd, difficulty, gamemode, max-players, pvp,
