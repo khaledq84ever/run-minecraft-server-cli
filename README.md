@@ -5,9 +5,8 @@
 # run-minecraft-server-cli
 
 **Start, stop & control a Minecraft server — one double-click or one command.**
-شغّل وتحكّم بسيرفر ماينكرافت — بضغطة واحدة أو بأمر واحد.
 
-Made by the [CraftHost](https://crafthost-production.up.railway.app) team — free Minecraft hosting, English + Arabic.
+Made by the [CraftHost](https://crafthost-production.up.railway.app) team — free Minecraft hosting.
 
 <p align="center">
   <img src="assets/logo.svg" alt="logo" width="220">
@@ -97,7 +96,7 @@ line rather than opening a menu.
   [G] Game settings (name, difficulty, game mode, players, PvP, view distance, hardcore, online mode)
   [W] Worlds (list, create, switch, rename, delete)
   [M] Mods (turn on/off, remove)         ← only on a Fabric, Forge or NeoForge server
-  [U] Update to the newest Minecraft (backs up first)   [L] العربية   [0] Exit
+  [U] Update to the newest Minecraft (backs up first)   [0] Exit
 ```
 
 First run: press **Enter** and it sets up the newest Paper server and the Java it needs (Temurin from adoptium.net,
@@ -106,10 +105,6 @@ anywhere may join. Then **[1]** starts it; that window is the server console —
 the menu. With sharing on, the console shows **`Friends anywhere can join: bore.pub:NNNNN`** — your friends add
 that address in Minecraft (Multiplayer → Add Server). No account, no router settings; the address changes each
 start. Friends on the same Wi-Fi can always use your PC's local address (shown in the menu).
-**[L]** switches the menu to Arabic (القائمة بالعربية) and back; `--lang ar` sets it from the command line. Only the
-menu is translated: messages from the commands it runs stay English. Arabic needs a terminal that shows right-to-left
-text (macOS Terminal and most Linux terminals do; the Windows console and Windows Terminal may show the letters in the
-wrong order).
 **[P] Players** shows who is allowed, who is an operator, and who is banned (players and IPs), turns the whitelist on
 or off, and adds or removes players and operators or bans and pardons them (those actions need the server running,
 because Minecraft checks the account). A name that isn't a Minecraft name, or text that isn't a valid IP address, is
@@ -121,7 +116,7 @@ uuid and every other field. Adding an operator offline is refused: only the runn
 and mc-local will not invent one.
 **[G] Game settings** edits the nine settings owners change most in `server.properties` — server name, difficulty,
 game mode, max players, PvP, view distance, simulation distance, hardcore and online mode. Every answer is checked
-before it is written (a bad one changes nothing and says what is allowed; the name may be Arabic and keeps § colours).
+before it is written (a bad one changes nothing and says what is allowed; § colours work).
 While the server runs, difficulty is applied at once through its console and the other eight ask you to stop first — a
 running Minecraft server keeps them in memory and writes `server.properties` itself, so a change made under it could
 vanish. Turning online mode off, or hardcore on, prints a plain warning first.
@@ -205,7 +200,7 @@ node mc-local.mjs init --backup-every 60 --keep 24   # automatic hourly backups 
 node mc-local.mjs init --auto-restart off   # after a crash it starts again by itself (5 s, 30 s, 2 min); off = don't
 node mc-local.mjs init --start-timeout 30   # not "Done" after 30 min (default 10; Forge/NeoForge 20)? stop it, saved, and say why; 0 = no limit
 node mc-local.mjs init --watchdog off      # freeze watch (default on): quiet 2 min → asks 'list'; silent 5 min → thread dump in logs/hang-*.txt, ended, started again
-node mc-local.mjs init --motd "Alex's server"  # the name players see in their server list (default "My Minecraft Server"; Arabic and § colours work); server stopped
+node mc-local.mjs init --motd "Alex's server"  # the name players see in their server list (default "My Minecraft Server"; § colours work); server stopped
 node mc-local.mjs init --share on       # friends anywhere can join: start prints a bore.pub address (--share off to stop)
 node mc-local.mjs status                # running? version, port, join addresses, last backup
 node mc-local.mjs stop                  # saves the world, waits for exit
@@ -215,12 +210,6 @@ node mc-local.mjs menu                  # the interactive menu
 In the menu, **[7] Settings** asks the same at the end: answer **y** to "More settings" to set the start time limit, the freeze watch and the daily restart.
 
 While the server runs, **[U]** offers **[1] Update when nobody is playing** (the same as `update --when-empty`) or **[2] Stop it now and update**; a waiting update shows at the top of the menu, and [U] cancels it.
-
-**بالعربية — السيرفر يصلح نفسه:** أثناء التشغيل (`start`) يعيد mc-local تشغيل السيرفر بعد الانهيار ويشرح السبب
-(`--auto-restart`)، ويوقف سيرفراً لا يكتمل تشغيله بعد مهلة مع حفظ العالم (`--start-timeout`)، ويراقب السيرفر
-المتجمّد ويعيد تشغيله (`--watchdog`)، ويعيد التشغيل يومياً في ساعة تختارها مع تنبيه اللاعبين في الدردشة
-(`--restart-daily 04:00`)، ويحدّث عندما لا يلعب أحد دون طرد أي لاعب (`update --when-empty`، والإلغاء بـ `--cancel`).
-كل ذلك متاح من القائمة أيضاً: **[7]** الإعدادات ← "إعدادات أخرى"، و **[U]** أثناء التشغيل.
 
 **Newest by default:** a new folder is set up for the newest Minecraft (26.3 today), and the menu's first screen
 offers to install it — newest Paper plus **Java 25** — with one Enter. `start` also fetches the Java a server
@@ -301,6 +290,10 @@ over hosts and connections that misbehave (drops, corrupt files, HTTP 500, web p
 connection, one host down while its second source works, two installs at once, an install killed half-way). It uses stand-ins for the download hosts, so it is
 safe to loop.
 
+**Every menu key, verified end to end:** `node tests/stress/menu-stress.mjs real 3` drives one real server through
+every path — start/console/stop, command + hot backup + stop, restart, settings, backup/restore, install/java, junk
+input and a closed input — with real keystrokes in and the menu's real output checked. The `every_key_screen` path opens
+[4] [7] [P] [G] [W] [U] in turn and fails if any of them changes something or does not return to the menu.
 **Real stress test of the menu:** `npm run stress` sets up a real Paper server with the project's own `install` and
 `java` commands, then drives every menu path 100 times against it (hours). `npm run stress:net` installs each
 server type and Java through the menu. On real Windows: Actions → *real menu stress* → Run workflow (opens the

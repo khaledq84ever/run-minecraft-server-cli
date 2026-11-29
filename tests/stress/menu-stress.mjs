@@ -287,17 +287,12 @@ const MORE_PATHS2 = {
         throw new Error(`${what} (${key}) changed something just by being opened:\n` + m.since(i)().slice(-400));
       }
     }
-    // [L] switches language and back — the screen must actually change script. Sent up to three times: the key can
-    // land while the previous redraw is still arriving, and a lost keypress is a test artefact, not a menu fault.
+    // [L] is gone (English only): pressing it must be refused as an invalid choice, and the menu must stay English.
     let i = m.mark();
-    for (let attempt = 0; attempt < 3; attempt++) {
-      m.send("L");
-      try { await waitFor(m.since(i), /اختر/, 10_000); break; } catch (e) { if (attempt === 2) throw e; }
-    }
-    if (!/سيرفر ماينكرافت/.test(m.since(i)())) throw new Error("[L] did not switch the menu to Arabic");
-    const j2 = m.mark();
     m.send("l");
-    await waitFor(m.since(j2), /MINECRAFT SERVER/, 15_000);
+    await waitFor(m.since(i), /Not a valid choice/, 10_000);
+    if (/[\u0600-\u06FF]/.test(m.since(i)())) throw new Error("the menu still shows Arabic text");
+    if (/Press Enter/.test(m.since(i)())) { const k = m.mark(); m.send(""); await m.prompt(k); }
     // [8] (get Java) has its own path (install_java): it can download, which is not what this walk is about.
     m.send("0");
     if ((await m.exited) !== 0) throw new Error("menu exit code");
@@ -310,11 +305,14 @@ async function junkOnce(ctx) {
   {
     const m = openMenu(ctx.dir);
     await m.prompt(0);
-    const junk = ["", "x", "99", "-1", "\" & echo pwned", "1; rm -rf /", "%PATH%", "ñ", " 5 "];
+    // Note: "x" is NOT junk any more — it opens [X] Plugins on a Paper server (since v1.36.0). "z" is unused.
+    const junk = ["", "z", "99", "-1", "\" & echo pwned", "1; rm -rf /", "%PATH%", "ñ", " 5 "];
     for (const j of junk) {
       const i = m.mark(); m.send(j);
-      await waitFor(m.since(i), /Not a valid choice|Press Enter|Choose 0-9|Server type|Already running|Folder:/, 10_000);
+      await waitFor(m.since(i), /Not a valid choice|Press Enter|Choose 0-9|Server type|Already running|Folder:|Mod number/, 10_000);
       if (/Server type/.test(m.since(i)())) { m.send("9"); await waitFor(m.since(i), /Not a valid choice/, 10_000); } // " 5 " → install menu; bail out
+      // " 5 " can also reach the mods/plugins screen on a modded/Paper server: Enter leaves it.
+      if (/Mod number/.test(m.since(i)())) { m.send(""); await waitFor(m.since(i), /Press Enter/, 10_000); }
       if (/Press Enter/.test(m.since(i)())) { const k = m.mark(); m.send(""); await m.prompt(k); }
     }
     m.send("9");

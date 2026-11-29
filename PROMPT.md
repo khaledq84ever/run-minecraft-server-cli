@@ -11,7 +11,7 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   (Windows, macOS, Linux). Commands: menu, init, install <paper|vanilla|fabric|purpur|forge|neoforge> <version|latest>,
   java [version], start, stop, restart, status, command <cmd>, backup, restore [zip], update,
   mods [list | off|on|remove <number or name>].
-  Options: --dir, --java, --ram, --port, --share on|off, --backup-every <min>, --keep <n>, --lang en|ar, --force,
+  Options: --dir, --java, --ram, --port, --share on|off, --backup-every <min>, --keep <n>, --force,
   --print-url.
 - Double-click launchers that open the interactive menu: Minecraft-Server.bat (Windows),
   Minecraft-Server.command (macOS), minecraft-server.sh (Linux); the server lives in ./server.
@@ -21,7 +21,7 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   [W] Worlds (list, create [--seed/--type], switch, rename, delete — kept aside, never destroyed)
   [G] then [0] Game rules (the world's own rules, changed through the running server's console);
   `mc-local gamerules [set <rule> <value>]` is the command form; status adds the world's seed and spawn point
-  [U] Update to the newest (backs up first) [L] Arabic/English [0] Exit; [M] Mods appears only on a
+  [U] Update to the newest (backs up first) [0] Exit; [M] Mods appears only on a
   Fabric/Forge/NeoForge server; [R] Repair settings appears only when
   mc-local.json is broken (the menu shows the problem and stays open; [R] or `mc-local init` keeps what can still be read and copies the old file to mc-local.json.bad-<time>).
 - ch-cli.mjs — CLI for the CraftHost web panel (login, list, status, start/stop/restart, logs over WebSocket,
@@ -83,11 +83,11 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   detectable from the name or the CRC, so restore now refuses any top folder whose level.dat is missing FROM THE
   ARCHIVE while the same folder ON DISK has one — that combination only happens with a damaged archive, and restoring
   it would replace a playable world with an unplayable one while reporting success. A world that genuinely lost its
-  level.dat (the classic world/world_nether names) can still be backed up and restored, and the Arabic end-to-end test
-  that depends on that still passes.
+  level.dat (the classic world/world_nether names) can still be backed up and restored, and the Unicode-path
+  end-to-end test that depends on that still passes.
 - fuzz/property (v1.37.0, extended v1.38.0/v1.39.0): MC_LOCAL_FUZZ_N drives (a) mutation fuzz on a real NBT file and a real PNG
   header, (b) hostile command lines (random pools of flags/values incl. "", "-", "--", "..", "/etc/passwd", 300-char
-  strings, Arabic): every run must exit 0/1/2 and never print a stack line, TypeError, [object Object], undefined or
+  strings, non-Latin text): every run must exit 0/1/2 and never print a stack line, TypeError, [object Object], undefined or
   ERR_*; interactive commands (menu/console/start) are excluded because waiting for a keyboard is not a fuzz case, and
   NUL cannot appear in argv at all. Plus property tests: compareVersions is reflexive/antisymmetric/transitive
   (1.21.9 < 1.21.11, "1.20" == "1.20.0") and player names are 3-16 of A-Za-z0-9_. An empty --dir is now an error
@@ -164,7 +164,7 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   has it (1.21.5+ and 26.x), else level.dat's Data.GameRules — so the list is never hardcoded and a Byte rule reads as
   true/false while an Int rule reads as a number. Setting one requires the running server (a rule belongs to the world
   and Minecraft writes it when it saves, so it is never written behind a live server); the value is checked first
-  (true/false/on/off/نعم/لا or a whole number), the name must be a plain rule name, and only then is
+  (true/false/on/off or a whole number), the name must be a plain rule name, and only then is
   `gamerule <name> <value>` sent. An unknown rule names close matches. The message says the rule was *sent* — the
   server's own confirmation appears in its console; mc-local does not claim the server accepted it.
 - [P] Players: whitelist on/off (server.properties while stopped, console command while running); add/remove/op/deop/
@@ -254,17 +254,19 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
 - Download fallback: Java from Adoptium's GitHub releases when api.adoptium.net fails; vanilla from
   launchermeta/launcher.mojang.com when piston-meta/piston-data fail (same hash, the switch is said). Other hosts
   have no official second source: a plain "<host> is not answering right now" — never an unofficial mirror.
-- Arabic menu: every menu word is in MENU_TEXT (en, ar); yes/no also accepts نعم/لا; commands' own messages stay
-  English. Opt-in because the Windows console / Windows Terminal don't lay out right-to-left text (unverified there).
-
-## Tests (all must stay green)
+- English only (v1.44.0): the Arabic menu, `--lang` and the [L] key were removed at the user's request. MENU_TEXT
+  has one language; yes/no accepts y/yes/on and n/no/off; a `lang` key left in an older mc-local.json is ignored.
 - npm test — offline: fake Java (fake-java.cjs), mock CraftHost API, a --import fetch preload (flaky-fetch.mjs)
   that simulates broken downloads, Windows-only .bat tests.
 - npm run test:live — real downloads + real Paper boot (RUN_NETWORK_TESTS=1, RUN_BOOT_TEST=1, RUN_JAVA_DOWNLOAD_TEST=1).
 - npm run stress:install — offline install stress: every install scenario x100 over stand-in download hosts
   (tests/helpers/mock-hosts.mjs, MOCK_FAULT modes). Never loop real downloads.
 - npm run stress — REAL menu stress: every menu command x100 against a real Paper server set up with the project's
-  own install + java; on Windows the menu is opened through Minecraft-Server.bat.
+  own install + java; on Windows the menu is opened through Minecraft-Server.bat. Paths: start/console/stop,
+  command+hot backup+stop, restart, settings, backup/restore, install/java, junk+EOF, and `every_key_screen` (one menu,
+  every key in turn — [4] [7] [P] [G] [W] [U] — each must open its own screen, change nothing, and return). The
+  walk learnt two things the hard way: Enter is "yes" on [U]'s Y/n prompt (so it must answer `n`), and a generic
+  "press Enter until the menu returns" leaks keystrokes into the main menu as invalid choices.
 - CI (.github/workflows/test.yml): offline on ubuntu/windows/macos, Java download on all three, live boot.
   Manual workflow "real menu stress" (n, paths, version) runs the stress on real Windows + Linux.
 - Every bug fix gets a regression test that fails on the old code — prove it before merging.

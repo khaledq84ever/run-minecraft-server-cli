@@ -81,7 +81,6 @@ Options:
   --share on|off          Let friends anywhere join through a free tunnel (bore.pub): start prints the address
   --backup-every <min>    While running, back up every <min> minutes (0 = off) as backup-auto-*.zip
   --keep <n>              Keep the newest <n> automatic backups (default 10); manual ones are never deleted
-  --lang en|ar            The menu's language (English or Arabic); [L] in the menu switches it
   --auto-restart on|off   After a crash, start the server again (default on; waits 5 s, 30 s, 2 min; gives up
                           after 3 crashes in 10 minutes). Ctrl+C or 'mc-local stop' cancels a waiting restart
   --start-timeout <min>   If the server has not finished starting after <min> minutes, stop it (saving first) and
@@ -110,7 +109,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.43.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.44.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -180,11 +179,10 @@ const CONFIG_RULES = {
   backup_copy_to: [(v) => v === undefined || (typeof v === "string" && v.trim() !== "" && !/["\r\n]/.test(v)), "a folder path, or leave it out", "mc-local init --copy-to <folder>|off"],
   type: [(v) => v === CUSTOM_TYPE || SERVER_TYPES.includes(v), `one of ${SERVER_TYPES.join(", ")} (or ${CUSTOM_TYPE})`, "mc-local install <type> <version>"],
   // Part of a path under libraries/: digits first, no slashes.
-  lang: [(v) => v === undefined || v === "en" || v === "ar", '"en" or "ar"', "mc-local init --lang en|ar"],
   loader: [(v) => v === undefined || (typeof v === "string" && /^\d[\w.+-]*$/.test(v)), 'a Forge/NeoForge version like "26.3.0.113"', "mc-local install <type> <version>"],
   version: [(v) => typeof v === "string" && v !== "", 'a version in quotes, like "1.21.1"', "mc-local install <type> <version>"],
 };
-const FLAG_KEYS = { ram: "ram_mb", port: "port", "backup-every": "backup_every_min", keep: "backup_keep", share: "share", java: "java", lang: "lang", "auto-restart": "auto_restart", "start-timeout": "start_timeout_min", watchdog: "watchdog", "restart-daily": "restart_daily", "copy-to": "backup_copy_to" };
+const FLAG_KEYS = { ram: "ram_mb", port: "port", "backup-every": "backup_every_min", keep: "backup_keep", share: "share", java: "java", "auto-restart": "auto_restart", "start-timeout": "start_timeout_min", watchdog: "watchdog", "restart-daily": "restart_daily", "copy-to": "backup_copy_to" };
 /** The settings the given command-line flags are about to replace (so a bad saved value doesn't block its own fix). */
 const replacedBy = (flags) => Object.keys(FLAG_KEYS).filter((f) => flags[f] !== undefined).map((f) => FLAG_KEYS[f]);
 
@@ -250,7 +248,7 @@ function describeSettings(all) {
   const say = { ram_mb: (v) => `RAM ${v} MB`, port: (v) => `port ${v}`, share: (v) => `sharing ${v ? "on" : "off"}`,
     backup_every_min: (v) => (v ? `backup every ${v} min` : "automatic backups off"), backup_keep: (v) => `keep ${v} backups`,
     auto_restart: (v) => `restart after a crash ${v ? "on" : "off"}`, watchdog: (v) => `freeze watch ${v ? "on" : "off"}`,
-    start_timeout_min: (v) => `start time limit ${v ? v + " min" : "none"}`, lang: (v) => `language ${v}`,
+    start_timeout_min: (v) => `start time limit ${v ? v + " min" : "none"}`,
     java: (v) => `Java ${v}`, type: (v) => `type ${v}`, version: (v) => `version ${v}`, loader: (v) => `loader ${v}` };
   return Object.entries(values).map(([k, v]) => (say[k] ? say[k](v) : `${k} ${v}`)).join(", ");
 }
@@ -342,11 +340,6 @@ function applyFlags(dir, cfg, flags) {
   if (flags.watchdog !== undefined) {
     if (!/^(on|off)$/i.test(flags.watchdog)) throw new Error("--watchdog must be on or off");
     cfg.watchdog = /^on$/i.test(flags.watchdog);
-    changed = true;
-  }
-  if (flags.lang !== undefined) {
-    if (!/^(en|ar)$/i.test(flags.lang)) throw new Error("--lang must be en or ar");
-    cfg.lang = flags.lang.toLowerCase();
     changed = true;
   }
   if (flags["backup-every"] !== undefined) { cfg.backup_every_min = positiveInt("backup-every", flags["backup-every"], 10_080, 0); changed = true; }
@@ -1214,7 +1207,7 @@ async function init(dir, flags, { quiet = false } = {}) {
     console.log(`Server name set: ${clean}`);
   }
   if (quiet) return;
-  if (existed && ["ram", "port", "java", "backup-every", "keep", "share", "lang", "auto-restart", "start-timeout", "watchdog", "restart-daily"].some((f) => flags[f] !== undefined)) {
+  if (existed && ["ram", "port", "java", "backup-every", "keep", "share", "auto-restart", "start-timeout", "watchdog", "restart-daily"].some((f) => flags[f] !== undefined)) {
     return console.log(`Settings saved: RAM ${cfg.ram_mb} MB, port ${cfg.port}, ` +
       (cfg.backup_every_min > 0 ? `backup every ${cfg.backup_every_min} min (keep ${cfg.backup_keep})` : "automatic backups off") +
       `, sharing with friends anywhere ${cfg.share ? "on" : "off"}, restart after a crash ${cfg.auto_restart === false ? "off" : "on"}, freeze watch ${cfg.watchdog === false ? "off" : "on"}, ` +
@@ -3261,8 +3254,8 @@ function savedGameRules(dir) {
 function ruleValue(rule, raw) {
   const text = String(raw).trim();
   if (rule.kind === "bool") {
-    if (/^(true|on|yes|1)$/i.test(text) || /^نعم$/.test(text)) return "true";
-    if (/^(false|off|no|0)$/i.test(text) || /^لا$/.test(text)) return "false";
+    if (/^(true|on|yes|1)$/i.test(text)) return "true";
+    if (/^(false|off|no|0)$/i.test(text)) return "false";
     return null;
   }
   return /^-?\d{1,10}$/.test(text) ? String(Number(text)) : null;
@@ -3945,8 +3938,7 @@ function lineInput() {
   };
 }
 
-/** The menu's words. English is the default; Arabic is chosen with [L] (or --lang ar). Only the menu is
- *  translated: messages printed by the commands it runs stay English. Digits stay Western. */
+/** The menu's words, in English. */
 const MENU_TEXT = {
   en: {
     pressEnter: "\n  Press Enter to return to the menu… ",
@@ -3976,7 +3968,7 @@ const MENU_TEXT = {
     m1: "Start server", m2: "Stop server", m3: "Restart server", m4: "Send a command",
     m5: "Install / change version", m6: "Back up / restore", m7: "Settings (RAM, port, backups, sharing, restarts)",
     m8: "Get Java automatically", m9: "Open server folder", mP: "Players (whitelist, operators)",
-    mU: "Update to the newest Minecraft (backs up first)", m0: "Exit", mL: "العربية",
+    mU: "Update to the newest Minecraft (backs up first)", m0: "Exit",
     mR: "Repair the settings (what can be read is kept; the old file too)",
     mB: "Back to the server list",
     pickTitle: "CHOOSE A SERVER",
@@ -4049,7 +4041,6 @@ const MENU_TEXT = {
     nameAsk: "  Player name: ",
     nameBad: (n) => `  '${n}' is not a Minecraft player name (3-16 letters, numbers or _).`,
     folderAt: (d) => `  Folder: ${d}`,
-    langSet: "  Menu language: English.",
     mM: "Mods (turn on/off, remove)",
     mX: "Plugins (turn on/off, remove)",
     modsIn: (ty, v, d, kind = "mods") => `  ${kind === "plugins" ? "Plugins" : "Mods"} in ${d} — they must be ${ty} ${kind} for Minecraft ${v}:`,
@@ -4120,182 +4111,10 @@ const MENU_TEXT = {
     grAsk: (name, cur, kind) => `  ${name} — ${kind === "bool" ? "true or false" : "a whole number"} [${cur}]: `,
     grStartFirst: "  The server must be running: it applies the rule and saves it. Start it ([1]), then change the rule.",
   },
-  ar: {
-    pressEnter: "\n  اضغط Enter للرجوع إلى القائمة… ",
-    javaAuto: (n) => `\n  جارٍ تثبيت Java ${n} لهذا السيرفر تلقائياً (مرة واحدة، حوالي 60 MB)…`,
-    javaAsk: (n) => `\n  تنزيل Java ${n} في هذا المجلد الآن (حوالي 60 MB)؟ [Y/n] `,
-    noServer: "\n  لا يوجد سيرفر مثبّت بعد — اختر [5] أولاً.",
-    noServerShort: "  لا يوجد سيرفر مثبّت بعد — اختر [5] أولاً.",
-    consoleHint: "\n  وحدة تحكم السيرفر — اكتب stop للحفظ والرجوع إلى القائمة.\n",
-    consoleHintNoMenu: "\n  وحدة تحكم السيرفر — اكتب أوامر السيرفر هنا؛ و stop يحفظ العالم ويوقفه.\n",
-    welcome: "\n  أهلاً! لا يوجد سيرفر ماينكرافت في هذا المجلد بعد.",
-    setupAsk: "  تجهيز أحدث سيرفر ماينكرافت (Paper) مع Java الخاص به الآن؟ [Y/n] ",
-    shareAskFirst: "\n  السماح للأصدقاء في أي مكان بالدخول عبر الإنترنت (نفق مجاني bore.pub — بدون إعداد الراوتر)؟ [Y/n] ",
-    serverNameAsk: (cur) => `\n  اسم السيرفر الذي يراه اللاعبون في قائمة السيرفرات [${cur}]: `,
-    shareNote1: "  أي شخص لديه العنوان يمكنه محاولة الدخول. الوضع الأونلاين يمنع الحسابات المقرصنة؛ وللأصدقاء فقط:",
-    shareNote2: "  شغّل السيرفر واكتب: whitelist on   ثم   whitelist add <الاسم>",
-    title: "سيرفر ماينكرافت",
-    folder: "المجلد  :", status: "الحالة  :", server: "السيرفر :", java: "Java    :", join: "الدخول  :", friends: "الأصدقاء:",
-    running: (pid) => `● يعمل (pid ${pid})`, stopped: "○ متوقف",
-    notInstalled: "غير مثبّت — اختر [5]", ram: "الذاكرة", port: "المنفذ",
-    needsJava: (n) => `  ✗ يحتاج Java ${n} — اختر [8]`,
-    lan: (a) => `   نفس الشبكة: ${a}`,
-    anywhere: "   من أي مكان في العالم (Multiplayer ← Add Server)",
-    tunnelWait: "           الأصدقاء من أي مكان: النفق يتصل…",
-    shareOff: "           الأصدقاء من أي مكان: فعّل المشاركة من [7] الإعدادات",
-    settingsBroken: "الإعدادات: ✗",
-    brokenFix: "           أصلحه من [7] الإعدادات، أو [R] لإرجاع كل الإعدادات إلى الافتراضي.",
-    m1: "تشغيل السيرفر", m2: "إيقاف السيرفر", m3: "إعادة تشغيل السيرفر", m4: "إرسال أمر",
-    m5: "تثبيت / تغيير الإصدار", m6: "نسخ احتياطي / استرجاع", m7: "الإعدادات (الذاكرة، المنفذ، النسخ، المشاركة، إعادة التشغيل)",
-    m8: "تنزيل Java تلقائياً", m9: "فتح مجلد السيرفر", mP: "اللاعبون (القائمة البيضاء، المشرفون)",
-    mU: "التحديث لأحدث ماينكرافت (مع نسخة احتياطية أولاً)", m0: "خروج", mL: "English",
-    mR: "إصلاح الإعدادات (يُحتفظ بما يمكن قراءته وبالملف القديم)",
-    mB: "الرجوع إلى قائمة السيرفرات",
-    pickTitle: "اختر سيرفراً",
-    pickNew: "إنشاء سيرفر جديد هنا", pickName: "  اسم السيرفر الجديد (حروف إنجليزية أو أرقام أو - أو _): ",
-    pickBadName: (n) => `  '${n}' ليس اسم سيرفر صالحاً: استخدم من 1 إلى 32 حرفاً إنجليزياً أو رقماً أو - أو _`,
-    pickTaken: (n) => `  يوجد سيرفر باسم ${n} هنا بالفعل.`,
-    pickMade: (n) => `  أُنشئ ${n}.`,
-    eula: "  تشغيل السيرفر يعني موافقتك على اتفاقية ماينكرافت: https://aka.ms/MinecraftEULA",
-    eulaAsk1: "قبل أول تشغيل يجب أن توافق على اتفاقية ماينكرافت من Mojang (قواعد تشغيل السيرفر):",
-    eulaAsk2: "  هل قرأتها وتوافق عليها؟ [y/N] (نعم/لا): ",
-    eulaNo: "  لم يتم التشغيل: لا يعمل السيرفر قبل موافقتك على الاتفاقية. اختر [1] مرة أخرى عندما تكون مستعدًا.",
-    choose: "اختر",
-    invalid: "  اختيار غير صحيح.",
-    resetDone: (f) => `  أُصلحت الإعدادات. حُفظ الملف القديم باسم ${f}.`,
-    resetKept: (what) => `  ما أمكن الاحتفاظ به منه: ${what}. والباقي رجع إلى الافتراضي.`,
-    resetHint: "  لم يمكن قراءة أي إعداد يختلف عن الافتراضي: اضبط الذاكرة والمنفذ والمشاركة من جديد في [7] إن كنت غيّرتها.",
-    already: "  السيرفر يعمل بالفعل — استخدم [4] لإرسال الأوامر أو [2] للإيقاف.",
-    notRunning: "  السيرفر لا يعمل.",
-    cmdAsk: "  الأمر (مثلاً op Steve أو whitelist add Alex أو say hi): ",
-    stopFirst: "  أوقف السيرفر أولاً ([2]).",
-    typeNote: { paper: "  (مُوصى به: سريع ويدعم الإضافات)", fabric: "  (مودات)", forge: "  (مودات — Forge)", neoforge: "  (مودات — NeoForge)" },
-    typeAsk: "\n  نوع السيرفر [1]: ",
-    fabricApiAsk: "  معظم مودات Fabric تحتاج Fabric API. إضافته إلى mods/ الآن؟ [Y/n] ",
-    typeBad: (n, names) => `  اختيار غير صحيح — اكتب رقماً من 1 إلى ${n} أو اسماً (${names}).`,
-    verAsk: "  إصدار ماينكرافت (Enter = الأحدث، أو مثلاً 1.21.11): ",
-    backupNow: "عمل نسخة احتياطية الآن", safeRunning: "  (آمن أثناء التشغيل)", restore: "استرجاع",
-    backupVerify: "فحص أحدث نسخة احتياطية (دون استرجاع)",
-    chooseOne: "\n  اختر [1]: ",
-    replaceAsk: (n) => `  استبدال العوالم الحالية بـ ${n}؟ (تُحفظ الحالية جانباً) [y/N] `,
-    ramAsk: (cur, has) => `  الذاكرة بالـ MB [${cur}] (في هذا الجهاز ${has} MB؛ المعتاد 2048–4096): `,
-    portAsk: (cur) => `  المنفذ [${cur}]: `,
-    everyAsk: (cur) => `  نسخة احتياطية تلقائية كل N دقيقة، 0 = إيقاف [${cur}]: `,
-    keepAsk: (cur) => `  عدد النسخ التلقائية التي تُحفظ [${cur}]: `,
-    shareAsk: (yn) => `  السماح للأصدقاء في أي مكان بالدخول عبر الإنترنت (نفق مجاني bore.pub)؟ [${yn}]: `,
-    restartApply: "  أعد تشغيل السيرفر ([3]) لتطبيق التغييرات.",
-    shareUnchanged: "  لم تتغير المشاركة — أجب بـ y أو n (أو نعم / لا).",
-    restartAsk: (yn) => `  إعادة تشغيل الخادم تلقائياً بعد التعطل؟ [${yn}]: `,
-    restartUnchanged: "  لم تتغير إعادة التشغيل بعد التعطل — أجب بـ y أو n (أو نعم / لا).",
-    moreAsk: "  إعدادات أخرى (مهلة بدء التشغيل، مراقبة التجمّد، إعادة تشغيل يومية)؟ [y/N]: ",
-    timeoutAsk: (cur) => `  إيقاف خادم لم يكتمل تشغيله بعد N دقيقة، 0 = بلا حد [${cur}]: `,
-    watchAsk: (yn) => `  إعادة تشغيل خادم توقف عن الاستجابة (متجمّد)؟ [${yn}]: `,
-    watchUnchanged: "  لم تتغير مراقبة التجمّد — أجب بـ y أو n (أو نعم / لا).",
-    dailyAsk: (cur) => `  إعادة التشغيل كل يوم الساعة HH:MM (نظام 24 ساعة)، off = أبداً [${cur || "off"}]: `,
-    dailyAt: (at) => `  يُعاد التشغيل كل يوم الساعة ${at}`,
-    updateRunning: "\n  الخادم يعمل. تحديثه:",
-    updateEmpty: "التحديث عندما لا يلعب أحد (يُبلَّغ اللاعبون في الدردشة؛ يحفظ وينسخ احتياطياً ويحدّث ثم يعيد التشغيل)",
-    updateStopNow: "إيقافه الآن ثم التحديث (يُفصل اللاعبون)",
-    updateWaiting: (v) => `\n  تحديث إلى ${v} ينتظر حتى لا يلعب أحد.`,
-    updateCancelAsk: "  إلغاء التحديث المنتظر؟ [y/N]: ",
-    updateWaitHeader: (v) => `  تحديث إلى ${v} ينتظر حتى لا يلعب أحد ([U] للإلغاء)`,
-    javaVerAsk: (n) => `  إصدار Java [${n}]: `,
-    updateAsk: (t, v) => `  تحديث ${t} ${v} إلى أحدث إصدار؟ تُؤخذ نسخة احتياطية من العوالم أولاً. [Y/n] `,
-    updateModsAsk: (t, v, n) => `  تحديث ${t} ${v} إلى أحدث إصدار؟ المودات (${n}) مصنوعة لـ ${v}: إن تغيّر إصدار ماينكرافت تُنقل إلى\n  mods-before-${v}/ وتضع نسخاً جديدة منها في mods/. تُؤخذ نسخة احتياطية من العوالم أولاً. [y/N] `,
-    updateModsWaiting: (list, v) => `  لا يوجد إصدار لـ ${v} بعد: ${list} — التحديث الآن يترك السيرفر غير قادر على التشغيل حتى تلحق. الانتظار هو الخيار الآمن.`,
-    updateModsReady: (list, v) => `  لديها إصدار لـ ${v}: ${list} — ثبّتها أولاً إن حدّثت ([M] ثم [U]).`,
-    wl: "  القائمة البيضاء :", allowed: "  المسموح لهم     :", ops: "  المشرفون        :", nobody: "لا أحد بعد",
-    banned: "  المحظورون       :", bannedIps: "  عناوين محظورة   :",
-    wlOn: "مفعّلة", wlOff: "متوقفة", wlOnNote: " — يدخل فقط اللاعبون أدناه", wlOffNote: " — أي شخص لديه العنوان يمكنه محاولة الدخول",
-    p1: "السماح للاعب (whitelist add)", p2: "إزالة لاعب من القائمة البيضاء",
-    p3: (on) => (on ? "إيقاف القائمة البيضاء" : "تفعيل القائمة البيضاء"), p4: "جعل لاعب مشرفاً (op)",
-    p5: "إزالة مشرف (deop)", back: "Enter = رجوع", choosePlain: "\n  اختر: ",
-    p6: "حظر لاعب", p7: "رفع الحظر عن لاعب", p8: "حظر عنوان IP", p9: "رفع الحظر عن عنوان IP",
-    ipAsk: "  عنوان IP (مثلاً 192.168.1.20): ",
-    opLevelAsk: "  مستوى المشرف 1-4 (Enter = 4، وهو ما يمنحه /op): ",
-    opLevelLater: (n, lvl) => `  ${n} الآن مشرف بمستوى 4. المستوى ${lvl} يُحفظ في ops.json الذي يملكه السيرفر أثناء التشغيل، فيُطبَّق بعد: [2] إيقاف، ثم mc-local ops set ${n} ${lvl}.`,
-    ipBad: (n) => `  '${n}' ليس عنوان IP، لذلك لم يُرسل شيء.`,
-    wlTurned: (on) => `  ${on ? "فُعّلت" : "أُوقفت"} القائمة البيضاء. يُطبّق ذلك عند تشغيل السيرفر.`,
-    addSelf: "  أضف اسمك أيضاً ([1])، وإلا فلن تستطيع الدخول أنت كذلك.",
-    startFirstPlayers: "  شغّل السيرفر أولاً ([1]) — ماينكرافت يتحقق من حساب اللاعب عند إضافته.",
-    nameAsk: "  اسم اللاعب: ",
-    nameBad: (n) => `  '${n}' ليس اسم لاعب ماينكرافت (من 3 إلى 16 حرفاً إنجليزياً أو رقماً أو _).`,
-    folderAt: (d) => `  المجلد: ${d}`,
-    mM: "المودات (تفعيل/إيقاف، حذف)",
-    mX: "الإضافات Plugins (تفعيل/إيقاف، حذف)",
-    modsIn: (ty, v, d, kind = "mods") => `  ${kind === "plugins" ? "الإضافات" : "المودات"} في ${d} — يجب أن تكون ${kind === "plugins" ? "إضافات" : "مودات"} ${ty} لماينكرافت ${v}:`,
-    modsNone: "  لا توجد مودات بعد. ضع ملفات المودات (.jar) في ذلك المجلد ([9] يفتح مجلد السيرفر)، ثم أعد التشغيل.",
-    modOn: "مفعّل", modOff: "متوقف",
-    modsStopFirst: "  أوقف السيرفر أولاً ([2]) لتغيير المودات — تُحمَّل عند تشغيله.",
-    modPick: "\n  رقم المود، أو [A] لإضافة واحد، أو [U] للتحديثات (Enter = رجوع): ",
-    modsAdd: "إضافة مود من Modrinth (بحث ثم تثبيت)",
-    modsOutdated: "التحقق من التحديثات في Modrinth",
-    modsUpdateAsk: "\n  تثبيت الإصدارات الأحدث الآن؟ تُحفظ الملفات القديمة جانباً بصيغة .disabled. [y/N] ",
-    modsSearchAsk: "  ابحث في Modrinth عن: ",
-    modsSlugAsk: "  أي واحد تريد تثبيته؟ اكتب الـ slug من القائمة (Enter = لا شيء): ",
-    modTurnOff: "إيقافه", modTurnOn: "تفعيله", modRemove: "حذفه",
-    modRemoveAsk: (n) => `  حذف ${n}؟ (للاحتفاظ بالملف أوقفه بدلاً من ذلك) [y/N] `,
-    mG: "إعدادات اللعبة (الاسم، الصعوبة، اللاعبون، مسافة الرؤية)",
-    gsTitle: "إعدادات اللعبة",
-    gs: {
-      motd: "اسم السيرفر", difficulty: "الصعوبة", gamemode: "نمط اللعب", "max-players": "أقصى عدد لاعبين",
-      pvp: "PvP", "view-distance": "مسافة الرؤية", "simulation-distance": "مسافة المحاكاة",
-      hardcore: "الوضع الصلب", "online-mode": "الوضع الأونلاين",
-    },
-    gsList: {
-      motd: "اسم (رموز § تعمل)", difficulty: "peaceful, easy, normal, hard",
-      gamemode: "survival, creative, adventure, spectator", "max-players": "1-1000", pvp: "on/off (أو نعم/لا)",
-      "view-distance": "3-32", "simulation-distance": "3-32", hardcore: "on/off (أو نعم/لا)", "online-mode": "on/off (أو نعم/لا)",
-    },
-    gsNow: "  (يُطبَّق الآن)", gsRestart: "  (بعد إعادة التشغيل)",
-    gsPick: "\n  رقم الإعداد (Enter = رجوع): ",
-    gsAsk: (label, list, cur) => `  ${label} — ${list} [${cur}]: `,
-    gsBad: (label, list) => `  قيمة غير صحيحة لـ ${label}: ${list}. لم يتغيّر شيء.`,
-    gsSaved: (label, v) => `  حُفظ: ${label} = ${v}. يُطبَّق عند تشغيل السيرفر في المرة القادمة.`,
-    gsLive: (label, v) => `  طُبِّق الآن: ${label} = ${v}.`,
-    gsStopFirst: (label) => `  أوقف السيرفر أولاً ([2]) لتغيير ${label}: أثناء التشغيل يحتفظ ماينكرافت بهذه القيم في الذاكرة ويكتب server.properties بنفسه، فقد يضيع التغيير. شغّله ([1]) ليُطبَّق.`,
-    gsUnchanged: "  لم يتغيّر شيء.",
-    gsOn: "مفعّل", gsOff: "متوقف",
-    gsOfflineWarn: "  تنبيه: مع إيقاف الوضع الأونلاين يمكن لأي شخص الدخول بحساب غير أصلي. أبقِه مفعّلاً إلا إذا كنت تعرف كل اللاعبين.",
-    gsHardcoreWarn: "  تنبيه: في الوضع الصلب، من يموت يشاهد فقط من بعدها.",
-    mW: "العوالم (عرض، إنشاء، تبديل، إعادة تسمية، حذف)",
-    wsTitle: "العوالم",
-    wsNone: "  لا توجد مجلدات عوالم بعد — أول تشغيل ينشئ واحداً.",
-    wsActive: "الحالي",
-    wsPlays: (n) => `  العالَم الذي يلعبه السيرفر: ${n}`,
-    ws1: "إنشاء عالَم جديد", ws2: "التبديل إلى عالَم آخر", ws3: "إعادة تسمية عالَم", ws4: "حذف عالَم",
-    ws5: "استيراد عالَم (مجلد أو ملف .zip)",
-    ws6: "حزم البيانات (تفعيل/إيقاف)",
-    dpTitle: "حزم البيانات",
-    dpNone: "  لا توجد حزم بيانات مسجّلة لهذا العالَم بعد: ماينكرافت يكتبها عند الحفظ. شغّل السيرفر مرة واحدة (ثم أوقفه) وارجع.",
-    dpNoFiles: "  لا توجد حزم في world/datapacks بعد — ضع ملف .zip هناك، أو مجلداً بداخله pack.mcmeta.",
-    dpBuiltin: (list) => `  المدمجة: ${list}`,
-    dpTurnOn: "تفعيلها", dpTurnOff: "إيقافها",
-    wsImportAsk: "  المجلد أو ملف .zip للاستيراد (مثلاً .minecraft/saves/My World): ",
-    wsImportName: "  الاسم هنا (Enter = من اسم الملف): ",
-    wsNewAsk: "  اسم العالَم الجديد (حروف إنجليزية أو أرقام أو - أو _): ",
-    wsSeedAsk: "  البذرة/Seed (Enter = عشوائية): ",
-    wsTypeAsk: "  النوع — default أو flat أو amplified أو large_biomes [default]: ",
-    wsUseAsk: (n) => `  العالَم الذي تريد لعبه (${n}): `,
-    wsRenAsk: (n) => `  العالَم الذي تريد إعادة تسميته (${n}): `,
-    wsRenTo: "  الاسم الجديد: ",
-    wsDelAsk: (n) => `  العالَم الذي تريد حذفه (${n}): `,
-    wsDelConfirm: (n) => `  اكتب '${n}' لحذفه — يُحفظ جانباً ولا يُمحى: `,
-    wsDelNo: "  لم يُحذف: الاسم غير مطابق.",
-    gsRules: "قواعد اللعبة (keepInventory و doDaylightCycle و mobGriefing …)",
-    gsIcon: "أيقونة السيرفر (صورة PNG بحجم 64×64)",
-    iconAsk: "  مسار صورة PNG بحجم 64×64 (Enter = رجوع): ",
-    grTitle: "قواعد اللعبة",
-    grNone: "  لا توجد قواعد لعبة محفوظة لهذا العالَم بعد: ماينكرافت يكتبها عند الحفظ. شغّل السيرفر مرة واحدة (ثم أوقفه) وارجع.",
-    grHint: (n) => `  اكتب رقماً، أو اسم قاعدة أخرى (المجموع ${n}). Enter = رجوع`,
-    grAsk: (name, cur, kind) => `  ${name} — ${kind === "bool" ? "true/false (أو نعم/لا)" : "رقم صحيح"} [${cur}]: `,
-    grStartFirst: "  يجب أن يكون السيرفر يعمل: هو الذي يطبّق القاعدة ويحفظها. شغّله ([1]) ثم غيّر القاعدة.",
-    langSet: "  لغة القائمة: العربية. (رسائل الأوامر نفسها تبقى بالإنجليزية.)",
-  },
 };
-/** Yes/no answers: y/n (yes/no, on/off), or the first letter of نعم / لا. */
-const saidNo = (a) => /^(n|off$|ل)/i.test(a);
-const saidYes = (a) => /^(y|on$|ن)/i.test(a);
+/** Yes/no answers the menu accepts: y/yes, n/no, on/off — the same rule as before, with no other language. */
+const saidNo = (a) => /^(n|off)/i.test(a);
+const saidYes = (a) => /^(y|on)/i.test(a);
 
 /** `menu` — one server, or a launcher root holding several: then it asks which one first. */
 async function menu(dir, { autoStart = false } = {}) {
@@ -4305,7 +4124,7 @@ async function menu(dir, { autoStart = false } = {}) {
   for (;;) {
     const names = serverDirs(dir);
     if (!names.length) return void await menuFor(dir); // every server was removed while we were here
-    const t = MENU_TEXT[loadConfigForMenu(join(dir, names[0])).cfg.lang === "ar" ? "ar" : "en"];
+    const t = MENU_TEXT.en;
     console.log(`\n  ${amber(t.pickTitle)}  ${dim(dir)}`);
     names.forEach((n, i) => {
       const d = join(dir, n);
@@ -4347,8 +4166,8 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
   const input = lineInput();
   let childRunning = false;
   process.on("SIGINT", () => { if (!childRunning) { console.log(); process.exit(0); } }); // Ctrl+C in the server goes to the server
-  /** The menu's words in the saved language (read again each time: [L] changes it). */
-  const T = () => MENU_TEXT[loadConfigForMenu(dir).cfg.lang === "ar" ? "ar" : "en"];
+  /** The menu's words. English only. */
+  const T = () => MENU_TEXT.en;
 
   const run = (command, ...args) => new Promise((done) => {
     input.pause();
@@ -4592,7 +4411,7 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
 
   for (;;) {
     const { cfg, broken } = loadConfigForMenu(dir);
-    const t = MENU_TEXT[cfg.lang === "ar" ? "ar" : "en"];
+    const t = MENU_TEXT.en;
     const running = isRunning(dir);
     const hasJar = serverInstalled(dir, cfg);
     const problem = hasJar ? javaProblem(dir, cfg) : null;
@@ -4629,7 +4448,7 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
     if (hasJar && ["paper", "purpur"].includes(cfg.type)) console.log(`  ${item("X", t.mX)}`);
     console.log(`  ${item("G", t.mG)}`);
     console.log(`  ${item("W", t.mW)}`);
-    console.log(`  ${item("U", t.mU)}   ${item("L", t.mL)}   ${item(0, t.m0)}`);
+    console.log(`  ${item("U", t.mU)}   ${item(0, t.m0)}`);
     if (broken) console.log(`  ${item("R", t.mR)}`);
     if (fromRoot) console.log(`  ${item("B", t.mB)}`);
     console.log(dim(t.eula));
@@ -4640,11 +4459,6 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
     // the menu stays: it used to end the menu with the error.
     try {
     switch (choice) {
-      case "l": { // the menu's language; the file may be broken, so only this setting is replaced
-        const next = cfg.lang === "ar" ? "en" : "ar";
-        applyFlags(dir, loadConfig(dir, ["lang"]), { lang: next });
-        continue;
-      }
       case "r": {
         if (!broken) { console.log(red(t.invalid)); break; }
         const { copy, kept } = repairConfig(dir); // what can still be read is kept; the old file is copied aside
@@ -4731,7 +4545,7 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
           if (limit) args.push("--start-timeout", limit);
           if (saidYes(watch) || saidNo(watch)) args.push("--watchdog", saidYes(watch) ? "on" : "off");
           else if (watch) console.log(red(t.watchUnchanged));
-          if (daily) args.push("--restart-daily", saidNo(daily) || /^(off|إيقاف)$/i.test(daily) ? "off" : daily);
+          if (daily) args.push("--restart-daily", saidNo(daily) ? "off" : daily);
         }
         if (ram) args.push("--ram", ram);
         if (port) args.push("--port", port);
@@ -4919,7 +4733,7 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
 const OPTIONS = {
   dir: { type: "string" }, java: { type: "string" }, ram: { type: "string" }, port: { type: "string" },
   "print-url": { type: "boolean" }, force: { type: "boolean" }, help: { type: "boolean", short: "h" },
-  "backup-every": { type: "string" }, keep: { type: "string" }, auto: { type: "boolean" }, share: { type: "string" }, lang: { type: "string" },
+  "backup-every": { type: "string" }, keep: { type: "string" }, auto: { type: "boolean" }, share: { type: "string" },
   "accept-eula": { type: "boolean" }, "auto-restart": { type: "string" }, "start-timeout": { type: "string" }, watchdog: { type: "string" }, motd: { type: "string" },
   "when-empty": { type: "boolean" }, cancel: { type: "boolean" }, "restart-daily": { type: "string" },
   seed: { type: "string" }, type: { type: "string" }, yes: { type: "boolean" }, name: { type: "string" },

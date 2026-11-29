@@ -1650,7 +1650,7 @@ test("a corrupt mc-local.json gives a clear message, not a stack trace", async (
 });
 
 /** A settings file as mc-local writes it, with values that differ from the defaults. */
-const GOOD_CFG = JSON.stringify({ java: "java", ram_mb: 2048, port: 25570, type: "paper", version: "latest", backup_every_min: 30, backup_keep: 5, share: true, auto_restart: true, lang: "ar" }, null, 2);
+const GOOD_CFG = JSON.stringify({ java: "java", ram_mb: 2048, port: 25570, type: "paper", version: "latest", backup_every_min: 30, backup_keep: 5, share: true, auto_restart: true }, null, 2);
 
 test("a damaged mc-local.json: every command says in words how to repair it; init repairs it, keeps what it can read and a copy", async () => {
   const cut = GOOD_CFG.indexOf('"type"'); // cut off after ram_mb and port
@@ -2158,7 +2158,7 @@ test("menu [G] while running: difficulty applies at once; the rest ask you to st
   }
 });
 
-test("menu [L]: Arabic menu — saved, shown in Arabic, answers نعم/لا, back to English", async () => {
+test("the menu is English only: no language key, and [L] is not an entry any more", async () => {
   const dir = join(tmp(), "server");
   const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
   let out = "";
@@ -2167,44 +2167,39 @@ test("menu [L]: Arabic menu — saved, shown in Arabic, answers نعم/لا, bac
   const exited = new Promise((ok) => menu.on("exit", ok));
   try {
     await waitFor(() => out, /\[Y\/n\]/);
-    menu.stdin.write("n\n");
-    await waitFor(() => out, /\[L\] العربية/);
+    menu.stdin.write("n\n"); // no first-run setup
+    await waitFor(() => out, /MINECRAFT SERVER/);
+    assert.doesNotMatch(out, /\[L\]/, "no language switch is offered");
+    assert.doesNotMatch(out, /[\u0600-\u06FF]/, "and no Arabic text is left in the menu");
     out = "";
-    menu.stdin.write("L\n");
-    await waitFor(() => out, /اختر/);
-    assert.match(out, /سيرفر ماينكرافت/);
-    assert.match(out, /\[1\] تشغيل السيرفر/);
-    assert.match(out, /\[L\] English/);
-    assert.match(out, /غير مثبّت — اختر \[5\]/);
-    assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).lang, "ar");
+    menu.stdin.write("l\n"); // the old key is just an invalid choice now
+    await waitFor(() => out, /Not a valid choice/);
+    await waitFor(() => out, /Press Enter/);
     out = "";
-    menu.stdin.write("7\n\n\n\nنعم\n\n\n"); // [7]: keep RAM, port, backups; sharing: نعم = yes; keep crash restart; no more
-    await waitFor(() => out, /اضغط Enter للرجوع/);
-    assert.match(out, /الذاكرة بالـ MB/);
-    assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).share, true);
+    menu.stdin.write("\n"); // leave the pause
+    await waitFor(() => out, /Choose 0-9/);
     out = "";
-    menu.stdin.write("\nz\n"); // a key that is not an entry ("x" is the plugins screen now)
-    await waitFor(() => out, /اختيار غير صحيح/);
-    out = "";
-    menu.stdin.write("\nl\n");
-    await waitFor(() => out, /\[L\] العربية/);
-    assert.match(out, /MINECRAFT SERVER/);
     menu.stdin.write("0\n");
     assert.equal(await exited, 0, out);
   } finally { menu.kill(); }
-  assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).lang, "en");
+  assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).lang, undefined, "nothing saves a language");
 });
 
-test("--lang: saved by init, a wrong value is an error", async () => {
+test("--lang is gone: it is an unknown option, and a saved \"lang\" key is harmless", async () => {
   const dir = tmp();
-  assert.equal((await run(["init", dir, "--lang", "AR"])).code, 0);
-  assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).lang, "ar");
-  const r = await run(["init", dir, "--lang", "fr"]);
-  assert.equal(r.code, 1);
-  assert.match(r.err, /--lang must be en or ar/);
-  writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ lang: "fr" }));
-  assert.match((await run(["status", dir])).err, /"lang" must be "en" or "ar".*mc-local init --lang en\|ar/);
+  const r = await run(["init", dir, "--lang", "ar"]);
+  assert.notEqual(r.code, 0, "the option no longer exists");
+  assert.match(r.err + r.out, /Unknown option|--lang/);
+  // A config written by an older version still loads: the key is simply not used any more.
+  assert.equal((await run(["init", dir])).code, 0);
+  const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+  writeFileSync(join(dir, "mc-local.json"), JSON.stringify({ ...cfg, lang: "ar" }));
+  const st = await run(["status", dir]);
+  assert.equal(st.code, 0, st.err);
+  assert.doesNotMatch(st.out, /[\u0600-\u06FF]/, "status stays English");
 });
+
+
 
 test("menu [6]/[7]: a wrong answer changes nothing (in [7] it used to turn sharing off); 'on' means on", async () => {
   const dir = join(tmp(), "server");
@@ -2270,9 +2265,9 @@ test("menu [7]: 'restart after a crash' can be turned off and on; Enter or a wro
     assert.match(out, /Restart after a crash not changed/);
     assert.equal(autoRestart(), false, "'maybe' changed restart-after-crash");
     out = "";
-    menu.stdin.write("\n7\n\n\n\n\nنعم\n\n"); // Arabic yes works too
+    menu.stdin.write("\n7\n\n\n\n\ny\n\n"); // a plain yes
     await waitFor(() => out, /Press Enter/);
-    assert.equal(autoRestart(), true, "'نعم' did not turn restart-after-crash on");
+    assert.equal(autoRestart(), true, "'y' did not turn restart-after-crash on");
     menu.stdin.write("\n0\n");
     assert.equal(await exited, 0, out);
   } finally { menu.kill(); }
@@ -2319,7 +2314,7 @@ test("menu [7] more settings: start time limit, freeze watch and daily restart a
     assert.equal(cfg().start_timeout_min, 15);
     menu.stdin.write("\n");
     await waitFor(() => out, /Choose/);
-    await more(["0", "نعم", "off"]); // 0 = no limit, Arabic yes, off = no daily restart
+    await more(["0", "y", "off"]); // 0 = no limit, y = keep the freeze watch, off = no daily restart
     assert.equal(cfg().start_timeout_min, 0);
     assert.equal(cfg().watchdog, true);
     assert.equal(cfg().restart_daily, undefined);
@@ -2334,11 +2329,11 @@ test("menu [7] more settings: start time limit, freeze watch and daily restart a
   } finally { menu.kill(); }
 });
 
-test("menu [7] more settings in Arabic: the questions are in Arabic", async () => {
+test("menu [7] -> more settings: the three self-healing settings are asked in words and saved", async () => {
   const dir = join(tmp(), "server");
   mkdirSync(join(dir, "world"), { recursive: true });
   writeFileSync(join(dir, "world", "level.dat"), "data");
-  assert.equal((await run(["init", dir, "--lang", "ar"])).code, 0);
+  assert.equal((await run(["init", dir])).code, 0);
   const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
   let out = "";
   menu.stdout.on("data", (d) => (out += d));
@@ -2347,15 +2342,17 @@ test("menu [7] more settings in Arabic: the questions are in Arabic", async () =
   try {
     await waitFor(() => out, /\[Y\/n\]/);
     menu.stdin.write("n\n");
-    await waitFor(() => out, /اختر/);
+    await waitFor(() => out, /Choose 0-9/);
     out = "";
-    menu.stdin.write("7\n\n\n\n\n\nنعم\n");
-    await waitFor(() => out, /إعدادات أخرى/);
-    await waitFor(() => out, /لم يكتمل تشغيله/);
-    menu.stdin.write("12\nلا\n06:00\n");
-    await waitFor(() => out, /اضغط Enter|Press Enter/);
-    const c = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
-    assert.deepEqual([c.start_timeout_min, c.watchdog, c.restart_daily], [12, false, "06:00"], out);
+    menu.stdin.write("7\n\n\n\n\n\ny\n"); // keep RAM/port/backups/share/restart, then "more settings"
+    await waitFor(() => out, /More settings/);
+    await waitFor(() => out, /never finishes starting/);
+    menu.stdin.write("12\nn\n06:00\n");
+    await waitFor(() => out, /Press Enter/);
+    const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+    assert.equal(cfg.start_timeout_min, 12);
+    assert.equal(cfg.watchdog, false);
+    assert.equal(cfg.restart_daily, "06:00");
     menu.stdin.write("\n0\n");
     assert.equal(await exited, 0, out);
   } finally { menu.kill(); }
@@ -4980,7 +4977,7 @@ test("hostile command lines: every answer is plain words, never a stack trace or
   const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
   // No `menu`/`console`/`start`: those are interactive by design and wait for a keyboard, which is not a fuzz case.
   const pool = ["--dir", "", "-", "--", "status", "servers", "install", "custom", "paper", "26.3", "--ram", "0", "-5",
-    "--port", "99999", "--unknown", "x".repeat(300), "--print-url", "--force", "worlds", "new", "..", "/etc/passwd", "%s", "نعم"];
+    "--port", "99999", "--unknown", "x".repeat(300), "--print-url", "--force", "worlds", "new", "..", "/etc/passwd", "%s", "éè"];
   // (no NUL byte: an argv element cannot contain one — the shell and Node both reject it before mc-local sees it)
   const dir = join(tmp(), "srv");
   await run(["init", dir, "--port", String(await freePort())]);
@@ -5004,7 +5001,7 @@ test("an empty --dir is refused in words instead of silently meaning the current
 test("player names are validated before they can reach a console command", async () => {
   // The rule the menu uses: 3-16 of A-Za-z0-9_. Anything else can never become a second command.
   const ok = ["abc", "Steve", "Jeb_", "a".repeat(16), "Player123"];
-  const bad = ["ab", "a".repeat(17), "has space", "semi;colon", "back\\slash", "new\nline", "$(whoami)", "نعم", "a-b", ""];
+  const bad = ["ab", "a".repeat(17), "has space", "semi;colon", "back\\slash", "new\nline", "$(whoami)", "éè", "a-b", ""];
   const check = (n) => /^[A-Za-z0-9_]{3,16}$/.test(n);
   for (const n of ok) assert.ok(check(n), `${n} should be accepted`);
   for (const n of bad) assert.ok(!check(n), `${JSON.stringify(n)} must be refused`);
