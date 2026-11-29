@@ -85,6 +85,12 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   it would replace a playable world with an unplayable one while reporting success. A world that genuinely lost its
   level.dat (the classic world/world_nether names) can still be backed up and restored, and the Unicode-path
   end-to-end test that depends on that still passes.
+- paths that are not files (v1.45.0, found by breaking things on purpose): archiveFile(dir, file) is used by restore and
+  backup verify, so a FOLDER given instead of a .zip says so instead of leaking EISDIR; `icon` checks both ends (the
+  source must be a file, server-icon.png must not be a folder); `worlds import` refuses a folder that CONTAINS this
+  server (it would copy its own staging folder into itself for ever, ending in ENAMETOOLONG) while still allowing a
+  world folder inside the server; copyTree never walks into a .import- staging folder; and `--copy-to` naming the
+  server's own folder now says there is no second copy instead of claiming a sha256-verified copy of itself.
 - fuzz/property (v1.37.0, extended v1.38.0/v1.39.0): MC_LOCAL_FUZZ_N drives (a) mutation fuzz on a real NBT file and a real PNG
   header, (b) hostile command lines (random pools of flags/values incl. "", "-", "--", "..", "/etc/passwd", 300-char
   strings, non-Latin text): every run must exit 0/1/2 and never print a stack line, TypeError, [object Object], undefined or

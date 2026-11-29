@@ -109,7 +109,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.44.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.45.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -1708,9 +1708,8 @@ async function stopServer(dir, flags = {}) {
  *  folder is touched, so it is safe while the server runs. The same checks `restore` makes, run early — on purpose,
  *  because a backup you have never opened is a hope, not a backup. */
 function verifyBackup(dir, file) {
-  const archive = file ? resolve(dir, file) : listBackups(dir)[0]?.path;
+  const archive = file ? archiveFile(dir, file) : listBackups(dir)[0]?.path;
   if (!archive) throw new Error(`No backup to verify: there is no backup-*.zip in ${dir}. Make one with: ${hint("[6] then 1", "mc-local backup")}`);
-  if (!existsSync(archive)) throw new Error(`${archive} not found`);
   const name = basename(archive);
   const fd = openSync(archive, "r");
   const worlds = new Map(); // top folder → set of paths inside it
@@ -2477,6 +2476,13 @@ function importWorld(dir, source, flags = {}) {
   const st = statSync(from);
   const isZip = st.isFile() && /\.zip$/i.test(from);
   if (!st.isDirectory() && !isZip) throw new Error(`${basename(from)} is neither a folder nor a .zip file`);
+  // A folder that holds this server (or is it) cannot be imported into it: the staging folder would be copied into
+  // itself, for ever. Refused before anything is created.
+  const inside = (child, parent) => child === parent || child.startsWith(parent.endsWith("/") ? parent : parent + "/");
+  if (inside(dir, from)) {
+    throw new Error(`${from} contains this server (or is it), so importing it would copy the server into itself, for ever. ` +
+      `Point at the world folder you want to import — the one holding level.dat — not at a folder that contains this server. Nothing was changed.`);
+  }
   const wanted = String(flags.name ?? "").trim();
   const name = wanted || nameFromFolder(basename(from).replace(/\.zip$/i, ""));
   if (!WORLD_NAME.test(name)) throw new Error(`'${name}' can't be a world name: use 1–32 letters, digits, - or _ (pass --name <name>)`);
@@ -2537,6 +2543,7 @@ function importWorld(dir, source, flags = {}) {
 /** Copies a folder's whole tree, keeping its structure. */
 function copyTree(from, to) {
   for (const e of readdirSync(from, { withFileTypes: true })) {
+    if (e.name.startsWith(".import-")) continue; // a staging folder of an import in progress: never copy it into one
     const src = join(from, e.name), dst = join(to, e.name);
     if (e.isDirectory()) { mkdirSync(dst, { recursive: true }); copyTree(src, dst); }
     else if (e.isFile()) copyFileSync(src, dst);
@@ -2895,6 +2902,16 @@ function writeZip(zipPath, root, folders) {
   return { files: entries.length, skipped };
 }
 
+/** The archive the user named, checked to be a file: a folder (or a vanished path) is a plain mistake, and Node's
+ *  EISDIR/ENOENT text is not something a player should have to read. Used by restore and backup verify. */
+function archiveFile(dir, file) {
+  const p = resolve(dir, file);
+  const st = statSync(p, { throwIfNoEntry: false });
+  if (!st) throw new Error(`${p} not found`);
+  if (st.isDirectory()) throw new Error(`${p} is a folder, not a .zip backup: give the backup-*.zip file itself (or leave the name out to use the newest).`);
+  return p;
+}
+
 /** Copies a finished backup to the second location in the settings, if there is one, and checks the copy with a
  *  sha256 hash. A backup on the same disk as the world is not a backup against that disk failing — this is the copy
  *  that is. A copy that fails never fails the backup: the local file is already safe, so the message says exactly
@@ -2904,6 +2921,13 @@ async function copyBackup(backupPath) {
   const target = loadConfig(dir).backup_copy_to;
   if (!target) return;
   const name = basename(backupPath);
+  // The same folder is not a second location: saying "copied and checked" there would tell the player their backup
+  // is safe from a disk failure when it is on the very disk that holds the world.
+  if (resolve(target) === resolve(dir)) {
+    console.warn(`Warning: --copy-to names this server's own folder, so there is no second copy — the backup is only on this disk. ` +
+      "Pick another folder (another disk, a USB drive, a network share): mc-local init --copy-to <folder>");
+    return;
+  }
   // The folder itself may be created, but not a whole tree: "/media/usb2/…" typed as "/media/usb22/…" would
   // otherwise quietly make a folder nobody mounts.
   try {
@@ -3709,7 +3733,9 @@ function pngSize(bytes) {
 function icon(dir, file) {
   if (!file) throw new Error("Which picture? Give a PNG: mc-local icon <file.png> (it must be 64×64 pixels)");
   const from = resolve(dir, file);
-  if (!existsSync(from)) throw new Error(`${from} not found`);
+  const st = statSync(from, { throwIfNoEntry: false });
+  if (!st) throw new Error(`${from} not found`);
+  if (st.isDirectory()) throw new Error(`${from} is a folder, not a PNG file: give the picture itself. Nothing was changed.`);
   const bytes = readFileSync(from);
   const size = pngSize(bytes);
   if (!size) throw new Error(`${basename(from)} is not a PNG (its first bytes are not a PNG header), or it is too short to read. Minecraft needs a 64×64 PNG.`);
@@ -3718,7 +3744,15 @@ function icon(dir, file) {
   }
   // A running server has the icon open, and would keep showing the old one until it restarts.
   if (isRunning(dir)) throw new Error(`Stop the server first (${hint("[2]", "mc-local stop")}): it reads server-icon.png when it starts, so a new picture is shown only after a restart.`);
-  copyFileSync(from, join(dir, "server-icon.png"));
+  const dest = join(dir, "server-icon.png");
+  // Something else already sits where the icon goes: say what and why, never a bare EISDIR/EPERM from Node.
+  const there = statSync(dest, { throwIfNoEntry: false });
+  if (there?.isDirectory()) throw new Error(`${dest} is a folder, so the icon cannot go there. Move or delete that folder, then try again (nothing was changed).`);
+  try {
+    copyFileSync(from, dest);
+  } catch (err) {
+    throw new Error(`Could not write ${dest} (${err.code === "EACCES" || err.code === "EPERM" ? "no permission to write in that folder" : err.message}). Nothing was changed.`);
+  }
   console.log(`Server icon set from ${basename(from)} (64×64). Players see it beside the server name once the server starts.`);
 }
 
@@ -3751,9 +3785,8 @@ function levelDataVersion(gz) {
 
 async function restore(dir, file, flags = {}) {
   if (isRunning(dir)) throw new Error("Stop the server first (mc-local stop) — it has the world open.");
-  const archive = file ? resolve(dir, file) : listBackups(dir)[0]?.path;
+  const archive = file ? archiveFile(dir, file) : listBackups(dir)[0]?.path;
   if (!archive) throw new Error("No backup-*.zip in this folder. Make one with 'mc-local backup', or pass the zip's path.");
-  if (!existsSync(archive)) throw new Error(`${archive} not found`);
   removeLeftovers(dir, /^\.restore-/, 60 * 60_000);
   const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
   // Names that are free right now: two restores in the same second must not collide (seen in the x100 stress).

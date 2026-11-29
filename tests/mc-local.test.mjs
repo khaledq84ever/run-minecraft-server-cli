@@ -5341,3 +5341,84 @@ test("retention reaches the second location: the copy folder is pruned too, not 
   assert.ok(left.length < 3, `the copy folder still holds the five-week-old copies: ${left.join(", ")}`);
   assert.ok(left.some((f) => f.includes(new Date().toISOString().slice(0, 10))), "the newest copy is there");
 });
+
+// ---------------------------------------------------------------- bugs found by breaking things (v1.45.0)
+
+test("icon: a server-icon.png that is a folder is reported in words, not as a raw EISDIR", async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "server-icon.png")); // a folder where the icon should be
+  const png = join(tmp(), "icon.png");
+  writeFileSync(png, pngBytes(64, 64));
+  const r = await run(["icon", png, "--dir", dir]);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /server-icon\.png/i, r.err);
+  assert.match(r.err, /folder|directory/i, r.err);
+  assert.doesNotMatch(r.err, /EISDIR|ENOENT|EPERM|at Object\.|copyfile/, "no raw Node error text");
+});
+
+test("backup --copy-to the server's own folder says so instead of claiming a verified copy", async () => {
+  const dir = tmp();
+  mkdirSync(join(dir, "world"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), "x");
+  const r = await run(["backup", "--copy-to", dir, "--dir", dir]);
+  assert.equal(r.code, 0, r.err); // the backup itself is fine
+  assert.match(r.out, /Backup saved/);
+  assert.match(r.out + r.err, /own folder|no second copy/i, "it explains the copy is not a copy");
+  assert.doesNotMatch(r.out, /checked with sha256/, "it must not claim a verified copy of itself");
+});
+
+test("worlds import: a folder that contains the server is refused, not copied into itself until the path breaks", async () => {
+  const root = tmp();
+  const dir = join(root, "server");
+  await run(["init", dir, "--port", String(await freePort())]);
+  makeWorld(dir, "world", "keep");
+  // The parent holds the server: importing it would copy the staging folder into itself, for ever.
+  const r = await run(["worlds", "import", root, "--name", "self", "--dir", dir]);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /inside|contains|itself|your own server/i, r.err);
+  assert.doesNotMatch(r.err, /ENAMETOOLONG|ELOOP|at Object\.|recursive/i, "no raw recursion error");
+  assert.equal(existsSync(join(dir, "self")), false);
+  assert.equal(readdirSync(dir).some((f) => f.startsWith(".import-")), false, "no staging folder left behind");
+  // The server folder itself is refused too.
+  const self = await run(["worlds", "import", dir, "--name", "me", "--dir", dir]);
+  assert.equal(self.code, 1);
+  assert.equal(existsSync(join(dir, "me")), false);
+});
+
+test("worlds import still works for a world folder that is inside the server (no over-blocking)", async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "world"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), nbtFile([["Data", 10, nbtC([["DataVersion", 3, nbtI(5023)]])]]));
+  writeFileSync(join(dir, "world", "region.marker"), "the-real-world");
+  const r = await run(["worlds", "import", join(dir, "world"), "--name", "copyworld", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(readFileSync(join(dir, "copyworld", "region.marker"), "utf-8"), "the-real-world");
+});
+
+test("backup verify and restore: a folder given instead of a .zip is named as such, not as a raw EISDIR", async () => {
+  const dir = tmp();
+  mkdirSync(join(dir, "world"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), "mine");
+  mkdirSync(join(dir, "notazip")); // a folder, named like an archive
+
+  const v = await run(["backup", "verify", "notazip", "--dir", dir]);
+  assert.equal(v.code, 1, v.out);
+  assert.match(v.err, /folder|not a \.zip/i, v.err);
+  assert.doesNotMatch(v.err, /EISDIR|at Object\.|illegal operation/, "no raw Node error text");
+
+  const r = await run(["restore", "notazip", "--dir", dir]);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /folder|not a \.zip/i, r.err);
+  assert.doesNotMatch(r.err, /EISDIR|at Object\.|illegal operation/, "no raw Node error text");
+  assert.equal(readFileSync(join(dir, "world", "level.dat"), "utf-8"), "mine", "the world is untouched");
+});
+
+test("icon: a source that is a folder is named as such", async () => {
+  const { dir } = await fakeServer();
+  const folder = join(tmp(), "apng.png");
+  mkdirSync(folder, { recursive: true }); // a folder whose name looks like a picture
+  const r = await run(["icon", folder, "--dir", dir]);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /folder|not a file/i, r.err);
+  assert.doesNotMatch(r.err, /EISDIR|illegal operation/, "no raw Node error text");
+});
