@@ -109,7 +109,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.45.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.46.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -1164,6 +1164,20 @@ const isIp = (s) => IP_ADDRESS.test(s) && (s.includes(":") || s.split(".").every
 const PLAYER_NAME = /^[A-Za-z0-9_]{3,16}$/;
 
 /** Resolves true if nothing is listening on the port (Minecraft binds every interface). */
+/** The first port at or after `preferred` that nothing is holding, trying a bounded range (25565, 25566, …).
+ *  Returns { port, problem } — `problem` is the reason the preferred one could not be used, for the message. */
+async function freePortNear(preferred) {
+  const problem = await portProblem(preferred);
+  if (!problem) return { port: preferred, problem: null };
+  // Ports below 1024 need administrator rights on every OS, so the search starts at the usual Minecraft port
+  // when the wanted one is privileged — trying 2, 3, 4… would only fail 1022 times.
+  const from = preferred < 1024 ? 25565 : preferred + 1;
+  for (let p = from; p < Math.min(from + 100, 65536); p++) {
+    if (!(await portProblem(p))) return { port: p, problem };
+  }
+  return { port: preferred, problem }; // nothing free nearby: the caller shows the original problem
+}
+
 /** Why the server could not listen on this port, in words; null when it can. Only "in use" used to count:
  *  a port the system refuses (below 1024 without admin rights, or one Windows reserves for Hyper-V/WSL)
  *  was taken as free, and Java failed later with a vaguer error. */
@@ -1171,11 +1185,10 @@ function portProblem(port) {
   return new Promise((ok) => {
     const probe = createServer();
     probe.once("error", (err) => ok(
-      err.code === "EADDRINUSE" ? `Port ${port} is already in use (another Minecraft server?). Stop it, or pick another port`
+      err.code === "EADDRINUSE" ? `Port ${port} is already in use (another Minecraft server?)`
       : err.code === "EACCES" ? `Port ${port} can't be used by this program: ` +
-        (IS_WIN ? "Windows reserves it (Hyper-V, WSL or Docker often hold ranges of ports)" : "ports below 1024 need administrator rights") +
-        ". Pick another port, for example 25565"
-      : `Port ${port} can't be opened (${err.code || err.message}). Pick another port`));
+        (IS_WIN ? "Windows reserves it (Hyper-V, WSL or Docker often hold ranges of ports)" : "ports below 1024 need administrator rights")
+      : `Port ${port} can't be opened (${err.code || err.message})`));
     probe.listen({ port, exclusive: true }, () => probe.close(() => ok(null)));
   });
 }
@@ -1274,9 +1287,26 @@ async function startServer(dir, flags, crashes = []) {
     acceptEula(dir);
     console.log(`Minecraft EULA accepted (${EULA_URL}): saved in eula.txt`);
   }
+  // A taken (or refused) port is the most common first bump a real user hits — someone else's Minecraft server is
+  // already on 25565. Moving to the next free port keeps "press 1 and play" true; the new port is saved so the
+  // sharing address, server.properties and the menu all agree.
+  // A port the user asked for on this command line is their intent (a port forward, a firewall rule): refuse loudly
+  // rather than quietly using another one. A port that comes from the saved settings is a default, and moving it is
+  // exactly what a user wants when another Minecraft server already sits on 25565.
+  const wanted = cfg.port;
+  const askedHere = flags.port !== undefined;
+  const { port: usable, problem: portIssue } = askedHere
+    ? { port: wanted, problem: await portProblem(wanted) }
+    : await freePortNear(wanted);
+  if (portIssue && usable === wanted) {
+    throw new Error(`${portIssue}. ${askedHere ? "Pick another port, or leave --port out to let mc-local choose a free one" : hint("[7] Settings", "mc-local init --port <number>")}.`);
+  }
+  if (portIssue) {
+    console.log(`${portIssue}. Using ${usable} instead — saved in your settings, so the join address and sharing use it too.`);
+    cfg.port = usable;
+    saveConfig(dir, cfg);
+  }
   syncProperties(dir, cfg.port);
-  const portIssue = await portProblem(cfg.port);
-  if (portIssue) throw new Error(`${portIssue}: ${hint("[7] Settings", "--port <number>")}.`);
 
   const java = javaPath(dir, cfg.java);
   const totalMb = Math.floor(totalmem() / 1048576);

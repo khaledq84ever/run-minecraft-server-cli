@@ -85,6 +85,11 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   it would replace a playable world with an unplayable one while reporting success. A world that genuinely lost its
   level.dat (the classic world/world_nether names) can still be backed up and restored, and the Unicode-path
   end-to-end test that depends on that still passes.
+- busy port (v1.46.0): freePortNear(preferred) probes the wanted port, then preferred+1..+100 (or from 25565 when the
+  wanted one is privileged — trying 2,3,4… would fail 1022 times). start uses it, saves the port it chose, and syncs
+  server.properties, so the share tunnel publishes the port actually in use. portProblem() no longer appends "stop it
+  or pick another port": that advice contradicted a tool that had already moved. If nothing is free nearby it still
+  refuses, naming [7] Settings. Verified live with 25565 held by another server: 25566 chosen, bore.pub reachable.
 - paths that are not files (v1.45.0, found by breaking things on purpose): archiveFile(dir, file) is used by restore and
   backup verify, so a FOLDER given instead of a .zip says so instead of leaking EISDIR; `icon` checks both ends (the
   source must be a file, server-icon.png must not be a folder); `worlds import` refuses a folder that CONTAINS this

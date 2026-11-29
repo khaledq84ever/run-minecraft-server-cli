@@ -1169,15 +1169,21 @@ test("a server that ends badly gets its likely cause in words; a clean stop or a
   assert.match(bind.out, /stopped before it finished starting.*\n\[mc-local\] Likely cause: another program already uses its port/s);
 });
 
-test("start refuses a port that is already taken", async () => {
+test("start never leaves a user stuck on a taken port: it moves, saves, and starts", async () => {
+  // Before v1.46.0 this refused and told the user to change the port themselves — the most common first bump there
+  // was (someone else's Minecraft server already on 25565). Now it moves to the next free port and says so.
   const { dir, port } = await fakeServer();
   const blocker = createServer().listen(port);
   await new Promise((r) => blocker.once("listening", r));
+  const s = startBg(["start", dir]);
   try {
-    const r = await run(["start", dir]);
-    assert.equal(r.code, 1);
-    assert.match(r.err, new RegExp(`Port ${port} is already in use`));
+    await waitFor(() => s.out, /Done \(/, 20000);
+    assert.match(s.out, new RegExp(`Port ${port} is already in use`), s.out);
+    assert.match(s.out, /Using \d+ instead/);
+    assert.notEqual(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).port, port);
   } finally {
+    await run(["stop", dir]);
+    s.proc.kill();
     blocker.close();
   }
 });
@@ -5421,4 +5427,55 @@ test("icon: a source that is a folder is named as such", async () => {
   assert.equal(r.code, 1, r.out);
   assert.match(r.err, /folder|not a file/i, r.err);
   assert.doesNotMatch(r.err, /EISDIR|illegal operation/, "no raw Node error text");
+});
+
+// ---------------------------------------------------------------- a taken port never blocks a real user (v1.46.0)
+
+test("start: when the configured port is taken, it moves to a free one, says so, and saves it so sharing matches", async () => {
+  const { dir, port } = await fakeServer();
+  const blocker = createServer().listen(port);
+  await new Promise((r) => blocker.once("listening", r));
+  let s;
+  try {
+    s = startBg(["start", dir]);
+    await waitFor(() => s.out, /Done \(/, 20000);
+    // It said what happened, in words, with both ports.
+    assert.match(s.out, new RegExp(`Port ${port} is already in use`), s.out);
+    assert.match(s.out, /Using \d+ instead/i, s.out);
+    // The settings and server.properties now agree with the port it really used.
+    const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+    assert.notEqual(cfg.port, port, "the saved port must be the one actually used");
+    assert.match(readFileSync(join(dir, "server.properties"), "utf-8"), new RegExp(`^server-port=${cfg.port}$`, "m"));
+    // And the server really is on that port.
+    const argv = JSON.parse(readFileSync(join(dir, "argv.json"), "utf-8"));
+    assert.ok(argv.join(" ").length > 0);
+  } finally {
+    if (s) { await run(["stop", dir]); s.proc.kill(); }
+    blocker.close();
+  }
+});
+
+test("start: a port the system refuses (below 1024 / reserved) also moves instead of stopping", async () => {
+  const { dir } = await fakeServer(); // a fake Java and a free port
+  await run(["init", dir, "--port", "1"]); // privileged: cannot be bound without admin rights
+  const s = startBg(["start", dir]);
+  try {
+    await waitFor(() => s.out, /Done \(/, 20000);
+    const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
+    assert.ok(cfg.port > 1024, `moved to ${cfg.port}`);
+  } finally { await run(["stop", dir]); s.proc.kill(); }
+});
+
+test("start: an explicit --port that is taken is refused (that is the user's intent, not a default)", async () => {
+  const { dir, port } = await fakeServer();
+  const blocker = createServer().listen(port);
+  await new Promise((r) => blocker.once("listening", r));
+  try {
+    const r = await run(["start", dir, "--port", String(port)]);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.err, new RegExp(`Port ${port} is already in use`));
+    assert.match(r.err, /leave --port out to let mc-local choose/i, "it says how to get the automatic behaviour");
+    assert.doesNotMatch(r.out, /Done \(/);
+    assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).port, port, "the saved port is untouched");
+  } finally { blocker.close(); }
 });

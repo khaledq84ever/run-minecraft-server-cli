@@ -281,6 +281,12 @@ hourly backups becomes **35 files** (24 + 7 + 4) instead of 744, and the rule ru
   the private link to it is gone. mc-local notices: `status` shows `Console: gone — … "mc-local stop" still saves and
   stops it`, and `command` says exactly that instead of guessing at an older version. `stop` still works, because
   SIGTERM makes Minecraft save and exit.
+- **A busy port never blocks you.** If the configured port is taken (another Minecraft server on 25565 is the usual
+  culprit) or the system refuses it (below 1024, or reserved on Windows), `start` moves to the next free port, says
+  which one it used, and **saves** it — so the join address, `server.properties` and the sharing tunnel all agree.
+  Verified live on a machine where 25565 was already in use: it took 25566 and a player reached the server through
+  `bore.pub`. A port you name yourself (`--port 25565`) is your intent — a port forward, a firewall rule — so that one
+  is refused with advice instead of being changed behind your back.
 - `start` checks Java before booting: Minecraft 26.1+ needs **Java 25**, 1.20.5–1.21.x **Java 21**, 1.18–1.20.4
   **Java 17** — and tells you how to get it (`mc-local java`). It also refuses a port that's already taken.
 
