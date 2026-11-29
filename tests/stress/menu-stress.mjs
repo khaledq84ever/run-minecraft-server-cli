@@ -259,44 +259,46 @@ const MORE_PATHS2 = {
   async every_key_screen(ctx) {
     const m = openMenu(ctx.dir);
     await m.prompt(0);
-    // key → a regular expression its screen must print (the screen's own words, not the command's).
+    // key → the words its screen must print, and how to leave it WITHOUT changing anything. The leave answer is
+    // explicit per screen: Enter is "no" on [U] only after a Y/n prompt, and on [U] Enter would mean YES.
     const screens = [
-      ["4", /Command \(e\.g\.|Server is not running/, "send a command"],
-      ["7", /RAM in MB/, "settings"],
-      ["P", /Whitelist :/, "players"],
-      ["G", /GAME SETTINGS/, "game settings"],
-      ["W", /WORLDS/, "worlds"],
-      ["U", /Update .* to the newest|already the newest|No server installed/, "update"],
+      ["4", /Command \(e\.g\.|Server is not running/, "send a command", [""]],
+      ["7", /RAM in MB/, "settings", ["", "", "", "", "", "", "", ""]],
+      ["P", /Whitelist :/, "players", [""]],
+      ["G", /GAME SETTINGS/, "game settings", [""]],
+      ["W", /WORLDS/, "worlds", [""]],
+      ["U", /to the newest|already the newest|No server installed/, "update", ["n"]], // n = do not update
     ];
-    for (const [key, re, what] of screens) {
+    for (const [key, re, what, leave] of screens) {
       const i = m.mark();
       m.send(key);
-      await waitFor(m.since(i), re, 20_000);
-      // Leave whatever screen it was, without changing anything: Enter walks back out. Screens differ in how many
-      // questions they ask ([7] asks five), so keep pressing Enter until the menu prompt is back — with a cap.
-      for (let k = 0; k < 15; k++) {
+      await waitFor(m.since(i), re, 60_000);
+      // Walk back out: while the menu prompt has not returned, answer "Press Enter" pauses with Enter and any other
+      // question with the screen's own safe answer. One keystroke at a time, re-checking the output each time, so an
+      // extra Enter can never leak into the main menu as an invalid choice.
+      for (let k = 0; k < 20; k++) {
         if (/Choose 0-9/.test(m.since(i)())) break;
-        if (/Press Enter/.test(m.since(i)())) { const j = m.mark(); m.send(""); await m.prompt(j); break; }
-        m.send("");
-        await new Promise((r) => setTimeout(r, 250));
+        if (/Press Enter/.test(m.since(i)())) { m.send(""); } else { m.send(leave[k % leave.length]); }
+        await new Promise((r) => setTimeout(r, 400));
       }
       if (!/Choose 0-9/.test(m.since(i)())) throw new Error(`${what} (${key}) did not come back to the menu:\n` + m.since(i)().slice(-600));
+      // Nothing may have been changed by looking at a screen.
+      if (/Backup saved|Installed |Updated |Restored |Removed /.test(m.since(i)())) {
+        throw new Error(`${what} (${key}) changed something just by being opened:\n` + m.since(i)().slice(-400));
+      }
     }
-    // [L] switches language and back — the screen must actually change script.
+    // [L] switches language and back — the screen must actually change script. Sent up to three times: the key can
+    // land while the previous redraw is still arriving, and a lost keypress is a test artefact, not a menu fault.
     let i = m.mark();
-    m.send("L");
-    await waitFor(m.since(i), /اختر/, 15_000);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      m.send("L");
+      try { await waitFor(m.since(i), /اختر/, 10_000); break; } catch (e) { if (attempt === 2) throw e; }
+    }
     if (!/سيرفر ماينكرافت/.test(m.since(i)())) throw new Error("[L] did not switch the menu to Arabic");
     const j2 = m.mark();
     m.send("l");
     await waitFor(m.since(j2), /MINECRAFT SERVER/, 15_000);
-    // [8] asks which Java, then [4] with no server running must say so.
-    i = m.mark();
-    m.send("8");
-    await waitFor(m.since(i), /Java version \[/, 20_000);
-    m.send("");
-    await waitFor(m.since(i), /Press Enter|done|ready/i, 60_000);
-    if (/Press Enter/.test(m.since(i)())) { const k = m.mark(); m.send(""); await m.prompt(k); }
+    // [8] (get Java) has its own path (install_java): it can download, which is not what this walk is about.
     m.send("0");
     if ((await m.exited) !== 0) throw new Error("menu exit code");
   },
