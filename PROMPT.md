@@ -63,6 +63,12 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
 - ch-cli: options a command does not have, or without a value, are errors; ids copied from `list` with their …
   work; non-JSON error replies are reported by HTTP status.
 
+- retention (v1.43.0): backupTime() reads the time from the FILE NAME (a copy's mtime is when it was copied, not when
+  the backup was taken). expiredByRetention() keeps one file per bucket — ISO hour <24h, ISO day <7d, year/week-of-month
+  <28d — and drops everything older; pruneAutoBackups(folder, keep) applies BOTH that and the "newest N" cap, and runs
+  on the server folder and on backup_copy_to, so the second location is pruned too (before v1.43.0 it grew forever —
+  a gap in v1.42.0). Message: "Retention: removed N old automatic backups from <folder>". Manual backups are never
+  pruned. Measured: 744 hourly backups → 35 kept.
 - backup --copy-to / backup_copy_to (v1.42.0): copyBackup(backupPath) runs inside backup() after the zip is renamed, so
   automatic and manual backups both copy. It creates the target only when its PARENT exists (a typo must not make a
   tree), writes <name>.<pid>.part, compares sha256 of the copy against a fresh hash of the original, then renames.

@@ -272,7 +272,11 @@ re-download).
   screen runs it on the newest one.
 - `backup` writes a standard `.zip` with a built-in zip writer (ZIP64 for big worlds) — no `zip`/`tar` needed, and
   files a running server keeps locked are skipped instead of failing the backup. Autosave is paused only while a
-  backup is running and comes back on its own, even if the backup is interrupted. `restore` checks every file's CRC
+  backup is running and comes back on its own, even if the backup is interrupted. **Retention** (for automatic backups): the newest backup of every **hour** is kept for a day, of every **day** for a
+week, and of every **week** for four — anything older than that goes. `--keep <n>` still caps the total. A month of
+hourly backups becomes **35 files** (24 + 7 + 4) instead of 744, and the rule runs on the second location too, so
+`--copy-to` does not grow forever. Manual backups are never deleted, however old.
+`restore` checks every file's CRC
   and only accepts `world*/` paths before touching anything, and keeps the replaced world as `world.before-restore-…`.
 - **Sharing (`--share on`)** opens a free [bore](https://github.com/ekzhang/bore) tunnel to `bore.pub` while the
   server runs (the program is downloaded once into `<folder>/tools`, checksum-verified). Anyone who has the address

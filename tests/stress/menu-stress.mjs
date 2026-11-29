@@ -253,6 +253,56 @@ const MORE_PATHS = {
   },
 };
 
+const MORE_PATHS2 = {
+  /** Every menu key, once, in one menu: each must open its own screen and come back cleanly. This is the
+   *  "does every number do what the menu says" walk — real keystrokes in, real screens out. */
+  async every_key_screen(ctx) {
+    const m = openMenu(ctx.dir);
+    await m.prompt(0);
+    // key → a regular expression its screen must print (the screen's own words, not the command's).
+    const screens = [
+      ["4", /Command \(e\.g\.|Server is not running/, "send a command"],
+      ["7", /RAM in MB/, "settings"],
+      ["P", /Whitelist :/, "players"],
+      ["G", /GAME SETTINGS/, "game settings"],
+      ["W", /WORLDS/, "worlds"],
+      ["U", /Update .* to the newest|already the newest|No server installed/, "update"],
+    ];
+    for (const [key, re, what] of screens) {
+      const i = m.mark();
+      m.send(key);
+      await waitFor(m.since(i), re, 20_000);
+      // Leave whatever screen it was, without changing anything: Enter walks back out. Screens differ in how many
+      // questions they ask ([7] asks five), so keep pressing Enter until the menu prompt is back — with a cap.
+      for (let k = 0; k < 15; k++) {
+        if (/Choose 0-9/.test(m.since(i)())) break;
+        if (/Press Enter/.test(m.since(i)())) { const j = m.mark(); m.send(""); await m.prompt(j); break; }
+        m.send("");
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      if (!/Choose 0-9/.test(m.since(i)())) throw new Error(`${what} (${key}) did not come back to the menu:\n` + m.since(i)().slice(-600));
+    }
+    // [L] switches language and back — the screen must actually change script.
+    let i = m.mark();
+    m.send("L");
+    await waitFor(m.since(i), /اختر/, 15_000);
+    if (!/سيرفر ماينكرافت/.test(m.since(i)())) throw new Error("[L] did not switch the menu to Arabic");
+    const j2 = m.mark();
+    m.send("l");
+    await waitFor(m.since(j2), /MINECRAFT SERVER/, 15_000);
+    // [8] asks which Java, then [4] with no server running must say so.
+    i = m.mark();
+    m.send("8");
+    await waitFor(m.since(i), /Java version \[/, 20_000);
+    m.send("");
+    await waitFor(m.since(i), /Press Enter|done|ready/i, 60_000);
+    if (/Press Enter/.test(m.since(i)())) { const k = m.mark(); m.send(""); await m.prompt(k); }
+    m.send("0");
+    if ((await m.exited) !== 0) throw new Error("menu exit code");
+  },
+};
+Object.assign(PATHS, MORE_PATHS2);
+
 // junk input, [9] open folder (headless: must not crash), then EOF closes the menu cleanly
 async function junkOnce(ctx) {
   {

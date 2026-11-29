@@ -110,7 +110,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.42.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.43.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -2936,11 +2936,60 @@ async function copyBackup(backupPath) {
 }
 
 /** Deletes the oldest automatic backups beyond `keep`. Manual backups are never touched. */
-function pruneAutoBackups(dir, keep) {
-  const autos = listBackups(dir).filter((b) => b.name.startsWith("backup-auto-"));
-  for (const old of autos.slice(keep)) {
-    try { unlinkSync(old.path); console.log(`Removed old automatic backup ${old.name}`); } catch {}
+/** The time an automatic backup was taken, from its own file name (backup-auto-<ISO>.zip). The name is used, not the
+ *  file's modified time: a copy made later keeps its meaning only in the name. null when the name does not say. */
+function backupTime(name) {
+  const m = /^backup-auto-(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})(?:-\d+)?\.zip$/.exec(name);
+  if (!m) return null;
+  const at = Date.parse(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z`);
+  return Number.isNaN(at) ? null : at;
+}
+
+/**
+ * Which automatic backups to keep: the newest of every hour for a day, of every day for a week, of every week for four.
+ * Anything older than four weeks goes. This is what makes an hourly schedule usable — a month of hourly backups would
+ * be 720 files, while this is about 24 + 7 + 4.
+ */
+const RETENTION = [
+  { withinMs: 24 * 3600_000, bucket: (d) => d.toISOString().slice(0, 13) },        // yyyy-mm-ddThh
+  { withinMs: 7 * 24 * 3600_000, bucket: (d) => d.toISOString().slice(0, 10) },     // yyyy-mm-dd
+  { withinMs: 28 * 24 * 3600_000, bucket: (d) => `${d.getUTCFullYear()}-w${Math.floor(d.getUTCDate() / 7)}-${d.getUTCMonth()}` },
+  { withinMs: Infinity, bucket: () => null },                                      // too old: no bucket, so not kept
+];
+
+/** The files to delete under the retention rule, given {name, path, at} sorted newest first. */
+function expiredByRetention(backups, now = Date.now()) {
+  const kept = new Set(); // one bucket per period
+  const del = [];
+  for (const b of backups) {
+    const age = now - b.at;
+    const rule = RETENTION.find((r) => age < r.withinMs);
+    const bucket = rule.bucket(new Date(b.at));
+    if (bucket === null || bucket === undefined) { del.push(b); continue; }
+    if (kept.has(bucket)) { del.push(b); continue; }
+    kept.add(bucket);
   }
+  return del;
+}
+
+/** Deletes old automatic backups in `folder` by the retention rule, and never more than `keep` of them at all.
+ *  Manual backups are never touched. Runs on the server folder and on the second location, so neither grows forever. */
+function pruneAutoBackups(folder, keep) {
+  let names = [];
+  try { names = readdirSync(folder).filter((f) => f.startsWith("backup-auto-") && f.endsWith(".zip")); } catch { return; }
+  const autos = names
+    .map((name) => ({ name, path: join(folder, name), at: backupTime(name) }))
+    .filter((b) => b.at !== null)
+    .sort((a, b) => b.at - a.at);
+  // Two rules, both applied: the time-based tiers, and the plain "keep the newest N" cap the user set.
+  const drop = new Set(expiredByRetention(autos).map((b) => b.name));
+  for (const b of autos.slice(Math.max(keep, 1))) drop.add(b.name);
+  let removed = 0;
+  for (const b of autos) {
+    if (!drop.has(b.name)) continue;
+    try { unlinkSync(b.path); removed++; } catch {}
+  }
+  if (removed) console.log(`Retention: removed ${removed} old automatic backup${removed === 1 ? "" : "s"} from ${folder}.`);
 }
 
 /**
@@ -2993,7 +3042,11 @@ async function backup(dir, { auto = false } = {}) {
   const size = statSync(backupPath).size;
   console.log(`Backup saved: ${backupPath} (${(size / 1024 / 1024).toFixed(1)} MB)`);
   await copyBackup(backupPath);
-  if (auto) pruneAutoBackups(dir, loadConfig(dir).backup_keep);
+  if (auto) {
+    const cfg = loadConfig(dir);
+    pruneAutoBackups(dir, cfg.backup_keep);
+    if (cfg.backup_copy_to && existsSync(cfg.backup_copy_to)) pruneAutoBackups(cfg.backup_copy_to, cfg.backup_keep);
+  }
 }
 
 // ---------------------------------------------------------------- restore (built-in zip reader)

@@ -3016,9 +3016,12 @@ test("automatic backups: settings are saved, old auto backups pruned, manual one
     utimesSync(renamed, new Date(2026, 0, i + 1), new Date(2026, 0, i + 1));
   }
   const r = await run(["backup", "--auto", "--dir", dir]);
-  assert.match(r.out, /Removed old automatic backup backup-auto-2026-01-0[12]/);
+  // Since v1.43.0 pruning reports as a retention run, and the January files are older than four weeks, so the
+  // retention tier removes all three rather than only the two beyond --keep 2. Both rules still apply.
+  assert.match(r.out, /Retention: removed \d+ old automatic backup/);
   const autos = readdirSync(dir).filter((f) => f.startsWith("backup-auto-"));
-  assert.equal(autos.length, 2, autos.join(", "));
+  assert.equal(autos.length, 1, `only the backup just made should remain: ${autos.join(", ")}`);
+  assert.match(autos[0], new RegExp(new Date().toISOString().slice(0, 10)), "and it is today's");
   assert.ok(existsSync(join(dir, "backup-2020-01-01T00-00-00.zip")), "manual backups are never pruned");
 });
 
@@ -5270,4 +5273,74 @@ test("backup --copy-to is remembered, is shown, and `off` turns it back off", as
   assert.equal(JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).backup_copy_to, undefined);
   const r = await run(["init", dir, "--copy-to", ""]);
   assert.equal(r.code, 1, "an empty path is refused");
+});
+
+// ---------------------------------------------------------------- backup retention (roadmap item 50)
+
+/** Creates automatic-backup files with the given ages (hours), so retention can be tested without waiting. */
+function seedAutos(root, agesHours) {
+  mkdirSync(root, { recursive: true });
+  const now = Date.now();
+  const made = [];
+  for (const h of agesHours) {
+    const at = new Date(now - h * 3600_000);
+    const stamp = at.toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const p = join(root, `backup-auto-${stamp}.zip`);
+    writeFileSync(p, "x");
+    made.push(p);
+  }
+  return made;
+}
+
+test("retention: hourly for a day, daily for a week, weekly for four — older than that goes", async () => {
+  const dir = tmp();
+  mkdirSync(join(dir, "world"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), "x");
+  // two per hour for the last 3 hours, then one a day for a week, then one a week for five weeks
+  const ages = [0.5, 1.5, 2.5, 24, 48, 72, 96, 120, 144, 168, 24 * 14, 24 * 21, 24 * 28, 24 * 35];
+  const made = seedAutos(dir, ages);
+  assert.equal((await run(["init", dir, "--keep", "1000"])).code, 0); // a count cap that does not interfere
+  const r = await run(["backup", "--auto", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+
+  const left = readdirSync(dir).filter((f) => f.startsWith("backup-auto-") && made.includes(join(dir, f)));
+  assert.ok(left.length < made.length, "some old backups were removed");
+  // Nothing older than four weeks may survive.
+  const now = Date.now();
+  for (const f of left) {
+    const m = /backup-auto-(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})\.zip$/.exec(f);
+    assert.ok(m, f);
+    const at = Date.parse(`${m[1]}T${m[2]}:${m[3]}:${m[4]}Z`);
+    assert.ok(now - at < 29 * 24 * 3600_000, `${f} is older than four weeks and should be gone`);
+  }
+  // The newest few hours must all be there: short-term history is the point of hourly backups.
+  assert.ok(left.length >= 3, `only ${left.length} automatic backups left; the last hours must be kept`);
+});
+
+test("retention: manual backups are never deleted, however old", async () => {
+  const dir = tmp();
+  mkdirSync(join(dir, "world"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), "x");
+  const old = join(dir, "backup-2020-01-01T00-00-00.zip");
+  writeFileSync(old, "precious");
+  seedAutos(dir, [24 * 40, 24 * 40 + 1]);
+  await run(["init", dir, "--keep", "1"]);
+  await run(["backup", "--auto", "--dir", dir]);
+  assert.equal(existsSync(old), true, "a manual backup from 2020 is still there");
+  assert.equal(readFileSync(old, "utf-8"), "precious");
+});
+
+test("retention reaches the second location: the copy folder is pruned too, not grown forever", async () => {
+  const dir = tmp();
+  mkdirSync(join(dir, "world"), { recursive: true });
+  writeFileSync(join(dir, "world", "level.dat"), "x");
+  const target = join(tmp(), "disk2");
+  mkdirSync(target, { recursive: true });
+  seedAutos(target, [24 * 35, 24 * 36, 1]); // old ones plus a recent one, as if copied over weeks
+  await run(["init", dir, "--keep", "1000", "--copy-to", target]);
+  const r = await run(["backup", "--auto", "--dir", dir]);
+  assert.equal(r.code, 0, r.err);
+  const left = readdirSync(target).filter((f) => f.startsWith("backup-auto-"));
+  assert.ok(left.length < 3, `the copy folder still holds the five-week-old copies: ${left.join(", ")}`);
+  assert.ok(left.some((f) => f.includes(new Date().toISOString().slice(0, 10))), "the newest copy is there");
 });
