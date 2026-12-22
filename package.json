@@ -1,6 +1,6 @@
 {
   "name": "run-minecraft-server-cli",
-  "version": "1.47.0",
+  "version": "1.48.0",
   "description": "Run & control Minecraft servers: one-click Windows .bat launcher for CraftHost + local server CLI (paper/vanilla/fabric/purpur/forge/neoforge)",
   "type": "module",
   "bin": {
@@ -14,7 +14,7 @@
   "author": "khaledq84ever",
   "repository": "github:khaledq84ever/run-minecraft-server-cli",
   "scripts": {
-    "test": "node --test tests/mc-local.test.mjs tests/ch-cli.test.mjs tests/launcher-bat.test.mjs",
+    "test": "node --test tests/mc-local.test.mjs tests/ch-cli.test.mjs tests/launcher-bat.test.mjs tests/player-tunnels.test.mjs",
     "test:live": "node --test tests/network.test.mjs",
     "stress": "node tests/stress/menu-stress.mjs real 100",
     "stress:install": "node tests/stress/install-stress.mjs 100",
