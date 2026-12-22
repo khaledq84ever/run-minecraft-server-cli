@@ -305,6 +305,25 @@ input and a closed input — with real keystrokes in and the menu's real output 
 server type and Java through the menu. On real Windows: Actions → *real menu stress* → Run workflow (opens the
 menu through `Minecraft-Server.bat`, like a double-click).
 
+## 🛰️ Free tunnel and online check (`scripts/`)
+
+Two small helpers for when `bore.pub` (the tunnel behind `--share on`) is unreachable:
+
+| Script | What it does |
+|---|---|
+| **`scripts/pinggy-tunnel.sh`** | Opens a free [Pinggy](https://pinggy.io) anonymous TCP tunnel (`ssh -R`) to the server's port (read from `server/mc-local.json`, or `MC_PORT`). No account, no router setup. The public address is appended to `~/minecraft-pinggy-tunnel.log`. A free tunnel lasts 60 minutes and gets a new address each time — run it under PM2 (`pm2 start scripts/pinggy-tunnel.sh --name mc-tunnel`) so it restarts itself. |
+| **`scripts/online-test.mjs`** | A real Minecraft Server List Ping (handshake + status request, zero dependencies). Pings both `127.0.0.1:<port>` and the live tunnel address, writes one `ONLINE`/`OFFLINE` line to `~/minecraft-online-test.log`, and with `--no-heal` never touches anything. Without it, when the local server answers but the tunnel does not, it restarts PM2 `mc-tunnel` and re-tests the new address. `--watch` repeats every `MC_ONLINE_INTERVAL_S` seconds (default 300). |
+
+```bash
+scripts/pinggy-tunnel.sh                     # in one terminal (or under PM2 as mc-tunnel)
+node scripts/online-test.mjs --no-heal       # one check, report only
+tail -f ~/minecraft-online-test.log          # the results
+```
+
+If your server is directly reachable on a public IP (`status` prints the LAN address and the port), that address works without any tunnel — the Tunnel helper is for machines behind a router or CGNAT.
+
+---
+
 ## ☁️ ch-cli — CraftHost from the terminal
 
 ```bash

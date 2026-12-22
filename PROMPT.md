@@ -280,6 +280,7 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   "press Enter until the menu returns" leaks keystrokes into the main menu as invalid choices.
 - CI (.github/workflows/test.yml): offline on ubuntu/windows/macos, Java download on all three, live boot.
   Manual workflow "real menu stress" (n, paths, version) runs the stress on real Windows + Linux.
+- scripts/ (v1.47.0): `scripts/pinggy-tunnel.sh` opens a free Pinggy anonymous TCP tunnel (`ssh -R 0:localhost:<port> tcp@a.pinggy.io`) when bore.pub is down; the port comes from server/mc-local.json (or MC_PORT), and the public address is appended to ~/minecraft-pinggy-tunnel.log so status/scripts can find it. `scripts/online-test.mjs` does a real Server List Ping (handshake + status request) against both the local server and the tunnel address, writes one ONLINE/OFFLINE line to ~/minecraft-online-test.log, and restarts PM2 `mc-tunnel` (then re-tests the new address) when the local server answers but the tunnel does not; `--no-heal` reports only, `--watch` repeats every MC_ONLINE_INTERVAL_S (default 300).
 - Every bug fix gets a regression test that fails on the old code — prove it before merging.
 
 ## Real results (not fake)
