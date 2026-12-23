@@ -109,7 +109,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.51.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.52.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -5016,11 +5016,43 @@ function commandLineArgs(argv) {
   return argv;
 }
 
+/** Small edit distance (insert/delete/substitute, and a swapped pair counts as one) between two words. */
+function editDistance(a, b) {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => Array.from({ length: b.length + 1 }, (_, j) => (i === 0 ? j : j === 0 ? i : 0)));
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+    }
+  }
+  return d[a.length][b.length];
+}
+
+/** The closest word in `words` to what was typed — a typo or a short prefix — or null when nothing is close. */
+function nearestWord(typed, words) {
+  const t = String(typed).toLowerCase();
+  const limit = t.length <= 4 ? 1 : 2; // short words: one edit only, or "java" would match anything
+  let best = null, bestD = Infinity;
+  for (const w of words) {
+    const wl = w.toLowerCase();
+    if (wl === t) continue;
+    const d = wl.startsWith(t) && t.length >= 3 ? 1 : editDistance(t, wl);
+    if (d <= limit && d < bestD) { best = w; bestD = d; }
+  }
+  return best;
+}
+
 let parsed;
 try {
   parsed = parseArgs({ args: commandLineArgs(process.argv.slice(2)), allowPositionals: true, options: OPTIONS });
 } catch (err) {
   console.error("Error:", err.message);
+  // Typo help (roadmap 62): name the option the person probably meant instead of only "Unknown option".
+  const m = /Unknown option '--?([^']+)'/.exec(err.message);
+  if (m) {
+    const near = nearestWord(m[1], Object.keys(OPTIONS));
+    if (near) console.error(`Did you mean --${near}?`);
+  }
   console.log(HELP);
   process.exit(2);
 }
@@ -5129,10 +5161,13 @@ try {
     case "help":
       console.log(HELP);
       break;
-    default:
-      console.error(`Unknown command: ${cmd}`);
+    default: {
+      // Typo help (roadmap 62): the closest known command, when the typo is close enough.
+      const near = nearestWord(cmd, Object.keys(MAX_ARGS));
+      console.error(`Unknown command: ${cmd}${near ? `. Did you mean ${near}?` : ""}`);
       console.log(HELP);
       process.exit(2);
+    }
   }
 } catch (err) {
   console.error("Error:", err.message);

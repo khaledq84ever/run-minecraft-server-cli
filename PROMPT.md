@@ -64,6 +64,11 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   mc-local started the server and answers `ERR unknown request`), the Live line is simply absent — nothing is
   guessed. Tests: two cases in tests/mc-local.test.mjs (live numbers shown with the fake Java's `list`/`tps`
   replies; no Live line when the console is gone).
+- Typo help (v1.52.0, roadmap 62): an unknown command or option names the closest known one — `Unknown command:
+  statsu. Did you mean status?`, `Did you mean --ram?` — using Damerau-Levenshtein distance (a swapped pair counts as
+  one edit), a prefix match for 3+ letter prefixes, a limit of 1 edit for words of 4 or fewer letters and 2 otherwise;
+  when nothing is close enough there is no guess and the message is the old `Unknown command: X`. Tests: one case in
+  tests/mc-local.test.mjs (commands, options, and an unrelated word gets no guess).
 - Settings: mc-local.json is checked when read; a value of the wrong kind is named with the command that sets
   it again, and that command still works while the saved value is bad. The file is written to a temp file and
   renamed. Unknown options and extra positional arguments are errors.

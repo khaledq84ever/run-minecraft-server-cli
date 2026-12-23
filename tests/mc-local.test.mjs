@@ -194,6 +194,25 @@ test("unknown option is an error, not silently ignored", async () => {
   assert.match(r.err, /Unknown option '--rma'/);
 });
 
+test("typo help: an unknown command or option names the closest one, and an unrelated word gets no guess", async () => {
+  const c = await run(["statsu"]);
+  assert.equal(c.code, 2);
+  assert.match(c.err, /Unknown command: statsu\. Did you mean status\?/);
+  const c2 = await run(["restor"]);
+  assert.match(c2.err, /Did you mean restore\?/);
+  const c3 = await run(["zzqqzz"]);
+  assert.equal(c3.code, 2);
+  assert.match(c3.err, /Unknown command: zzqqzz/);
+  assert.doesNotMatch(c3.err, /Did you mean/, "nothing close: no guess");
+  const o = await run(["start", "--rma", "2048"]);
+  assert.equal(o.code, 2);
+  assert.match(o.err, /Did you mean --ram\?/);
+  const o2 = await run(["status", "--dri", "x"]);
+  assert.match(o2.err, /Did you mean --dir\?/);
+  const o3 = await run(["start", "--zzzzzzz", "1"]);
+  assert.doesNotMatch(o3.err, /Did you mean/);
+});
+
 test("init writes config, server.properties (and eula only with --accept-eula) with --port/--ram", async () => {
   const dir = join(tmp(), "srv");
   const r = await run(["init", dir, "--port", "25601", "--ram", "2048"]);
@@ -1363,6 +1382,8 @@ test("status and the menu show a tunnel address only after a live Minecraft ping
     const exited = new Promise((ok) => menu.on("exit", ok));
     try {
       await waitFor(() => out, /MINECRAFT SERVER/);
+      // The live-ping line is drawn after the server's live numbers are asked for, so wait for the row itself.
+      await waitFor(() => out, /Friends:/);
       assert.match(out, new RegExp(`Friends:\\s+127\\.0\\.0\\.1:${srv.port}`));
       assert.match(out, /answered a live ping/);
       menu.stdin.write("0\n");
