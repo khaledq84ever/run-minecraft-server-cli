@@ -17,7 +17,7 @@ project up. The deep reference is `PROMPT.md`; the user-facing guide is `README.
 
 | Suite | Command | Last result |
 |---|---|---|
-| Offline unit | `npm test` | **313 tests, 300 pass, 0 fail, 13 skipped** (the skips are Windows-only `.bat` tests) |
+| Offline unit | `npm test` | **314 tests, 301 pass, 0 fail, 13 skipped** (the skips are Windows-only `.bat` tests) |
 | Install stress | `npm run stress:install` (or `node tests/stress/install-stress.mjs 100`) | 146 scenarios × N; **14,600/14,600** at N=100 (43 min) |
 | Real menu walk | `node tests/stress/menu-stress.mjs real 2` | 8 paths × 2 = **16/16**, real Paper + real Java |
 | Live network/boot | `RUN_NETWORK_TESTS=1 RUN_BOOT_TEST=1 RUN_JAVA_DOWNLOAD_TEST=1 node --test tests/network.test.mjs` | **22/22, 0 skipped** |
