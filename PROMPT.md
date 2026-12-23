@@ -45,6 +45,13 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   "Friends anywhere can join: bore.pub:NNNNN"; the pinned bore release is sha256-checked, unpacked beside its
   target and moved in whole; the address lives in .mc-local.share while the server runs. The menu's first run
   and [7] Settings ask about it.
+- Public address from the online check (v1.49.0): `status`, the menu (including the window the .bat opens) and
+  `start` also show the tunnel address that the newest line of `~/minecraft-online-test.log` (or `MC_ONLINE_LOG`)
+  proved reachable from outside — `tunnel <host>:<port> ok` on an `ONLINE` line — for 15 minutes after that check
+  (a Pinggy tunnel lives 60 min; the check runs every 5). A later `OFFLINE` line, a FAIL tunnel, a missing or old
+  line is never shown: then the old behaviour stays (bore address, "connecting…", or "off"). `--share on`'s own
+  bore address takes precedence while it is present. Test: two cases in tests/mc-local.test.mjs (shown; stale and
+  after-OFFLINE not shown); the test runner sets MC_ONLINE_LOG to a temp path so the machine's real log never leaks in.
 - Settings: mc-local.json is checked when read; a value of the wrong kind is named with the command that sets
   it again, and that command still works while the saved value is bad. The file is written to a temp file and
   renamed. Unknown options and extra positional arguments are errors.

@@ -11,6 +11,9 @@ import { tmpdir, uptime } from "node:os";
 import { join } from "node:path";
 import * as zlib from "node:zlib";
 
+// Hermetic: this machine's real ~/minecraft-online-test.log must not leak an address into a test run.
+process.env.MC_ONLINE_LOG = join(tmpdir(), `mclocal-no-online-log-${process.pid}.log`);
+
 const CLI = fileURLToPath(new URL("../mc-local.mjs", import.meta.url));
 const WIN = process.platform === "win32";
 const tmp = () => mkdtempSync(join(tmpdir(), "mclocal-"));
@@ -1330,6 +1333,47 @@ test("offline + --share on: the tunnel can't reach bore.pub — said once in wor
     assert.doesNotMatch(s.out, /reconnecting \(\d\/5\)|keeps dropping/, s.out);
   } finally { await run(["stop", dir]); killFake(dir); s.proc.kill(); }
   assert.equal(await s.exited, 0, s.out);
+});
+
+test("status and the menu show the public address the online check proved, not 'sharing off'", async () => {
+  const { dir, port } = await fakeServer();
+  writeFileSync(join(dir, ".mc-local.pid"), String(serverLike().pid)); // running, no bore tunnel
+  const online = join(dir, "online.log");
+  const now = new Date().toISOString();
+  writeFileSync(online, `${now} ONLINE  | local 127.0.0.1:${port} ok 2ms 26.3 players 0/20 motd "x" | tunnel abc-1.run.pinggy-free.link:37483 ok 50ms 26.3 players 0/20 motd "x"\n`);
+  const env = { ...process.env, MC_ONLINE_LOG: online };
+  const st = await run(["status", dir], { env });
+  assert.match(st.out, /Internet:\s+abc-1\.run\.pinggy-free\.link:37483\s+\(friends anywhere — checked online/);
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"], env });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /MINECRAFT SERVER/);
+    assert.match(out, /Friends:\s+abc-1\.run\.pinggy-free\.link:37483/);
+    assert.match(out, /online check ok/);
+    menu.stdin.write("0\n");
+    await exited;
+  } finally { menu.kill(); }
+});
+
+test("a stale or failed online check is never shown as a join address", async () => {
+  const { dir, port } = await fakeServer();
+  writeFileSync(join(dir, ".mc-local.pid"), String(serverLike().pid));
+  const online = join(dir, "online.log");
+  const old = new Date(Date.now() - 20 * 60_000).toISOString();
+  const now = new Date().toISOString();
+  const line = (ts, kind, host) => `${ts} ${kind}  | local 127.0.0.1:${port} ok 2ms 26.3 players 0/20 motd "x" | tunnel ${host}:37483 ${kind === "ONLINE" ? "ok 50ms" : "FAIL (timeout)"} 26.3 players 0/20 motd "x"\n`;
+  // stale ONLINE: too old to trust
+  writeFileSync(online, line(old, "ONLINE", "old-tunnel.pinggy-free.link"));
+  const env = { ...process.env, MC_ONLINE_LOG: online };
+  assert.doesNotMatch((await run(["status", dir], { env })).out, /old-tunnel/);
+  // an ONLINE line followed by a later OFFLINE line: the last verdict wins
+  writeFileSync(online, line(now, "ONLINE", "first.pinggy-free.link") + line(now, "OFFLINE", "second.pinggy-free.link"));
+  const st = await run(["status", dir], { env });
+  assert.doesNotMatch(st.out, /first\.pinggy-free\.link|second\.pinggy-free\.link/);
+  assert.match(st.out, /Internet:\s+off \(--share on\)/);
 });
 
 test("a hand-edited mc-local.json with a wrong value is named with its fix, not a raw error", async () => {

@@ -9,7 +9,7 @@ import {
 } from "fs";
 import { promises as dnsp } from "dns";
 import { createConnection, createServer } from "net";
-import { freemem, networkInterfaces, totalmem, uptime } from "os";
+import { freemem, homedir, networkInterfaces, totalmem, uptime } from "os";
 import { Readable, Transform } from "stream";
 import { pipeline } from "stream/promises";
 import { join, resolve, isAbsolute, relative, basename, dirname } from "path";
@@ -109,7 +109,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.48.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.49.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -867,6 +867,31 @@ const shareFile = (dir) => join(dir, ".mc-local.share");
 /** The public address, or null. The tunnel deletes the file whenever it reconnects, so it can vanish between a check and the read. */
 const readShare = (dir) => { try { return readFileSync(shareFile(dir), "utf-8").trim() || null; } catch { return null; } };
 
+/** Where scripts/online-test.mjs writes its result lines (the same variable it reads; "-" disables it). */
+const onlineLogFile = () => process.env.MC_ONLINE_LOG ?? join(homedir(), "minecraft-online-test.log");
+/** A proven-online address older than this is not shown: a free Pinggy tunnel lives 60 minutes and the check runs every 5. */
+const ONLINE_PROVEN_MAX_AGE_MS = 15 * 60_000;
+/**
+ * The public address the online check (scripts/online-test.mjs) last saw reachable from outside, or null.
+ * Only the newest line of its log counts, only when that line says ONLINE with a tunnel that answered, and only
+ * when it is recent — an old address would send players to a dead tunnel. Nothing is guessed from the log's
+ * history: the check overwrites nothing, it appends, so the last line is the current verdict.
+ */
+function checkedAddress() {
+  const file = onlineLogFile();
+  if (file === "-") return null;
+  let text;
+  try { text = readFileSync(file, "utf-8"); } catch { return null; }
+  const lines = text.split(/\r?\n/).filter((l) => l.trim());
+  const last = lines[lines.length - 1];
+  if (!last) return null;
+  const m = /^(\S+) ONLINE\s+\|[^|]*\|\s+tunnel\s+([A-Za-z0-9._-]+):(\d+)\s+ok\s/.exec(last);
+  if (!m) return null;
+  const at = Date.parse(m[1]);
+  if (!Number.isFinite(at) || Date.now() - at > ONLINE_PROVEN_MAX_AGE_MS) return null;
+  return { addr: `${m[2]}:${m[3]}`, at };
+}
+
 /** Path of the bore program in <dir>/tools, downloading the pinned, checksum-verified release the first time. */
 async function ensureBore(dir) {
   const bin = join(dir, "tools", IS_WIN ? "bore.exe" : "bore");
@@ -1375,7 +1400,11 @@ async function startServer(dir, flags, crashes = []) {
         head = "";
         for (const text of early.splice(0)) proc.stdin.write(text);
         if (cfg.share) stopShare = startShare(dir, cfg.port, () => proc.exitCode === null);
-        else console.log(`[mc-local] Friends on your Wi-Fi/LAN join ${lanAddress() || "<this PC's IP>"}:${cfg.port}. For friends anywhere: ${hint("[7] Settings → share", "--share on")}.`);
+        else {
+          console.log(`[mc-local] Friends on your Wi-Fi/LAN join ${lanAddress() || "<this PC's IP>"}:${cfg.port}. For friends anywhere: ${hint("[7] Settings → share", "--share on")}.`);
+          const checked = checkedAddress();
+          if (checked) console.log(`[mc-local] Friends anywhere can join:  ${checked.addr}   (the online check saw it reachable ${ago(checked.at)})`);
+        }
       }
       else head = seen.slice(-16);
     }
@@ -1838,7 +1867,8 @@ async function serverStatus(dir) {
     const lan = lanAddress();
     console.log(`Join:      localhost:${cfg.port}${lan ? `  (same network: ${lan}:${cfg.port})` : ""}`);
     const shared = readShare(dir);
-    console.log(`Internet:  ${shared ? `${shared}  (friends anywhere)` : cfg.share ? "connecting…" : "off (--share on)"}`);
+    const checked = shared ? null : checkedAddress();
+    console.log(`Internet:  ${shared ? `${shared}  (friends anywhere)` : checked ? `${checked.addr}  (friends anywhere — checked online ${ago(checked.at)})` : cfg.share ? "connecting…" : "off (--share on)"}`);
   }
 }
 
@@ -4024,6 +4054,7 @@ const MENU_TEXT = {
     needsJava: (n) => `  ✗ needs Java ${n} — choose [8]`,
     lan: (a) => `   same Wi-Fi/LAN: ${a}`,
     anywhere: "   anywhere in the world (Multiplayer → Add Server)",
+    anywhereChecked: (age) => `   anywhere in the world (online check ok ${age})`,
     tunnelWait: "           friends anywhere: tunnel connecting…",
     shareOff: "           friends anywhere: turn on sharing in [7] Settings",
     settingsBroken: "Settings: ✗",
@@ -4489,7 +4520,9 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
     if (running) {
       console.log(`  ${t.join} ${amber(`localhost:${cfg.port}`)}${lan ? dim(t.lan(`${lan}:${cfg.port}`)) : ""}`);
       const shared = readShare(dir);
+      const checked = shared ? null : checkedAddress();
       if (shared) console.log(`  ${t.friends} ${amber(shared)}${dim(t.anywhere)}`);
+      else if (checked) console.log(`  ${t.friends} ${amber(checked.addr)}${dim(t.anywhereChecked(ago(checked.at)))}`);
       else console.log(dim(cfg.share ? t.tunnelWait : t.shareOff));
     }
     if (cfg.restart_daily && !broken) console.log(dim(t.dailyAt(cfg.restart_daily)));
