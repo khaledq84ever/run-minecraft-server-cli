@@ -111,6 +111,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (l) => 
   if (l === "freeze") frozen = true;
   if (l.startsWith("players ")) players = Number(l.slice(8)); // how many are "online" from now on
   if (l === "list") console.log("[Server] There are " + players + " of a max of 20 players online:" + (players ? " Alex" : ""));
+  if (l === "tps") console.log("[Server] TPS from last 1m, 5m, 15m: 19.8, 19.9, 20.0");
   if (l === "busy") { busy = true; setInterval(() => console.log("[Server] Preparing chunks… (busy)"), 300); }
   if (l === "save-all flush") console.log("[Server] Saved the game");
   if (l === "stop") process.exit(0);
@@ -1887,6 +1888,44 @@ test("menu: start runs the server in this window and returns to the menu after '
   menu.stdin.write("\n0\n");
   assert.equal(await exited, 0, out);
   assert.match(out, /got: stop/);
+});
+
+test("menu's live header shows the running server's own numbers (players, RAM, TPS, uptime)", async () => {
+  const { dir } = await fakeServer();
+  const s = startBg(["start", dir]);
+  await waitFor(() => s.out, /Done \(/);
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /Live   :/);
+    assert.match(out, /players 0\/20/);
+    assert.match(out, /RAM used \d+ MB/);
+    assert.match(out, /TPS 19\.8/);
+    assert.match(out, /up \d+ min/);
+    menu.stdin.write("0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); await run(["stop", dir]); s.proc.kill(); }
+  assert.equal(await s.exited, 0);
+});
+
+test("menu's live header is absent when the console cannot be reached, and never guesses", async () => {
+  const { dir } = await fakeServer();
+  writeFileSync(join(dir, ".mc-local.pid"), String(serverLike().pid)); // running, no control link
+  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  menu.stdout.on("data", (d) => (out += d));
+  menu.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((ok) => menu.on("exit", ok));
+  try {
+    await waitFor(() => out, /MINECRAFT SERVER/);
+    assert.doesNotMatch(out, /Live   :/);
+    assert.doesNotMatch(out, /players \d+\/\d+/);
+    menu.stdin.write("0\n");
+    assert.equal(await exited, 0, out);
+  } finally { menu.kill(); }
 });
 
 test("EULA: never accepted for the user — init leaves it, start refuses in words, --accept-eula saves it", async () => {

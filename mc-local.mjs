@@ -109,7 +109,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.50.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.51.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -552,7 +552,11 @@ function openControl(dir, proc, saved, { send, isReady, op }) {
         return sock.write("OK\n");
       }
       if (msg.op === "ping") return sock.end("OK\n"); // is this console still there? (mc-local status, command)
-      if (typeof msg.op === "string" && op) return sock.end(op(msg) + "\n"); // update-when-empty, update-cancel
+      if (typeof msg.op === "string" && op) { // update-when-empty, update-cancel, stats (stats answers from the server's own reply)
+        const reply = op(msg);
+        if (reply && typeof reply.then === "function") return void reply.then((r) => sock.end(`${r}\n`), (err) => sock.end(`ERR ${err.message}\n`));
+        return sock.end(`${reply}\n`);
+      }
       const line = String(msg.line ?? "").replace(/[\r\n]+/g, " ").trim();
       if (!line) return sock.end("ERR empty command\n");
       const starting = !isReady();
@@ -1454,6 +1458,9 @@ async function startServer(dir, flags, crashes = []) {
   const startedAt = Date.now();
   let lastOutputAt = Date.now(); // for the freeze watch
   let playersOnline = null; // from the last "list" answer
+  let playersMax = null;
+  let lastTps = null; // from Paper/Purpur's own "tps" reply; null on servers that do not have it
+  const listWaiters = [], tpsWaiters = [];
   let dump = null; // while a thread dump is taken: its text goes to a file, not over the console
   proc.stdout.on("data", (d) => {
     lastOutputAt = Date.now();
@@ -1461,8 +1468,11 @@ async function startServer(dir, flags, crashes = []) {
     process.stdout.write(d);
     const text = d.toString();
     // "list" answers: "There are 2 of a max of 20 players online" (1.13+) or "There are 2/20 players online" (older)
-    const count = /There are (\d+) (?:of a max of |\/)\s*\d+ players online/.exec(text);
-    if (count) playersOnline = Number(count[1]);
+    const count = /There are (\d+) (?:of a max of |\/)\s*(\d+) players online/.exec(text);
+    if (count) { playersOnline = Number(count[1]); playersMax = Number(count[2]); for (const w of listWaiters.splice(0)) w(); }
+    // Paper/Purpur "tps": "TPS from last 1m, 5m, 15m: 20.0, 20.0, 20.0" (colours stripped)
+    const tps = /TPS from last 1m, 5m, 15m:\s*([\d.]+),\s*([\d.]+),\s*([\d.]+)/.exec(text.replace(/\u00a7./g, ""));
+    if (tps) { lastTps = Number(tps[1]); for (const w of tpsWaiters.splice(0)) w(); }
     lastOutput = (lastOutput + text).slice(-32_768);
     if (!ready) {
       const seen = head + text; // match before trimming: a big chunk can hold the line anywhere
@@ -1596,6 +1606,26 @@ async function startServer(dir, flags, crashes = []) {
   let updating = null; // set when it was stopped to update: the update's flags
   const tell = (text) => toServer(`say ${text}\n`);
   const controlOp = (msg) => {
+    // The menu's live header: what the running server itself says right now — players from "list", TPS from
+    // Paper/Purpur's own "tps", uptime from when this mc-local started it, RAM from the OS. A value the
+    // server does not give (vanilla has no "tps") stays null: nothing is guessed.
+    if (msg.op === "stats") {
+      if (!ready) return "ERR The server is still starting.";
+      const wait = (who, ms, text) => new Promise((ok) => {
+        const t = setTimeout(ok, ms);
+        if (t.unref) t.unref();
+        who.push(() => { clearTimeout(t); ok(); });
+      });
+      const waits = [wait(listWaiters, 800)];
+      toServer("list\n");
+      if (["paper", "purpur"].includes(cfg.type)) { waits.push(wait(tpsWaiters, 800)); toServer("tps\n"); }
+      return Promise.all(waits).then(() => JSON.stringify({
+        uptimeMs: Date.now() - startedAt,
+        players: playersOnline === null ? null : { online: playersOnline, max: playersMax },
+        ramUsedMb: processRssMb(proc.pid),
+        tps: lastTps,
+      }));
+    }
     if (msg.op === "update-cancel") {
       if (!pendingUpdate) return "NONE";
       pendingUpdate = null;
@@ -1885,6 +1915,38 @@ function ago(ms) {
   const min = Math.max(0, Math.round((Date.now() - ms) / 60_000));
   return min < 60 ? `${min} min ago` : min < 2880 ? `${Math.round(min / 60)} h ago` : `${Math.round(min / 1440)} days ago`;
 }
+
+/** Resident memory of another process in MB, read from the OS; null when this OS does not give it. */
+function processRssMb(pid) {
+  try {
+    if (process.platform === "linux") {
+      const s = readFileSync(`/proc/${pid}/status`, "utf-8");
+      const m = /^VmRSS:\s+(\d+)\s+kB/m.exec(s);
+      return m ? Math.round(Number(m[1]) / 1024) : null;
+    }
+    if (process.platform === "darwin") {
+      const r = spawnSync("ps", ["-o", "rss=", "-p", String(pid)], { encoding: "utf-8", timeout: 2000 });
+      const kb = Number(String(r.stdout).trim());
+      return Number.isFinite(kb) && kb > 0 ? Math.round(kb / 1024) : null;
+    }
+  } catch {}
+  return null; // Windows: not read (tasklist's wording is localized)
+}
+
+/** The running server's own live numbers for the menu header, or null when its console does not answer. */
+async function liveStats(dir) {
+  const reply = await sendControl(dir, { op: "stats" }, 2500);
+  if (!reply || reply.startsWith("ERR ")) return null;
+  try { return JSON.parse(reply); } catch { return null; }
+}
+
+/** 45 min, 3 h 20 min, 2 d 4 h. */
+const uptimeWords = (ms) => {
+  const m = Math.max(0, Math.floor(ms / 60_000));
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60);
+  return h < 24 ? `${h} h ${m % 60} min` : `${Math.floor(h / 24)} d ${h % 24} h`;
+};
 
 function lanAddress() {
   for (const list of Object.values(networkInterfaces())) {
@@ -4129,6 +4191,11 @@ const MENU_TEXT = {
     running: (pid) => `● RUNNING (pid ${pid})`, stopped: "○ stopped",
     notInstalled: "not installed — choose [5]", ram: "RAM", port: "Port",
     needsJava: (n) => `  ✗ needs Java ${n} — choose [8]`,
+    live: "Live   :",
+    livePlayers: (on, max) => `players ${on}/${max}`,
+    liveRam: (mb) => `RAM used ${mb} MB`,
+    liveTps: (v) => `TPS ${v}`,
+    liveUptime: (u) => `up ${u}`,
     lan: (a) => `   same Wi-Fi/LAN: ${a}`,
     anywhere: "   anywhere in the world (Multiplayer → Add Server)",
     anywherePing: (ms) => `   anywhere in the world (answered a live ping, ${ms} ms)`,
@@ -4597,6 +4664,15 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
     console.log(`  ${t.java} ${cfg.java}${problem ? red(t.needsJava(problem.need || "?")) : hasJar ? green("  ✓") : ""}`);
     if (running) {
       console.log(`  ${t.join} ${amber(`localhost:${cfg.port}`)}${lan ? dim(t.lan(`${lan}:${cfg.port}`)) : ""}`);
+      const live = await liveStats(dir);
+      if (live) {
+        const parts = [];
+        if (live.players) parts.push(t.livePlayers(live.players.online, live.players.max));
+        if (live.ramUsedMb !== null && live.ramUsedMb !== undefined) parts.push(t.liveRam(live.ramUsedMb));
+        if (live.tps !== null && live.tps !== undefined) parts.push(t.liveTps(String(live.tps)));
+        if (typeof live.uptimeMs === "number") parts.push(t.liveUptime(uptimeWords(live.uptimeMs)));
+        if (parts.length) console.log(`  ${t.live} ${parts.join("   ")}`);
+      }
       const shared = readShare(dir);
       const pub = shared ? null : await publicAddress(dir);
       if (shared) console.log(`  ${t.friends} ${amber(shared)}${dim(t.anywhere)}`);

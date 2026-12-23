@@ -56,6 +56,14 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   `~/minecraft-online-test.log` — that log is only scripts/online-test.mjs's own record. Test: two cases in
   tests/mc-local.test.mjs (a local status responder answers → shown; a dead port → said not shown); the test runner
   sets MC_TUNNEL_LOG to a temp path so the machine's real tunnel log never leaks in.
+- Menu live header (v1.51.0, roadmap 58): while the server runs, the menu shows a `Live   :` line with what the
+  server itself reports through the control link (`{op:"stats"}`): players from its own `list` reply
+  (`players 2/20`), Paper/Purpur TPS from its own `tps` reply (vanilla has no `tps`, so no TPS is shown), resident
+  RAM from the OS (`/proc/<pid>/status` on Linux, `ps` on macOS, not read on Windows), and uptime since mc-local
+  started it (`up 45 min`). The control handler may answer async now. When the console cannot be reached (or an older
+  mc-local started the server and answers `ERR unknown request`), the Live line is simply absent — nothing is
+  guessed. Tests: two cases in tests/mc-local.test.mjs (live numbers shown with the fake Java's `list`/`tps`
+  replies; no Live line when the console is gone).
 - Settings: mc-local.json is checked when read; a value of the wrong kind is named with the command that sets
   it again, and that command still works while the saved value is bad. The file is written to a temp file and
   renamed. Unknown options and extra positional arguments are errors.

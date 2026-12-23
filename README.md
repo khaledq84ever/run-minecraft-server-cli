@@ -87,6 +87,7 @@ line rather than opening a menu.
   Server : paper 26.3   RAM 2048 MB   Port 25565
   Java   : java/jre-25/jdk-25.0.5+8-jre/bin/java.exe  ✓
   Join   : localhost:25565   same Wi-Fi/LAN: 192.168.1.20:25565
+  Live   : players 0/20   RAM used 412 MB   TPS 19.8   up 3 h 12 min
   ──────────────────────────────────────────────────
   [1] Start server          [5] Install / change version
   [2] Stop server           [6] Back up / restore
