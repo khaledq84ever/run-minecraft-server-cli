@@ -109,7 +109,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.49.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.50.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -867,29 +867,100 @@ const shareFile = (dir) => join(dir, ".mc-local.share");
 /** The public address, or null. The tunnel deletes the file whenever it reconnects, so it can vanish between a check and the read. */
 const readShare = (dir) => { try { return readFileSync(shareFile(dir), "utf-8").trim() || null; } catch { return null; } };
 
-/** Where scripts/online-test.mjs writes its result lines (the same variable it reads; "-" disables it). */
-const onlineLogFile = () => process.env.MC_ONLINE_LOG ?? join(homedir(), "minecraft-online-test.log");
-/** A proven-online address older than this is not shown: a free Pinggy tunnel lives 60 minutes and the check runs every 5. */
-const ONLINE_PROVEN_MAX_AGE_MS = 15 * 60_000;
-/**
- * The public address the online check (scripts/online-test.mjs) last saw reachable from outside, or null.
- * Only the newest line of its log counts, only when that line says ONLINE with a tunnel that answered, and only
- * when it is recent — an old address would send players to a dead tunnel. Nothing is guessed from the log's
- * history: the check overwrites nothing, it appends, so the last line is the current verdict.
- */
-function checkedAddress() {
-  const file = onlineLogFile();
-  if (file === "-") return null;
+/** Where scripts/pinggy-tunnel.sh appends the addresses Pinggy announced (same variable the tunnel and online-test use). */
+const tunnelLogFile = () => process.env.MC_TUNNEL_LOG ?? join(homedir(), "minecraft-pinggy-tunnel.log");
+/** The newest tcp://host:port the tunnel log announced, or null. Nothing is guessed when the log has none. */
+function tunnelLogAddress() {
   let text;
-  try { text = readFileSync(file, "utf-8"); } catch { return null; }
-  const lines = text.split(/\r?\n/).filter((l) => l.trim());
-  const last = lines[lines.length - 1];
-  if (!last) return null;
-  const m = /^(\S+) ONLINE\s+\|[^|]*\|\s+tunnel\s+([A-Za-z0-9._-]+):(\d+)\s+ok\s/.exec(last);
-  if (!m) return null;
-  const at = Date.parse(m[1]);
-  if (!Number.isFinite(at) || Date.now() - at > ONLINE_PROVEN_MAX_AGE_MS) return null;
-  return { addr: `${m[2]}:${m[3]}`, at };
+  try { text = readFileSync(tunnelLogFile(), "utf-8"); } catch { return null; }
+  const all = [...text.matchAll(/tcp:\/\/([A-Za-z0-9._-]+):(\d+)/g)];
+  if (!all.length) return null;
+  const last = all[all.length - 1];
+  return { host: last[1], port: Number(last[2]), addr: `${last[1]}:${last[2]}` };
+}
+
+// A real Minecraft Server List Ping (handshake + status request), the same check scripts/online-test.mjs does,
+// so what status and the menu show is an answer from the tunnel right now — never a remembered or guessed address.
+const MC_PING_PROTOCOL = 777;
+function mcVarInt(value) {
+  const bytes = [];
+  let v = value >>> 0;
+  do { let b = v & 0x7f; v >>>= 7; if (v !== 0) b |= 0x80; bytes.push(b); } while (v !== 0);
+  return Buffer.from(bytes);
+}
+function mcString(s) { const b = Buffer.from(s, "utf-8"); return Buffer.concat([mcVarInt(b.length), b]); }
+function mcPacket(body) { return Buffer.concat([mcVarInt(body.length), body]); }
+function mcReadVarInt(buf, off) {
+  let num = 0, shift = 0, i = off;
+  for (;;) {
+    if (i >= buf.length) return null;
+    const b = buf[i++];
+    num |= (b & 0x7f) << shift;
+    shift += 7;
+    if (!(b & 0x80)) return [num >>> 0, i];
+    if (shift > 35) return null;
+  }
+}
+function mcReadString(buf, off) {
+  const r = mcReadVarInt(buf, off);
+  if (!r) return null;
+  const [len, start] = r;
+  if (start + len > buf.length) return null;
+  return [buf.subarray(start, start + len).toString("utf-8"), start + len];
+}
+/** Resolves { ok: true, ms, version, players } or { ok: false, error } — never throws. */
+function pingMinecraft(host, port, timeoutMs) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    let settled = false;
+    let buf = Buffer.alloc(0);
+    let sock = null;
+    const finish = (result) => { if (settled) return; settled = true; clearTimeout(timer); try { sock?.destroy(); } catch {} resolve(result); };
+    const timer = setTimeout(() => finish({ ok: false, error: `no answer in ${timeoutMs} ms` }), timeoutMs);
+    timer.unref?.();
+    try { sock = createConnection({ host, port }); } catch (err) { return finish({ ok: false, error: err.message }); }
+    sock.on("connect", () => {
+      try {
+        const handshake = mcPacket(Buffer.concat([
+          Buffer.from([0x00]), mcVarInt(MC_PING_PROTOCOL), mcString(host),
+          Buffer.from([(port >> 8) & 0xff, port & 0xff]), mcVarInt(1),
+        ]));
+        sock.write(Buffer.concat([handshake, mcPacket(Buffer.from([0x00]))]));
+      } catch (err) { finish({ ok: false, error: err.message }); }
+    });
+    sock.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      try {
+        const lenR = mcReadVarInt(buf, 0);
+        if (!lenR) return;
+        const [len, start] = lenR;
+        if (buf.length < start + len) return;
+        const body = buf.subarray(start, start + len);
+        const idR = mcReadVarInt(body, 0);
+        if (!idR || idR[0] !== 0x00) return finish({ ok: false, error: "unexpected reply" });
+        const strR = mcReadString(body, idR[1]);
+        if (!strR) return finish({ ok: false, error: "truncated reply" });
+        const json = JSON.parse(strR[0]);
+        finish({ ok: true, ms: Date.now() - started, version: json.version?.name ?? "?", players: { online: json.players?.online ?? 0, max: json.players?.max ?? 0 } });
+      } catch (err) { finish({ ok: false, error: err.message }); }
+    });
+    sock.on("error", (err) => finish({ ok: false, error: err.code || err.message }));
+    sock.on("close", () => { if (!settled) finish({ ok: false, error: "connection closed" }); });
+  });
+}
+
+/**
+ * The public join address to show. mc-local's own --share on tunnel (its .mc-local.share file) while it runs;
+ * otherwise the address in the tunnel log — but only when it answers a real Server List Ping right now.
+ * Returns null when there is nothing to show; a tunnel that exists but does not answer comes back as up:false.
+ */
+async function publicAddress(dir) {
+  const shared = readShare(dir);
+  if (shared) return { addr: shared, source: "share" };
+  const t = tunnelLogAddress();
+  if (!t) return null;
+  const r = await pingMinecraft(t.host, t.port, Number(process.env.MC_TUNNEL_PING_MS) || 2000);
+  return r.ok ? { addr: t.addr, source: "ping", ms: r.ms, version: r.version, players: r.players } : { addr: t.addr, source: "dead" };
 }
 
 /** Path of the bore program in <dir>/tools, downloading the pinned, checksum-verified release the first time. */
@@ -1402,8 +1473,9 @@ async function startServer(dir, flags, crashes = []) {
         if (cfg.share) stopShare = startShare(dir, cfg.port, () => proc.exitCode === null);
         else {
           console.log(`[mc-local] Friends on your Wi-Fi/LAN join ${lanAddress() || "<this PC's IP>"}:${cfg.port}. For friends anywhere: ${hint("[7] Settings → share", "--share on")}.`);
-          const checked = checkedAddress();
-          if (checked) console.log(`[mc-local] Friends anywhere can join:  ${checked.addr}   (the online check saw it reachable ${ago(checked.at)})`);
+          publicAddress(dir).then((pub) => {
+            if (pub?.source === "ping") console.log(`[mc-local] Friends anywhere can join:  ${pub.addr}   (answered a live ping, ${pub.ms} ms)`);
+          }).catch(() => {});
         }
       }
       else head = seen.slice(-16);
@@ -1867,8 +1939,13 @@ async function serverStatus(dir) {
     const lan = lanAddress();
     console.log(`Join:      localhost:${cfg.port}${lan ? `  (same network: ${lan}:${cfg.port})` : ""}`);
     const shared = readShare(dir);
-    const checked = shared ? null : checkedAddress();
-    console.log(`Internet:  ${shared ? `${shared}  (friends anywhere)` : checked ? `${checked.addr}  (friends anywhere — checked online ${ago(checked.at)})` : cfg.share ? "connecting…" : "off (--share on)"}`);
+    if (shared) console.log(`Internet:  ${shared}  (friends anywhere)`);
+    else {
+      const pub = await publicAddress(dir);
+      if (pub?.source === "ping") console.log(`Internet:  ${pub.addr}  (friends anywhere — answered a live ping, ${pub.ms} ms, ${pub.version}, players ${pub.players.online}/${pub.players.max})`);
+      else if (pub?.source === "dead") console.log(`Internet:  no answer — ${pub.addr} did not answer a ping (is mc-tunnel running?)`);
+      else console.log(`Internet:  ${cfg.share ? "connecting…" : "off (--share on)"}`);
+    }
   }
 }
 
@@ -4054,7 +4131,8 @@ const MENU_TEXT = {
     needsJava: (n) => `  ✗ needs Java ${n} — choose [8]`,
     lan: (a) => `   same Wi-Fi/LAN: ${a}`,
     anywhere: "   anywhere in the world (Multiplayer → Add Server)",
-    anywhereChecked: (age) => `   anywhere in the world (online check ok ${age})`,
+    anywherePing: (ms) => `   anywhere in the world (answered a live ping, ${ms} ms)`,
+    friendsDown: "           friends anywhere: the tunnel address did not answer a ping (is mc-tunnel running?)",
     tunnelWait: "           friends anywhere: tunnel connecting…",
     shareOff: "           friends anywhere: turn on sharing in [7] Settings",
     settingsBroken: "Settings: ✗",
@@ -4520,9 +4598,10 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
     if (running) {
       console.log(`  ${t.join} ${amber(`localhost:${cfg.port}`)}${lan ? dim(t.lan(`${lan}:${cfg.port}`)) : ""}`);
       const shared = readShare(dir);
-      const checked = shared ? null : checkedAddress();
+      const pub = shared ? null : await publicAddress(dir);
       if (shared) console.log(`  ${t.friends} ${amber(shared)}${dim(t.anywhere)}`);
-      else if (checked) console.log(`  ${t.friends} ${amber(checked.addr)}${dim(t.anywhereChecked(ago(checked.at)))}`);
+      else if (pub?.source === "ping") console.log(`  ${t.friends} ${amber(pub.addr)}${dim(t.anywherePing(pub.ms))}`);
+      else if (pub?.source === "dead") console.log(dim(t.friendsDown));
       else console.log(dim(cfg.share ? t.tunnelWait : t.shareOff));
     }
     if (cfg.restart_daily && !broken) console.log(dim(t.dailyAt(cfg.restart_daily)));

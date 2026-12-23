@@ -11,8 +11,8 @@ import { tmpdir, uptime } from "node:os";
 import { join } from "node:path";
 import * as zlib from "node:zlib";
 
-// Hermetic: this machine's real ~/minecraft-online-test.log must not leak an address into a test run.
-process.env.MC_ONLINE_LOG = join(tmpdir(), `mclocal-no-online-log-${process.pid}.log`);
+// Hermetic: this machine's real ~/minecraft-pinggy-tunnel.log must not leak an address into a test run.
+process.env.MC_TUNNEL_LOG = join(tmpdir(), `mclocal-no-tunnel-log-${process.pid}.log`);
 
 const CLI = fileURLToPath(new URL("../mc-local.mjs", import.meta.url));
 const WIN = process.platform === "win32";
@@ -1335,45 +1335,54 @@ test("offline + --share on: the tunnel can't reach bore.pub — said once in wor
   assert.equal(await s.exited, 0, s.out);
 });
 
-test("status and the menu show the public address the online check proved, not 'sharing off'", async () => {
-  const { dir, port } = await fakeServer();
+/** A stand-in Minecraft status endpoint: answers one Server List Ping (handshake + request) with a JSON status. */
+function statusResponder({ version = "26.3", online = 0, max = 20 } = {}) {
+  const varint = (v) => { const out = []; v = v >>> 0; do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; out.push(b); } while (v); return Buffer.from(out); };
+  const json = Buffer.from(JSON.stringify({ version: { name: version, protocol: 777 }, players: { online, max }, description: { text: "stub" } }));
+  const body = Buffer.concat([Buffer.from([0x00]), varint(json.length), json]);
+  const reply = Buffer.concat([varint(body.length), body]);
+  const srv = createServer((sock) => { sock.once("data", () => { sock.write(reply); sock.end(); }); });
+  return new Promise((ok) => srv.listen(0, "127.0.0.1", () => ok({ port: srv.address().port, close: () => srv.close() })));
+}
+
+test("status and the menu show a tunnel address only after a live Minecraft ping answers it", async () => {
+  const { dir } = await fakeServer();
   writeFileSync(join(dir, ".mc-local.pid"), String(serverLike().pid)); // running, no bore tunnel
-  const online = join(dir, "online.log");
-  const now = new Date().toISOString();
-  writeFileSync(online, `${now} ONLINE  | local 127.0.0.1:${port} ok 2ms 26.3 players 0/20 motd "x" | tunnel abc-1.run.pinggy-free.link:37483 ok 50ms 26.3 players 0/20 motd "x"\n`);
-  const env = { ...process.env, MC_ONLINE_LOG: online };
-  const st = await run(["status", dir], { env });
-  assert.match(st.out, /Internet:\s+abc-1\.run\.pinggy-free\.link:37483\s+\(friends anywhere — checked online/);
-  const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"], env });
-  let out = "";
-  menu.stdout.on("data", (d) => (out += d));
-  menu.stderr.on("data", (d) => (out += d));
-  const exited = new Promise((ok) => menu.on("exit", ok));
+  const srv = await statusResponder({ online: 1, max: 20 });
+  const tunnelLog = join(dir, "tunnel.log");
+  writeFileSync(tunnelLog, `tcp://127.0.0.1:${srv.port}\n`);
+  const env = { ...process.env, MC_TUNNEL_LOG: tunnelLog };
   try {
-    await waitFor(() => out, /MINECRAFT SERVER/);
-    assert.match(out, /Friends:\s+abc-1\.run\.pinggy-free\.link:37483/);
-    assert.match(out, /online check ok/);
-    menu.stdin.write("0\n");
-    await exited;
-  } finally { menu.kill(); }
+    const st = await run(["status", dir], { env });
+    assert.match(st.out, new RegExp(`Internet:\\s+127\\.0\\.0\\.1:${srv.port}\\s+\\(friends anywhere — answered a live ping, \\d+ ms, 26\\.3, players 1/20\\)`), st.out);
+    const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"], env });
+    let out = "";
+    menu.stdout.on("data", (d) => (out += d));
+    menu.stderr.on("data", (d) => (out += d));
+    const exited = new Promise((ok) => menu.on("exit", ok));
+    try {
+      await waitFor(() => out, /MINECRAFT SERVER/);
+      assert.match(out, new RegExp(`Friends:\\s+127\\.0\\.0\\.1:${srv.port}`));
+      assert.match(out, /answered a live ping/);
+      menu.stdin.write("0\n");
+      await exited;
+    } finally { menu.kill(); }
+  } finally { srv.close(); }
 });
 
-test("a stale or failed online check is never shown as a join address", async () => {
-  const { dir, port } = await fakeServer();
+test("a tunnel address that does not answer a ping is said so, never shown as a join address", async () => {
+  const { dir } = await fakeServer();
   writeFileSync(join(dir, ".mc-local.pid"), String(serverLike().pid));
-  const online = join(dir, "online.log");
-  const old = new Date(Date.now() - 20 * 60_000).toISOString();
-  const now = new Date().toISOString();
-  const line = (ts, kind, host) => `${ts} ${kind}  | local 127.0.0.1:${port} ok 2ms 26.3 players 0/20 motd "x" | tunnel ${host}:37483 ${kind === "ONLINE" ? "ok 50ms" : "FAIL (timeout)"} 26.3 players 0/20 motd "x"\n`;
-  // stale ONLINE: too old to trust
-  writeFileSync(online, line(old, "ONLINE", "old-tunnel.pinggy-free.link"));
-  const env = { ...process.env, MC_ONLINE_LOG: online };
-  assert.doesNotMatch((await run(["status", dir], { env })).out, /old-tunnel/);
-  // an ONLINE line followed by a later OFFLINE line: the last verdict wins
-  writeFileSync(online, line(now, "ONLINE", "first.pinggy-free.link") + line(now, "OFFLINE", "second.pinggy-free.link"));
+  const deadPort = await freePort(); // nothing listens here
+  const tunnelLog = join(dir, "tunnel.log");
+  writeFileSync(tunnelLog, `tcp://127.0.0.1:${deadPort}\n`);
+  const env = { ...process.env, MC_TUNNEL_LOG: tunnelLog, MC_TUNNEL_PING_MS: "500" };
   const st = await run(["status", dir], { env });
-  assert.doesNotMatch(st.out, /first\.pinggy-free\.link|second\.pinggy-free\.link/);
-  assert.match(st.out, /Internet:\s+off \(--share on\)/);
+  assert.match(st.out, new RegExp(`Internet:\\s+no answer — 127\\.0\\.0\\.1:${deadPort} did not answer a ping`), st.out);
+  assert.doesNotMatch(st.out, /friends anywhere — answered/);
+  // a tunnel log with no address at all: nothing to ping, old wording stays
+  writeFileSync(tunnelLog, "no address here\n");
+  assert.match((await run(["status", dir], { env })).out, /Internet:\s+off \(--share on\)/);
 });
 
 test("a hand-edited mc-local.json with a wrong value is named with its fix, not a raw error", async () => {
