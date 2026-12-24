@@ -76,7 +76,8 @@ Works the same on **Windows, macOS and Linux**. Download this repo (Code → Dow
 
 `--start` (or `mc-local menu --start`) skips the menu and makes the window the **server console** straight away: type
 server commands there, and `stop` saves the world and shuts it down. With no server installed yet it says so in one
-line rather than opening a menu.
+line rather than opening a menu. If the server fails to start, the launcher exits non-zero so the Windows `.bat`
+keeps the message on screen.
 
 ```
   ══════════════════════════════════════════════════

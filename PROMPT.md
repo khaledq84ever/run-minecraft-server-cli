@@ -69,6 +69,11 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   one edit), a prefix match for 3+ letter prefixes, a limit of 1 edit for words of 4 or fewer letters and 2 otherwise;
   when nothing is close enough there is no guess and the message is the old `Unknown command: X`. Tests: one case in
   tests/mc-local.test.mjs (commands, options, and an unrelated word gets no guess).
+- Launcher exit codes (v1.53.0): `menu --start` (what Minecraft-Server-Start.bat runs) leaves with a non-zero exit
+  when the server did not start — no server installed, Java refused, EULA declined, or the start command failed
+  (e.g. port already in use). Both start batches end in `if errorlevel 1 pause`, so a failed start now keeps its
+  message on screen instead of closing the window. The plain menu still returns 0 when the user chooses Exit.
+  Tests: two cases in tests/mc-local.test.mjs (no server → exit 1; a server that fails to bind → exit 1).
 - Settings: mc-local.json is checked when read; a value of the wrong kind is named with the command that sets
   it again, and that command still works while the saved value is bad. The file is written to a temp file and
   renamed. Unknown options and extra positional arguments are errors.

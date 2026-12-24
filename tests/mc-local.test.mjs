@@ -4797,7 +4797,15 @@ test("menu --start: refuses in words when there is no server, instead of opening
   const code = await exited;
   assert.match(out, /No server installed yet/i, out);
   assert.doesNotMatch(out, /MINECRAFT SERVER/);
-  assert.equal(code, 0);
+  assert.equal(code, 1, "a non-zero exit makes the .bat launcher pause so the reason stays on screen");
+});
+
+test("menu --start: a server that fails to start exits non-zero, so the launcher pauses", async () => {
+  const { dir } = await fakeServer();
+  const r = await run(["menu", "--start", "--dir", dir], { env: { ...process.env, FAKE_JAVA_CRASH: "1" } });
+  assert.match(r.out + r.err, /FAILED TO BIND TO PORT/, r.out + r.err);
+  assert.match(r.out + r.err, /Likely cause: another program already uses its port/, r.out + r.err);
+  assert.equal(r.code, 1, r.out + r.err);
 });
 
 test("the launchers can start the server straight away (--start), and the menu stays the default", () => {

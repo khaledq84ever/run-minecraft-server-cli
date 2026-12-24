@@ -109,7 +109,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.52.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.53.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -4436,16 +4436,16 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
 
   const startHere = async (args = ["start"]) => {
     const cfg = loadConfig(dir);
-    if (!serverInstalled(dir, cfg)) return console.log(red(T().noServer));
-    if (!(await offerJava(cfg))) return;
+    if (!serverInstalled(dir, cfg)) { console.log(red(T().noServer)); return 1; }
+    if (!(await offerJava(cfg))) return 1;
     if (!readEula(dir)) { // the EULA is the player's own choice: asked once, never accepted for them
       console.log("\n  " + T().eulaAsk1);
       console.log("  " + amber(EULA_URL));
-      if (!saidYes(await askLine(T().eulaAsk2))) return console.log(red(T().eulaNo));
+      if (!saidYes(await askLine(T().eulaAsk2))) { console.log(red(T().eulaNo)); return 1; }
       args = [...args, "--accept-eula"];
     }
     console.log(amber(autoStart ? T().consoleHintNoMenu : T().consoleHint));
-    await run(...args);
+    return run(...args);
   };
 
   /** [G]: the game rules in server.properties, in plain words — every answer is checked before it is written,
@@ -4622,10 +4622,12 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
     // the person did not come for.
     if (!serverInstalled(dir, loadConfigForMenu(dir).cfg)) {
       console.log(red(T().noServer));
+      process.exitCode = 1; // the .bat launcher pauses on a non-zero code, so the reason stays on screen
       input.close();
       return false;
     }
-    await startHere();
+    const code = await startHere();
+    if (code) process.exitCode = code; // a server that failed to start must not exit 0: the launcher would close
     input.close();
     return false;
   }
