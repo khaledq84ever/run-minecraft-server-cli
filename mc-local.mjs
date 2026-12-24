@@ -12,7 +12,7 @@ import { createConnection, createServer } from "net";
 import { freemem, homedir, networkInterfaces, totalmem, uptime } from "os";
 import { Readable, Transform } from "stream";
 import { pipeline } from "stream/promises";
-import { join, resolve, isAbsolute, relative, basename, dirname } from "path";
+import { join, resolve, isAbsolute, relative, basename, dirname, sep } from "path";
 import { fileURLToPath } from "url";
 import { parseArgs } from "util";
 import * as zlib from "zlib";
@@ -120,7 +120,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.56.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.57.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -626,6 +626,14 @@ function javaPath(dir, java) {
 
 function spawnJava(java, args, opts) {
   return javaShell(java) ? spawn(`"${java}"`, args, { ...opts, shell: true }) : spawn(java, args, opts);
+}
+
+/** Ends a server process for good. On Windows a Java started through a .cmd/.bat runs under cmd.exe, so killing
+ *  only the shell leaves the real server running (and holding its pipes): taskkill /T ends the whole tree. */
+function hardKill(proc) {
+  if (!IS_WIN) return proc.kill("SIGKILL");
+  const r = spawnSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true, timeout: 10_000 });
+  if (r.error || r.status !== 0) { try { proc.kill("SIGKILL"); } catch {} }
 }
 
 /** Lowest Java that runs a Minecraft version, or null if the version isn't recognised. */
@@ -1553,7 +1561,7 @@ async function startServer(dir, flags, crashes = []) {
     graceTimer = setTimeout(() => {
       if (proc.exitCode !== null || proc.signalCode !== null) return;
       console.log(`[mc-local] The server did not stop by itself, so it was ended (after ${STOP_GRACE_S} s).`);
-      proc.kill("SIGKILL");
+      hardKill(proc);
     }, STOP_GRACE_S * START_MS_PER_S);
   }, timeoutMin * 60 * START_MS_PER_S);
   // The freeze watch. A frozen server (a deadlock, a stuck mod) used to sit there for ever with players unable
@@ -1566,7 +1574,7 @@ async function startServer(dir, flags, crashes = []) {
     graceTimer = setTimeout(() => {
       if (proc.exitCode !== null || proc.signalCode !== null) return;
       console.log(`[mc-local] The server did not stop by itself, so it was ended (after ${STOP_GRACE_S} s).`);
-      proc.kill("SIGKILL");
+      hardKill(proc);
     }, STOP_GRACE_S * (hung ? WATCH_MS_PER_S : START_MS_PER_S));
   };
   const watchTimer = cfg.watchdog !== false && setInterval(() => {
@@ -2698,7 +2706,10 @@ function importWorld(dir, source, flags = {}) {
   if (!st.isDirectory() && !isZip) throw new Error(`${basename(from)} is neither a folder nor a .zip file`);
   // A folder that holds this server (or is it) cannot be imported into it: the staging folder would be copied into
   // itself, for ever. Refused before anything is created.
-  const inside = (child, parent) => child === parent || child.startsWith(parent.endsWith("/") ? parent : parent + "/");
+  const inside = (child, parent) => {
+    const rel = relative(parent, child); // same separator rules and case folding as this OS
+    return rel === "" || (rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel));
+  };
   if (inside(dir, from)) {
     throw new Error(`${from} contains this server (or is it), so importing it would copy the server into itself, for ever. ` +
       `Point at the world folder you want to import — the one holding level.dat — not at a folder that contains this server. Nothing was changed.`);

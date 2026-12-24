@@ -168,8 +168,13 @@ function startBg(args, env = {}) {
 /** Lists a zip by unpacking it with the OS's own tools — proof other programs can read it. */
 function unzipTo(archive) {
   const out = tmp();
-  if (WIN || process.platform === "darwin") execFileSync("tar", ["-xf", archive, "-C", out]);
-  else execFileSync("unzip", ["-q", archive, "-d", out]);
+  if (WIN || process.platform === "darwin") {
+    // Windows' bsdtar reads its command line in the console code page, so a non-ASCII path arrives as "?????":
+    // hand it an ASCII path to the same archive (the names INSIDE stay UTF-8, which is what is being checked).
+    const src = WIN ? join(tmp(), "archive.zip") : archive;
+    if (WIN) copyFileSync(archive, src);
+    execFileSync("tar", ["-xf", src, "-C", out]);
+  } else execFileSync("unzip", ["-q", archive, "-d", out]);
   return out;
 }
 
@@ -1976,7 +1981,8 @@ test("menu's live header shows the running server's own numbers (players, RAM, T
   try {
     await waitFor(() => out, /Live   :/);
     assert.match(out, /players 0\/20/);
-    assert.match(out, /RAM used \d+ MB/);
+    if (WIN) assert.doesNotMatch(out, /RAM used/, "RAM is not read on Windows (tasklist's wording is localized), so it is never guessed");
+    else assert.match(out, /RAM used \d+ MB/);
     assert.match(out, /TPS 19\.8/);
     assert.match(out, /up \d+ min/);
     menu.stdin.write("0\n");
@@ -2551,7 +2557,8 @@ test("start timeout: a server that never finishes starting is stopped (saved fir
   assert.match(out, /did not finish starting within 1 min/);
   assert.match(out, /Last lines from the server:[\s\S]*line 25/);
   assert.doesNotMatch(out, /Last lines from the server:[\s\S]*\(line 5\)/, "only the last 20 lines");
-  assert.match(out, /Saving worlds/, "asked to stop and save (SIGTERM) before any kill");
+  if (WIN) assert.match(out, /did not stop by itself, so it was ended/, "Windows has no SIGTERM: the typed stop gets the grace period, then a hard kill");
+  else assert.match(out, /Saving worlds/, "asked to stop and save (SIGTERM) before any kill");
   assert.match(out, /--start-timeout/);
   assert.doesNotMatch(out, /Starting it again/);
   assert.match((await run(["status", dir])).out, /^Running:\s+no/m);
@@ -4688,7 +4695,7 @@ test("menu at a launcher root: picks a server, then opens that server's menu (no
     out = "";
     menu.stdin.write("2\n"); // sorted: creative is 1, smp is 2
     await waitFor(() => out, /MINECRAFT SERVER/);
-    assert.match(out, /Folder : .*\/smp/, "the menu is the chosen server's");
+    assert.match(out, /Folder : .*[\\/]smp/, "the menu is the chosen server's");
     assert.equal(existsSync(join(root, "smp", "mc-local.json")), true);
     out = "";
     menu.stdin.write("0\n");
@@ -4719,7 +4726,7 @@ test("menu at a launcher root: [B] goes back to the picker; [N] makes a new serv
     menu.stdin.write("n\n");
     await waitFor(() => out, /MINECRAFT SERVER/);
     assert.equal(existsSync(join(root, "survival2", "mc-local.json")), true, "the new server's folder");
-    assert.match(out, /Folder : .*\/survival2/);
+    assert.match(out, /Folder : .*[\\/]survival2/);
     out = "";
     menu.stdin.write("0\n");
     await exited;
@@ -4901,7 +4908,7 @@ test("status says when the console is gone, while still reporting the server as 
   assert.match(r.out, /stop/i, "it names the command that still works");
 });
 
-test("stop still works for such a server (SIGTERM saves and exits), and no console means no misleading advice", async () => {
+test("stop still works for such a server (SIGTERM saves and exits), and no console means no misleading advice", { skip: WIN && "Windows has no SIGTERM, and its pid check only knows java/javaw/cmd, not the node stand-in" }, async () => {
   const { dir } = await fakeServer();
   // A real process that exits on SIGTERM and leaves no pid file, standing in for the server.
   const victim = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>process.exit(0)); setInterval(()=>{},1000)", "nogui"], { stdio: "ignore", detached: false });
@@ -4934,7 +4941,7 @@ test("plugins: lists, turns off/on and removes a Paper server's plugins, the sam
   assert.equal(list.code, 0, list.err);
   assert.match(list.out, /EssentialsX\.jar/);
   assert.match(list.out, /Vault\.jar/);
-  assert.match(list.out, /\/plugins\b/, "it names the folder");
+  assert.match(list.out, /[\\/]plugins\b/, "it names the folder");
 
   const off = await run(["plugins", "off", "Vault", "--dir", dir]);
   assert.equal(off.code, 0, off.err);
@@ -5629,7 +5636,9 @@ test("start: when the configured port is taken, it moves to a free one, says so,
   }
 });
 
-test("start: a port the system refuses (below 1024 / reserved) also moves instead of stopping", async () => {
+test("start: a port the system refuses (below 1024 / reserved) also moves instead of stopping", async (t) => {
+  const canBind1 = await new Promise((ok) => { const p = createServer(); p.once("error", () => ok(false)); p.listen(1, () => p.close(() => ok(true))); });
+  if (canBind1) return t.skip("this machine lets ordinary programs use port 1");
   const { dir } = await fakeServer(); // a fake Java and a free port
   await run(["init", dir, "--port", "1"]); // privileged: cannot be bound without admin rights
   const s = startBg(["start", dir]);
