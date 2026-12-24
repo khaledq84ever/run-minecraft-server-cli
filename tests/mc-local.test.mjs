@@ -168,13 +168,16 @@ function startBg(args, env = {}) {
 /** Lists a zip by unpacking it with the OS's own tools — proof other programs can read it. */
 function unzipTo(archive) {
   const out = tmp();
-  if (WIN || process.platform === "darwin") {
-    // Windows' bsdtar reads its command line in the console code page, so a non-ASCII path arrives as "?????":
-    // hand it an ASCII path to the same archive (the names INSIDE stay UTF-8, which is what is being checked).
-    const src = WIN ? join(tmp(), "archive.zip") : archive;
-    if (WIN) copyFileSync(archive, src);
-    execFileSync("tar", ["-xf", src, "-C", out]);
-  } else execFileSync("unzip", ["-q", archive, "-d", out]);
+  if (WIN) {
+    // Windows' bsdtar reads its command line in the console code page (a non-ASCII path arrives as "?????"),
+    // and its narrow-char API cannot represent non-ASCII entry names either ("unreadable filename").
+    // PowerShell's Expand-Archive (.NET) reads both, so it is the "other program" used on Windows.
+    const src = join(tmp(), "archive.zip");
+    copyFileSync(archive, src);
+    execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command",
+      `Expand-Archive -LiteralPath '${src.replace(/'/g, "''")}' -DestinationPath '${out.replace(/'/g, "''")}' -Force`]);
+  } else if (process.platform === "darwin") execFileSync("tar", ["-xf", archive, "-C", out]);
+  else execFileSync("unzip", ["-q", archive, "-d", out]);
   return out;
 }
 

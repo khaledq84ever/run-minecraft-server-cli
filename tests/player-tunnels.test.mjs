@@ -12,6 +12,11 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const CLI = fileURLToPath(new URL("../scripts/player-tunnels.mjs", import.meta.url));
+if (process.platform === "win32") {
+  // The stand-in ssh / tell programs are /bin/sh scripts and cleanup uses pgrep: a Unix test.
+  console.log("# player-tunnels: skipped on Windows (the stand-ins are Unix shell scripts)");
+  process.exit(0);
+}
 const dir = mkdtempSync(join(tmpdir(), "mc-ptun-"));
 const stateDir = join(dir, "state");
 const log = join(dir, "latest.log");
