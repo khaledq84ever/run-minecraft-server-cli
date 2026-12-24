@@ -78,19 +78,20 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   offline guards on Stop/Restart, distinct REPLY vars with no-reply fallbacks. Both local batches use `pushd`
   (works from a UNC share where `cd /d` does not), name `%~nx0` in their hints (the Start variant used to point to
   Minecraft-Server.bat), and check `winget`'s exact exit code. Tests: static checks in tests/launcher-bat.test.mjs.
-- Windows truth pass (v1.57.0/v1.58.0): the first real windows-latest run of the offline suite found two product
-  bugs — `worlds import`'s containment check compared with "/", which never matches a Windows path (so a folder
-  holding the server was not refused as intended), and the hard kill after the grace period killed only the cmd.exe
-  wrapper when Java is a .cmd/.bat, leaving the real server running and holding its pipes (which is what stalled the
-  Windows job). `hardKill()` now uses `taskkill /T /F` on Windows; containment uses `path.relative`. Tests that
-  assumed Unix: Windows' bsdtar cannot read non-ASCII entry names (v1.57.0 copied the zip to an ASCII path, which
-  was not enough — v1.58.0 uses PowerShell's Expand-Archive for the “another program can read it” proof),
-  RAM is never read on Windows (asserted absent), a hard kill instead of SIGTERM is expected there, path regexes
-  accept both separators, the SIGTERM-stop test is Windows-skipped, the privileged-port test skips when port 1 is
-  bindable (it is on windows-latest runners), and tests/player-tunnels.test.mjs exits 0 on Windows (its stand-in
-  ssh/tell programs are /bin/sh scripts and cleanup uses pgrep).
-  The v1.57.0 run on windows-latest (51624615180) completed all 320 tests for the first time: 295 pass, 2 fail
-  (the two fixed in v1.58.0), 23 skipped.
+- Windows truth pass (v1.57.0/v1.58.0/v1.59.0): the first real windows-latest run of the offline suite found two
+  product bugs — `worlds import`'s containment check compared with "/", which never matches a Windows path (so a
+  folder holding the server was not refused as intended), and the hard kill after the grace period killed only the
+  cmd.exe wrapper when Java is a .cmd/.bat, leaving the real server running and holding its pipes (which is what
+  stalled the Windows job). `hardKill()` now uses `taskkill /T /F` on Windows; containment uses `path.relative`.
+  Tests that assumed Unix: Windows' bsdtar cannot read non-ASCII entry names (the test copies the zip to an ASCII
+  path and extracts with .NET's ZipFile via PowerShell — Expand-Archive is broken on the runner), RAM is never read
+  on Windows (asserted absent), a hard kill instead of SIGTERM is expected there, path regexes accept both
+  separators, the SIGTERM-stop test is Windows-skipped, the privileged-port test skips when port 1 is bindable (it
+  is on windows-latest runners), and tests/player-tunnels.test.mjs exits 0 on Windows (its stand-in ssh/tell
+  programs are /bin/sh scripts and cleanup uses pgrep).
+  The v1.57.0 run on windows-latest (51624615180) completed all 320 tests for the first time (295 pass, 2 fail,
+  23 skipped); v1.58.0 fixed the player-tunnels file; the two zip-extract failures from the new helper were fixed
+  in v1.59.0.
 - Tunnel DNS outage (v1.56.0): the "is there internet" check behind `--share on` used bore.pub's own name, so when
   bore.pub's DNS delegation broke (lame/REFUSED) while the internet was fine, mc-local said "No internet" and never
   opened the tunnel. `online()` now asks general hosts (github.com, then piston-meta.mojang.com) and a bore.pub

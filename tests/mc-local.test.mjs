@@ -170,12 +170,22 @@ function unzipTo(archive) {
   const out = tmp();
   if (WIN) {
     // Windows' bsdtar reads its command line in the console code page (a non-ASCII path arrives as "?????"),
-    // and its narrow-char API cannot represent non-ASCII entry names either ("unreadable filename").
-    // PowerShell's Expand-Archive (.NET) reads both, so it is the "other program" used on Windows.
+    // and cannot represent non-ASCII entry names either ("unreadable filename").
+    // PowerShell's Expand-Archive is broken on the runner ("Cannot find an overload for ExtractToDirectory"),
+    // so open the archive with .NET and extract each entry by hand — .NET reads UTF-8 names from the flag.
     const src = join(tmp(), "archive.zip");
     copyFileSync(archive, src);
-    execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command",
-      `Expand-Archive -LiteralPath '${src.replace(/'/g, "''")}' -DestinationPath '${out.replace(/'/g, "''")}' -Force`]);
+    const q = (p) => `'${p.replace(/'/g, "''")}'`;
+    const ps = [
+      "$ErrorActionPreference='Stop'",
+      "Add-Type -AssemblyName System.IO.Compression.FileSystem",
+      `$zip=[System.IO.Compression.ZipFile]::OpenRead(${q(src)})`,
+      `try { foreach ($e in $zip.Entries) { $p = Join-Path ${q(out)} $e.FullName.TrimEnd('/'); ` +
+        "if ($e.Name -eq '') { New-Item -ItemType Directory -Path $p -Force | Out-Null } " +
+        "else { $par = Split-Path -Parent $p; if ($par) { New-Item -ItemType Directory -Path $par -Force | Out-Null }; " +
+        "[System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $p, $true) } } } finally { $zip.Dispose() }",
+    ].join("; ");
+    execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps]);
   } else if (process.platform === "darwin") execFileSync("tar", ["-xf", archive, "-C", out]);
   else execFileSync("unzip", ["-q", archive, "-d", out]);
   return out;
