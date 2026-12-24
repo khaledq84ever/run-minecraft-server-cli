@@ -17,8 +17,19 @@ import { fileURLToPath } from "url";
 import { parseArgs } from "util";
 import * as zlib from "zlib";
 
-// `mc-local status | head` closes our stdout early: exit quietly, not with an EPIPE stack trace.
-process.stdout.on("error", (err) => { if (err.code === "EPIPE") process.exit(0); throw err; });
+// `mc-local status | head` closes our stdout early, and a closed terminal window makes writes fail with EPIPE or
+// EIO. A dead screen is not a reason to die mid-stop: while a server is being supervised the stop-and-save must
+// still finish (a crash here left Java running with nobody at its console). Ignore those two codes then; when no
+// server is running, a closed pipe still ends the command quietly instead of with a Node stack trace.
+let serverSupervised = false;
+const onScreenError = (err) => {
+  if (err.code !== "EPIPE" && err.code !== "EIO") throw err;
+  if (!serverSupervised) process.exit(0);
+};
+process.stdout.on("error", onScreenError);
+process.stderr.on("error", onScreenError);
+// The terminal closing also kills stdin reads with EIO/EPIPE; that is not a crash either.
+process.stdin.on("error", (err) => { if (err.code !== "EPIPE" && err.code !== "EIO") throw err; });
 
 const HELP = `
 Usage: mc-local <command> [args] [options]
@@ -109,7 +120,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.53.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.54.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -1440,6 +1451,7 @@ async function startServer(dir, flags, crashes = []) {
   });
   if (!proc.pid) return; // spawn failed; the error handler reports it
   writeFileSync(pidFile(dir), String(proc.pid));
+  serverSupervised = true; // from here on a closed terminal must not end mc-local before the server is stopped
 
   const saved = saveWatcher();
   let ready = false; // saw Minecraft's "Done (…)! For help" line

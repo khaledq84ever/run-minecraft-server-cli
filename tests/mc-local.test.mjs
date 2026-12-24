@@ -1112,6 +1112,41 @@ test("Ctrl+C / closing the terminal (a signal to the whole group) saves and stop
   }
 });
 
+test("a closed terminal (EIO on stdout) while stopping still saves and stops the server — no Node crash", { skip: WIN && "process groups are a Unix thing" }, async () => {
+  const { dir } = await fakeServer();
+  // What a closed SSH tab / console window does: writing to stdout fails with EIO. The hook makes Node emit
+  // that on the line printed when the terminal-close signal starts the stop, exactly where the real failure hit.
+  const hook = join(dir, "eio-hook.cjs");
+  writeFileSync(hook, `
+let fired = false;
+const real = process.stdout.write.bind(process.stdout);
+process.stdout.write = (chunk, ...rest) => {
+  const out = real(chunk, ...rest);
+  if (!fired && String(chunk).includes("Stopping the server")) {
+    fired = true;
+    setImmediate(() => process.stdout.emit("error", Object.assign(new Error("write EIO"), { code: "EIO", syscall: "write" })));
+  }
+  return out;
+};
+`);
+  const proc = spawn(process.execPath, ["--require", hook, CLI, "start", dir], { stdio: ["pipe", "pipe", "pipe"], detached: true });
+  let out = "", err = "";
+  proc.stdout.on("data", (d) => (out += d));
+  proc.stderr.on("data", (d) => (err += d));
+  const exited = new Promise((ok) => proc.on("exit", (code) => ok(code)));
+  try {
+    await waitFor(() => out, /Done \(/);
+    const jpid = Number(readFileSync(join(dir, "fake-java.pid"), "utf-8"));
+    process.kill(proc.pid, "SIGHUP"); // the terminal window closed
+    assert.equal(await exited, 0, out + err);
+    assert.match(out, /Server stopped\./);
+    assert.doesNotMatch(err, /EIO|Unhandled|throw/, err);
+    let alive = true;
+    try { process.kill(jpid, 0); } catch { alive = false; }
+    assert.equal(alive, false, "the server was stopped (and saved), not left running without its console");
+  } finally { try { process.kill(-proc.pid, "SIGKILL"); } catch {} }
+});
+
 test("auto-restart: a crash after start is restarted (5 s, 30 s, 2 min — shortened here); stop cancels a waiting restart; off = no restart", async () => {
   const { dir } = await fakeServer();
   const env = { MC_LOCAL_RESTART_MS_PER_S: "20" }; // 5 s → 100 ms

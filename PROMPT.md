@@ -74,6 +74,11 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   (e.g. port already in use). Both start batches end in `if errorlevel 1 pause`, so a failed start now keeps its
   message on screen instead of closing the window. The plain menu still returns 0 when the user chooses Exit.
   Tests: two cases in tests/mc-local.test.mjs (no server → exit 1; a server that fails to bind → exit 1).
+- Closed terminal (v1.54.0): closing the window/SSH tab that holds the console makes stdout writes fail with
+  `EIO` (a closed pipe `| head` gives `EPIPE`). The top-level handler re-threw, so `mc-local` crashed mid-stop and
+  left Java running with `Console: gone`. While a server is supervised, `EPIPE`/`EIO` on stdout, stderr and stdin
+  are ignored so the stop-and-save completes; with no server supervised the old quiet exit stays. Test: a hook
+  emits `EIO` on the "Stopping the server" print and asserts exit 0, "Server stopped.", and no surviving Java.
 - Settings: mc-local.json is checked when read; a value of the wrong kind is named with the command that sets
   it again, and that command still works while the saved value is bad. The file is written to a temp file and
   renamed. Unknown options and extra positional arguments are errors.
