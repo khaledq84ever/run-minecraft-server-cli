@@ -1390,6 +1390,24 @@ test("offline + --share on: the tunnel can't reach bore.pub — said once in wor
   assert.equal(await s.exited, 0, s.out);
 });
 
+test("--share on: bore.pub's own DNS is down while the internet is up — reported as a tunnel problem, not \"No internet\"", { skip: WIN && "the stand-in tunnel program is a shell script" }, async () => {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "tools"));
+  const bore = join(dir, "tools", "bore");
+  writeFileSync(bore, `#!/bin/sh\necho "Error: could not connect to bore.pub:7835" >&2\necho "Caused by: failed to lookup address information" >&2\nexit 1\n`);
+  chmodSync(bore, 0o755);
+  await run(["init", dir, "--share", "on"]);
+  const NO_BORE_DNS = fileURLToPath(new URL("./helpers/no-bore-dns.mjs", import.meta.url));
+  const env = { ...process.env, NODE_OPTIONS: `--import=${pathToFileURL(NO_BORE_DNS).href}` };
+  const s = startBg(["start", dir], env);
+  try {
+    await waitFor(() => s.out, /Done \(/);
+    await waitFor(() => s.out, /Tunnel closed; reconnecting \(1\/5\)/);
+    assert.doesNotMatch(s.out, /No internet/, "the internet is up; only bore.pub's name failed");
+  } finally { await run(["stop", dir]); killFake(dir); s.proc.kill(); }
+  assert.equal(await s.exited, 0, s.out);
+});
+
 /** A stand-in Minecraft status endpoint: answers one Server List Ping (handshake + request) with a JSON status. */
 function statusResponder({ version = "26.3", online = 0, max = 20 } = {}) {
   const varint = (v) => { const out = []; v = v >>> 0; do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; out.push(b); } while (v); return Buffer.from(out); };

@@ -78,6 +78,11 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   offline guards on Stop/Restart, distinct REPLY vars with no-reply fallbacks. Both local batches use `pushd`
   (works from a UNC share where `cd /d` does not), name `%~nx0` in their hints (the Start variant used to point to
   Minecraft-Server.bat), and check `winget`'s exact exit code. Tests: static checks in tests/launcher-bat.test.mjs.
+- Tunnel DNS outage (v1.56.0): the "is there internet" check behind `--share on` used bore.pub's own name, so when
+  bore.pub's DNS delegation broke (lame/REFUSED) while the internet was fine, mc-local said "No internet" and never
+  opened the tunnel. `online()` now asks general hosts (github.com, then piston-meta.mojang.com) and a bore.pub
+  lookup failure is a tunnel problem: "Tunnel closed; reconnecting (N/5)". Test: a preload makes only bore.pub fail
+  while general names resolve; asserts the tunnel line and no "No internet".
 - Closed terminal (v1.54.0): closing the window/SSH tab that holds the console makes stdout writes fail with
   `EIO` (a closed pipe `| head` gives `EPIPE`). The top-level handler re-threw, so `mc-local` crashed mid-stop and
   left Java running with `Console: gone`. While a server is supervised, `EPIPE`/`EIO` on stdout, stderr and stdin

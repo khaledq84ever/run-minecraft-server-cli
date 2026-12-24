@@ -120,7 +120,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.55.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.56.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -1031,7 +1031,7 @@ function startShare(dir, port, isRunning) {
     }
     setTimeout(async () => {
       if (stopped || !isRunning()) return;
-      if (!(await online("bore.pub"))) return waitForInternet();
+      if (!(await online())) return waitForInternet();
       if (stopped || !isRunning()) return;
       offlineSaid = false;
       tries = 0;
@@ -1060,7 +1060,7 @@ function startShare(dir, port, isRunning) {
     child.on("exit", async () => {
       try { unlinkSync(shareFile(dir)); } catch {}
       if (stopped || !isRunning()) return;
-      if (!(await online("bore.pub"))) return waitForInternet();
+      if (!(await online())) return waitForInternet();
       if (stopped || !isRunning()) return;
       if (++tries > 5) return say("The tunnel keeps dropping (bore.pub unreachable?); friends outside can't join until the next start.");
       say(`Tunnel closed; reconnecting (${tries}/5)…`);
@@ -2056,8 +2056,17 @@ async function sendCommand(dir, cmd) {
 
 /** Error codes meaning this computer can't reach the internet (or a name can't be looked up), not a host's fault. */
 const NO_CONNECTION = /^(ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ENETDOWN)$/;
-/** True when a host name can be looked up: a cheap "is there internet" check (gives up after 10 s). */
-const online = (host) => Promise.race([dnsp.lookup(host).then(() => true, () => false), new Promise((r) => setTimeout(r, 10_000, false).unref())]);
+/** General hosts used only to ask "is there internet". Never bore.pub: its own delegation can break (lame/REFUSED)
+ *  while the internet is fine, and that must look like a tunnel problem, not "No internet". */
+const INTERNET_HOSTS = ["github.com", "piston-meta.mojang.com"];
+/** True when at least one general host name can be looked up (gives up after 10 s). */
+const online = (hosts = INTERNET_HOSTS) => Promise.race([
+  (async () => {
+    for (const h of hosts) { try { await dnsp.lookup(h); return true; } catch {} }
+    return false;
+  })(),
+  new Promise((r) => setTimeout(r, 10_000, false).unref()),
+]);
 
 /** fetch with retries for network errors, 429 and 5xx (download hosts blip now and then). */
 async function fetchRetry(url, { tries = 3, timeoutMs = 30_000, init = null } = {}) {
