@@ -95,6 +95,31 @@ test("launcher-template.bat never expands a server reply with %var%", () => {
   assert.equal(text.split("\n").length, text.split("\r\n").length, "every line ends in CRLF");
 });
 
+test("launcher-template.bat carries the same fixes as the CraftHost dashboard launcher", () => {
+  const text = readFileSync(TEMPLATE, "utf-8");
+  const lines = text.split("\r\n");
+  assert.ok(lines.some((l) => l.includes('if /i "!STATUS!"=="starting"')), "a server that is still starting is named, not started twice");
+  assert.match(text, /set \/a MAXTRIES=60/);
+  assert.match(text, /if \/i "!START_REPLY:~0,11!"=="OK building" set \/a MAXTRIES=180/, "a first Spigot build gets 15 min, not 5");
+  assert.ok(!text.includes("GTR 60 "), "no hard-coded 60-try limit");
+  assert.ok(lines.includes(":read_status"), "status is read through one helper that checks the file exists");
+  assert.match(text, /if exist "%STATUS_FILE%" for \/f/);
+  assert.match(text, /if \/i "!STATUS!"=="offline" \(echo  Server is already offline\./);
+  assert.match(text, /if \/i "!STATUS!"=="offline" \(echo  Server is offline - start it first\./);
+  assert.match(text, /if not defined STOP_REPLY set "STOP_REPLY=ERROR no reply from CraftHost"/);
+  assert.match(text, /if not defined RESTART_REPLY set "RESTART_REPLY=ERROR no reply from CraftHost"/);
+});
+
+for (const f of ["Minecraft-Server.bat", "Minecraft-Server-Start.bat"]) {
+  test(`${f} uses pushd (works from a UNC share) and names itself in its hints`, () => {
+    const lines = readFileSync(fileURLToPath(new URL(`../${f}`, import.meta.url)), "latin1").split("\r\n");
+    assert.ok(lines.includes('pushd "%~dp0"'), "pushd maps a network share; cd /d fails on UNC paths");
+    assert.ok(!lines.includes('cd /d "%~dp0"'));
+    assert.ok(lines.some((l) => l.includes('double-click "%~nx0" in the extracted folder')), "the missing-file hint names this file, not its sibling");
+    assert.ok(lines.some((l) => l.includes('double-click "%~nx0" again')), "the after-install hint names this file");
+  });
+}
+
 // Minecraft-Server.bat: the double-click menu for a server on this PC.
 const LOCAL_BAT = fileURLToPath(new URL("../Minecraft-Server.bat", import.meta.url));
 const MC_LOCAL = fileURLToPath(new URL("../mc-local.mjs", import.meta.url));

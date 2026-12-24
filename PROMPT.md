@@ -71,9 +71,13 @@ It lets anyone run and control a Minecraft Java Edition server — one double-cl
   tests/mc-local.test.mjs (commands, options, and an unrelated word gets no guess).
 - Launcher exit codes (v1.53.0): `menu --start` (what Minecraft-Server-Start.bat runs) leaves with a non-zero exit
   when the server did not start — no server installed, Java refused, EULA declined, or the start command failed
-  (e.g. port already in use). Both start batches end in `if errorlevel 1 pause`, so a failed start now keeps its
-  message on screen instead of closing the window. The plain menu still returns 0 when the user chooses Exit.
+  (e.g. port already in use). Both batches pause on a non-zero exit and pass that code on (`set "MCCODE=%errorlevel%"`, `if not "%MCCODE%"=="0" pause`, `exit /b %MCCODE%`), so a failed start keeps its message on screen instead of closing the window. The plain menu still returns 0 when the user chooses Exit.
   Tests: two cases in tests/mc-local.test.mjs (no server → exit 1; a server that fails to bind → exit 1).
+- .bat launchers (v1.55.0): `launcher-template.bat` is brought back in line with CraftHost's dashboard generator —
+  :read_status helper (checks the file exists), "already starting" message, Spigot-build 180-try window (MAXTRIES),
+  offline guards on Stop/Restart, distinct REPLY vars with no-reply fallbacks. Both local batches use `pushd`
+  (works from a UNC share where `cd /d` does not), name `%~nx0` in their hints (the Start variant used to point to
+  Minecraft-Server.bat), and check `winget`'s exact exit code. Tests: static checks in tests/launcher-bat.test.mjs.
 - Closed terminal (v1.54.0): closing the window/SSH tab that holds the console makes stdout writes fail with
   `EIO` (a closed pipe `| head` gives `EPIPE`). The top-level handler re-threw, so `mc-local` crashed mid-stop and
   left Java running with `Console: gone`. While a server is supervised, `EPIPE`/`EIO` on stdout, stderr and stdin

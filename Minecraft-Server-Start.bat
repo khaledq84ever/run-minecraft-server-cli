@@ -9,11 +9,11 @@ REM  Needs Node.js 22+ (offered below). Java is downloaded for
 REM  you from the menu if it's missing.
 REM ============================================================
 title Minecraft Server (console)
-cd /d "%~dp0"
+pushd "%~dp0"
 if not exist "%~dp0mc-local.mjs" (
   echo  mc-local.mjs is missing - keep this file in the same folder as mc-local.mjs.
   echo  Opened it from inside a .zip? Extract the whole zip first: right-click it, Extract All,
-  echo  then double-click Minecraft-Server.bat in the extracted folder.
+  echo  then double-click "%~nx0" in the extracted folder.
   pause
   exit /b 1
 )
@@ -22,8 +22,9 @@ where node >nul 2>&1 || goto :need_node
 node -e "process.exit(+process.versions.node.split('.')[0] >= 22 ? 0 : 1)" || goto :old_node
 
 node "%~dp0mc-local.mjs" menu --start --dir "%~dp0server"
-if errorlevel 1 pause
-exit /b
+set "MCCODE=%errorlevel%"
+if not "%MCCODE%"=="0" pause
+exit /b %MCCODE%
 
 :old_node
 for /f "delims=" %%V in ('node --version') do echo  Node.js %%V is too old - version 22 or newer is needed.
@@ -38,13 +39,13 @@ where winget >nul 2>&1 || goto :browser
 choice /c YN /m " Install Node.js LTS now with winget"
 if errorlevel 2 goto :browser
 winget install --id OpenJS.NodeJS.LTS -e --accept-source-agreements --accept-package-agreements
-if errorlevel 1 (
+if not "%errorlevel%"=="0" (
   echo.
   echo  winget could not install Node.js.
   goto :browser
 )
 echo.
-echo  Done. Close this window and double-click Minecraft-Server.bat again.
+echo  Done. Close this window and double-click "%~nx0" again.
 pause
 exit /b
 
