@@ -120,7 +120,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.60.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.60.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -892,14 +892,20 @@ const readShare = (dir) => { try { return readFileSync(shareFile(dir), "utf-8").
 
 /** Where scripts/pinggy-tunnel.sh appends the addresses Pinggy announced (same variable the tunnel and online-test use). */
 const tunnelLogFile = () => process.env.MC_TUNNEL_LOG ?? join(homedir(), "minecraft-pinggy-tunnel.log");
-/** The newest tcp://host:port the tunnel log announced, or null. Nothing is guessed when the log has none. */
-function tunnelLogAddress() {
+/** The newest tcp://host:port the tunnel log announced for a tunnel to <port>, or null. Pinggy prints
+ *  "Allocated port N for remote forward to localhost:<port>" before each address: a tunnel to a different port
+ *  leads to a different server (two servers on one PC), so its address is never shown for this one.
+ *  An address with no such line before it (older logs) is still taken. Nothing is guessed when the log has none. */
+function tunnelLogAddress(port) {
   let text;
   try { text = readFileSync(tunnelLogFile(), "utf-8"); } catch { return null; }
-  const all = [...text.matchAll(/tcp:\/\/([A-Za-z0-9._-]+):(\d+)/g)];
-  if (!all.length) return null;
-  const last = all[all.length - 1];
-  return { host: last[1], port: Number(last[2]), addr: `${last[1]}:${last[2]}` };
+  let forward = null, found = null;
+  for (const m of text.matchAll(/remote forward to (?:localhost|127\.0\.0\.1):(\d+)|tcp:\/\/([A-Za-z0-9._-]+):(\d+)/g)) {
+    if (m[1]) { forward = Number(m[1]); continue; }
+    if (port === undefined || forward === null || forward === port) found = { host: m[2], port: Number(m[3]), addr: `${m[2]}:${m[3]}` };
+    forward = null;
+  }
+  return found;
 }
 
 // A real Minecraft Server List Ping (handshake + status request), the same check scripts/online-test.mjs does,
@@ -977,10 +983,10 @@ function pingMinecraft(host, port, timeoutMs) {
  * otherwise the address in the tunnel log — but only when it answers a real Server List Ping right now.
  * Returns null when there is nothing to show; a tunnel that exists but does not answer comes back as up:false.
  */
-async function publicAddress(dir) {
+async function publicAddress(dir, port) {
   const shared = readShare(dir);
   if (shared) return { addr: shared, source: "share" };
-  const t = tunnelLogAddress();
+  const t = tunnelLogAddress(port);
   if (!t) return null;
   const r = await pingMinecraft(t.host, t.port, Number(process.env.MC_TUNNEL_PING_MS) || 2000);
   return r.ok ? { addr: t.addr, source: "ping", ms: r.ms, version: r.version, players: r.players } : { addr: t.addr, source: "dead" };
@@ -1542,7 +1548,7 @@ async function startServer(dir, flags, crashes = []) {
         if (cfg.share) stopShare = startShare(dir, cfg.port, () => proc.exitCode === null);
         else {
           console.log(`[mc-local] Friends on your Wi-Fi/LAN join ${lanAddress() || "<this PC's IP>"}:${cfg.port}. For friends anywhere: ${hint("[7] Settings → share", "--share on")}.`);
-          publicAddress(dir).then((pub) => {
+          publicAddress(dir, cfg.port).then((pub) => {
             if (pub?.source === "ping") console.log(`[mc-local] Friends anywhere can join:  ${pub.addr}   (answered a live ping, ${pub.ms} ms)`);
           }).catch(() => {});
         }
@@ -2062,7 +2068,7 @@ async function serverStatus(dir) {
     const shared = readShare(dir);
     if (shared) console.log(`Internet:  ${shared}  (friends anywhere)`);
     else {
-      const pub = await publicAddress(dir);
+      const pub = await publicAddress(dir, cfg.port);
       if (pub?.source === "ping") console.log(`Internet:  ${pub.addr}  (friends anywhere — answered a live ping, ${pub.ms} ms, ${pub.version}, players ${pub.players.online}/${pub.players.max})`);
       else if (pub?.source === "dead") console.log(`Internet:  no answer — ${pub.addr} did not answer a ping (is mc-tunnel running?)`);
       else console.log(`Internet:  ${cfg.share ? "connecting…" : "off (--share on)"}`);
@@ -4747,7 +4753,7 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
         if (parts.length) console.log(`  ${t.live} ${parts.join("   ")}`);
       }
       const shared = readShare(dir);
-      const pub = shared ? null : await publicAddress(dir);
+      const pub = shared ? null : await publicAddress(dir, cfg.port);
       if (shared) console.log(`  ${t.friends} ${amber(shared)}${dim(t.anywhere)}`);
       else if (pub?.source === "ping") console.log(`  ${t.friends} ${amber(pub.addr)}${dim(t.anywherePing(pub.ms))}`);
       else if (pub?.source === "dead") console.log(dim(t.friendsDown));
