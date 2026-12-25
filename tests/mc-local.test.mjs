@@ -58,6 +58,10 @@ function freePort() {
 function fakeJava(dir) {
   const js = join(dir, "fake-java.cjs");
   writeFileSync(js, `
+if (process.env.FAKE_JAVA_REJECT && process.argv.includes(process.env.FAKE_JAVA_REJECT)) { // an option this Java doesn't know
+  console.error("Unrecognized option: " + process.env.FAKE_JAVA_REJECT + "\\nError: Could not create the Java Virtual Machine.");
+  process.exit(1);
+}
 if (process.argv.includes("-version")) {
   console.error('openjdk version "' + (process.env.FAKE_JAVA_VERSION || "25.0.1") + '" 2026-10-20');
   process.exit(0);
@@ -1270,6 +1274,38 @@ test("a ready line split over two output chunks still counts as started", async 
   await waitFor(() => s.out, /ne \(0\.1s\)/);
   assert.equal((await run(["stop", dir])).code, 0);
   assert.equal(await s.exited, 0, s.out); // not "stopped before it finished starting"
+});
+
+test("Java 24+: the flags that silence its harmless start-up WARNING lines are passed — only the ones this Java accepts", async () => {
+  const QUIET = ["--enable-native-access=ALL-UNNAMED", "--sun-misc-unsafe-memory-access=allow"];
+  for (const [env, want, version] of [
+    [{}, QUIET], // Java 25 accepts both
+    [{ FAKE_JAVA_VERSION: "21.0.5" }, [], "1.21.1"], // Java 21 would refuse to start with them
+    [{ FAKE_JAVA_REJECT: QUIET[1] }, [QUIET[0]]], // a Java that dropped one: the other is still used, and it starts
+  ]) {
+    const { dir } = await fakeServer(version);
+    const s = startBg(["start", dir], env);
+    await waitFor(() => s.out, /Done \(/);
+    const argv = JSON.parse(readFileSync(join(dir, "argv.json"), "utf-8"));
+    assert.deepEqual(argv.filter((a) => a.startsWith("--")), want, `${JSON.stringify(env)}: ${argv.join(" ")}`);
+    assert.ok(argv.indexOf(want[0] ?? "-jar") <= argv.indexOf("-jar"), "JVM options go before -jar");
+    assert.equal((await run(["stop", dir])).code, 0);
+    assert.equal(await s.exited, 0, s.out);
+  }
+});
+
+test("console: Enter on its own is not sent to the server (it answered with an \"Unknown or incomplete command\" error)", async () => {
+  const { dir } = await fakeServer();
+  const s = startBg(["start", dir]);
+  await waitFor(() => s.out, /Done \(/);
+  s.proc.stdin.write("\n   \n");
+  s.proc.stdin.write("say hel");
+  s.proc.stdin.write("lo\n"); // one line typed in two pieces still arrives whole
+  await waitFor(() => s.out, /got: say hello/);
+  assert.doesNotMatch(s.out, /got: \s*$/m, "an empty line reached the server");
+  assert.equal(s.out.match(/got: /g).length, 1, s.out);
+  s.proc.stdin.write("stop\n");
+  assert.equal(await s.exited, 0, s.out);
 });
 
 test("a ready line in the middle of a big output chunk counts as started", async () => {
