@@ -1538,6 +1538,25 @@ test("a tunnel address that does not answer a ping is said so, never shown as a 
   assert.match((await run(["status", dir], { env })).out, /Internet:\s+off \(--share on\)/);
 });
 
+test("two servers on one PC: a tunnel to the other server's port is never shown as this server's address", async () => {
+  const { dir } = await fakeServer();
+  writeFileSync(join(dir, ".mc-local.pid"), String(serverLike().pid));
+  const port = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).port;
+  const srv = await statusResponder(); // the OTHER server answers its own tunnel's ping
+  const tunnelLog = join(dir, "tunnel.log");
+  const env = { ...process.env, MC_TUNNEL_LOG: tunnelLog };
+  try {
+    writeFileSync(tunnelLog, `Allocated port 9 for remote forward to localhost:${port + 1}\ntcp://127.0.0.1:${srv.port}\n`);
+    const st = await run(["status", dir], { env });
+    assert.doesNotMatch(st.out, new RegExp(`127\\.0\\.0\\.1:${srv.port}`), st.out);
+    assert.match(st.out, /Internet:\s+off \(--share on\)/);
+    // The newest tunnel that does lead to this server's port is the one shown.
+    writeFileSync(tunnelLog, `Allocated port 8 for remote forward to localhost:${port}\ntcp://127.0.0.1:${srv.port}\n` +
+      `Allocated port 9 for remote forward to localhost:${port + 1}\ntcp://127.0.0.1:1\n`);
+    assert.match((await run(["status", dir], { env })).out, new RegExp(`Internet:\\s+127\\.0\\.0\\.1:${srv.port}\\s+\\(friends anywhere — answered`));
+  } finally { srv.close(); }
+});
+
 test("a hand-edited mc-local.json with a wrong value is named with its fix, not a raw error", async () => {
   const cases = [
     ['{"port":"abc"}', /"port" must be a whole number between 1 and 65535, but it is "abc".*init --port/],
