@@ -120,7 +120,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.60.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.61.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -1174,8 +1174,12 @@ function motdLine(name) {
   const escaped = clean.replace(/\\/g, "\\\\").replace(/[^\x20-\x7e]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
   return { clean, escaped };
 }
+// white-list=false: Minecraft 26.x turns the whitelist ON by itself in a new server.properties, with nobody on it,
+// so friends given the join address were all refused ("You are not white-listed"). New servers are open, as the
+// README says; `whitelist on` + `whitelist add <name>` (or [P] Players) closes them. Existing files are never changed.
 const DEFAULT_PROPERTIES = [
   "online-mode=true",
+  "white-list=false",
   `motd=${DEFAULT_MOTD}`,
   "max-players=20",
   "difficulty=normal",
@@ -4286,7 +4290,9 @@ const MENU_TEXT = {
     consoleHint: "\n  Server console — type 'stop' to save and return to the menu.\n",
     consoleHintNoMenu: "\n  Server console — type server commands here; 'stop' saves the world and shuts it down.\n",
     welcome: "\n  Welcome! There's no Minecraft server in this folder yet.",
-    setupAsk: "  Set up the newest Minecraft server (Paper) and its Java now? [Y/n] ",
+    setupAsk: "  Set up the newest Minecraft server and its Java now?\n" +
+      "    Enter = the official Minecraft server (the server.jar from minecraft.net/download/server)\n" +
+      "    P     = Paper (faster, runs plugins)      N = not now\n  [Enter/P/N] ",
     shareAskFirst: "\n  Let friends anywhere join over the internet (free tunnel, bore.pub — no router setup)? [Y/n] ",
     serverNameAsk: (cur) => `\n  Server name players see in their server list [${cur}]: `,
     shareNote1: "  Anyone with the address can try to join. Online mode keeps out cracked accounts; for friends only,",
@@ -4737,11 +4743,12 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
     return false;
   }
 
-  // First run: one Enter sets up the newest Paper server and the Java it needs.
+  // First run: one Enter sets up the newest official Minecraft server (Mojang's server.jar, the file
+  // minecraft.net/download/server links to, checksum-checked) and the Java it needs; P picks Paper instead.
   if (!serverInstalled(dir, loadConfigForMenu(dir).cfg) && !isRunning(dir)) {
     console.log(amber(T().welcome));
     const yes = await askLine(T().setupAsk);
-    if (!saidNo(yes) && (await run("install", "paper", "latest")) === 0) {
+    if (!saidNo(yes) && (await run("install", /^p/i.test(yes.trim()) ? "paper" : "vanilla", "latest")) === 0) {
       await offerJava(loadConfig(dir));
       const share = await askLine(T().shareAskFirst);
       if (!saidNo(share)) {

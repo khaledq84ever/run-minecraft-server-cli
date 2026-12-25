@@ -1308,6 +1308,15 @@ test("console: Enter on its own is not sent to the server (it answered with an \
   assert.equal(await s.exited, 0, s.out);
 });
 
+test("a new server.properties is open (white-list=false): Minecraft 26.x would turn the whitelist on with nobody on it", async () => {
+  const dir = tmp();
+  await run(["init", dir]);
+  assert.match(readFileSync(join(dir, "server.properties"), "utf-8"), /^white-list=false$/m);
+  writeFileSync(join(dir, "server.properties"), "white-list=true\nserver-port=25565\n"); // the owner's own choice
+  await run(["init", dir, "--port", "25570"]);
+  assert.match(readFileSync(join(dir, "server.properties"), "utf-8"), /^white-list=true$/m, "an existing file keeps its whitelist");
+});
+
 test("a ready line in the middle of a big output chunk counts as started", async () => {
   const { dir } = await fakeServer();
   const s = startBg(["start", dir], { FAKE_JAVA_NOISY: "1" });
@@ -2202,7 +2211,7 @@ test("a new folder defaults to the newest Minecraft and asks once to set it up",
   menu.stdout.on("data", (d) => (out += d));
   menu.stderr.on("data", (d) => (out += d));
   const exited = new Promise((ok) => menu.on("exit", ok));
-  await waitFor(() => out, /Set up the newest Minecraft server \(Paper\) and its Java now\? \[Y\/n\]/);
+  await waitFor(() => out, /Set up the newest Minecraft server and its Java now\?[\s\S]*official Minecraft server \(the server\.jar from minecraft\.net\/download\/server\)[\s\S]*\[Enter\/P\/N\]/);
   menu.stdin.write("n\n");
   await waitFor(() => out, /Choose/);
   menu.stdin.write("0\n");
@@ -2221,7 +2230,7 @@ test("menu [5]: the server type can be typed by name; a wrong answer installs no
   menu.stderr.on("data", (d) => (out += d));
   const exited = new Promise((ok) => menu.on("exit", ok));
   try {
-  await waitFor(() => out, /\[Y\/n\]/);
+  await waitFor(() => out, /\[Enter\/P\/N\]/);
   menu.stdin.write("n\n");
   for (const wrong of ["x", "0", "9"]) {
     await waitFor(() => out, /Choose/);
@@ -2472,7 +2481,7 @@ test("the menu is English only: no language key, and [L] is not an entry any mor
   menu.stderr.on("data", (d) => (out += d));
   const exited = new Promise((ok) => menu.on("exit", ok));
   try {
-    await waitFor(() => out, /\[Y\/n\]/);
+    await waitFor(() => out, /\[Enter\/P\/N\]/);
     menu.stdin.write("n\n"); // no first-run setup
     await waitFor(() => out, /MINECRAFT SERVER/);
     assert.doesNotMatch(out, /\[L\]/, "no language switch is offered");
@@ -2517,7 +2526,7 @@ test("menu [6]/[7]: a wrong answer changes nothing (in [7] it used to turn shari
   menu.stderr.on("data", (d) => (out += d));
   const exited = new Promise((ok) => menu.on("exit", ok));
   try {
-    await waitFor(() => out, /\[Y\/n\]/);
+    await waitFor(() => out, /\[Enter\/P\/N\]/);
     menu.stdin.write("n\n");
     await waitFor(() => out, /Choose/);
     out = "";
@@ -2550,7 +2559,7 @@ test("menu [7]: 'restart after a crash' can be turned off and on; Enter or a wro
   const exited = new Promise((ok) => menu.on("exit", ok));
   const autoRestart = () => JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).auto_restart;
   try {
-    await waitFor(() => out, /\[Y\/n\]/);
+    await waitFor(() => out, /\[Enter\/P\/N\]/);
     menu.stdin.write("n\n");
     await waitFor(() => out, /Choose/);
     out = "";
@@ -2599,7 +2608,7 @@ test("menu [7] more settings: start time limit, freeze watch and daily restart a
     await waitFor(() => out, /Press Enter/);
   };
   try {
-    await waitFor(() => out, /\[Y\/n\]/);
+    await waitFor(() => out, /\[Enter\/P\/N\]/);
     menu.stdin.write("n\n");
     await waitFor(() => out, /Choose/);
     await more(["15", "n", "4:30"]);
@@ -2646,7 +2655,7 @@ test("menu [7] -> more settings: the three self-healing settings are asked in wo
   menu.stderr.on("data", (d) => (out += d));
   const exited = new Promise((ok) => menu.on("exit", ok));
   try {
-    await waitFor(() => out, /\[Y\/n\]/);
+    await waitFor(() => out, /\[Enter\/P\/N\]/);
     menu.stdin.write("n\n");
     await waitFor(() => out, /Choose 0-9/);
     out = "";

@@ -99,14 +99,14 @@ test("menu first run: Enter installs the newest Paper and the Java it needs", { 
   const exited = new Promise((ok) => menu.on("exit", ok));
   const until = async (re, ms) => { const end = Date.now() + ms; while (!re.test(out)) { if (Date.now() > end) assert.fail(`no ${re}:\n${out.slice(-2000)}`); await new Promise((r) => setTimeout(r, 300)); } };
   await until(/Set up the newest/, 30000);
-  menu.stdin.write("\n"); // Enter = yes
+  menu.stdin.write("\n"); // Enter = yes: the official server.jar
   await until(/Let friends anywhere join/, 840000);
   menu.stdin.write("n\n\n"); // no tunnel here: this test is about the install; Enter keeps the server name
   await until(/Press Enter/, 30000);
   menu.stdin.write("\n0\n");
   assert.equal(await exited, 0, out.slice(-2000));
   const cfg = JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8"));
-  assert.equal(cfg.type, "paper");
+  assert.equal(cfg.type, "vanilla", "Enter installs the official Minecraft server");
   assert.match(cfg.version, /^\d+\.\d+/, "resolved to a concrete version");
   assert.ok(existsSync(join(dir, "server.jar")));
   assert.match(cfg.java, /^java\//, "a private Java was installed for it (the runner's Java 21 is too old for 26.x)");

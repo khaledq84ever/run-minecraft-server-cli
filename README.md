@@ -101,11 +101,14 @@ keeps the message on screen.
   [U] Update to the newest Minecraft (backs up first)   [0] Exit
 ```
 
-First run: press **Enter** and it sets up the newest Paper server and the Java it needs (Temurin from adoptium.net,
+First run: press **Enter** and it sets up the newest **official Minecraft server** — Mojang's `server.jar`, the same file
+[minecraft.net/download/server](https://www.minecraft.net/en-us/download/server) gives you, downloaded from Mojang and
+checksum-checked (press **P** for Paper instead) — and the Java it needs (Temurin from adoptium.net,
 checksum-verified, kept inside the `server` folder — nothing installed system-wide), then asks whether friends
 anywhere may join. Then **[1]** starts it; that window is the server console — type `stop` to save and return to
 the menu. With sharing on, the console shows **`Friends anywhere can join: bore.pub:NNNNN`** — your friends add
-that address in Minecraft (Multiplayer → Add Server). No account, no router settings; the address changes each
+that address in Minecraft (Multiplayer → Add Server). A new server is **open** (`white-list=false`): Minecraft 26.x
+would otherwise switch the whitelist on with nobody on it and refuse every friend. No account, no router settings; the address changes each
 start. Friends on the same Wi-Fi can always use your PC's local address (shown in the menu).
 **[P] Players** shows who is allowed, who is an operator, and who is banned (players and IPs), turns the whitelist on
 or off, and adds or removes players and operators or bans and pardons them (those actions need the server running,
@@ -214,7 +217,7 @@ In the menu, **[7] Settings** asks the same at the end: answer **y** to "More se
 While the server runs, **[U]** offers **[1] Update when nobody is playing** (the same as `update --when-empty`) or **[2] Stop it now and update**; a waiting update shows at the top of the menu, and [U] cancels it.
 
 **Newest by default:** a new folder is set up for the newest Minecraft (26.3 today), and the menu's first screen
-offers to install it — newest Paper plus **Java 25** — with one Enter. `start` also fetches the Java a server
+offers to install it — the newest official server (or Paper with P) plus **Java 25** — with one Enter. `start` also fetches the Java a server
 needs by itself (into `<folder>/java`) when none is set up; a Java you chose with `--java` is never swapped.
 The server jar is always downloaded from its official source, never bundled (Mojang's EULA forbids redistributing it).
 
