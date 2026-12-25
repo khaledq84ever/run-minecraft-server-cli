@@ -120,7 +120,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.61.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.62.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -907,8 +907,47 @@ const BORE_ASSETS = {
   "linux-arm": ["armv7-unknown-linux-musleabihf.tar.gz", "d8c93e3c3d3da043bb9aa19fee1359f2160f5e9d4a146d69995e97307ce9067e"],
 };
 const shareFile = (dir) => join(dir, ".mc-local.share");
-/** The public address, or null. The tunnel deletes the file whenever it reconnects, so it can vanish between a check and the read. */
-const readShare = (dir) => { try { return readFileSync(shareFile(dir), "utf-8").trim() || null; } catch { return null; } };
+/** Does a process with this number exist (any owner)? */
+const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (err) { return err.code === "EPERM"; } };
+const tunnelPidFile = (dir) => join(dir, ".mc-local.tunnel");
+const readTunnelPid = (dir) => { try { return Number(readFileSync(tunnelPidFile(dir), "utf-8").trim()) || null; } catch { return null; } };
+/** Is this pid a tunnel mc-local started: `bore local <port> …` or `ssh … tcp@a.pinggy.io`? false = gone or
+ *  another program has the number now; null = this OS won't say. Same ways of asking as isServerProcess. */
+function isTunnelProcess(pid) {
+  const ours = (cmd) => /pinggy/i.test(cmd) || /(^|[\\/\s])bore(\.exe)?\s+local\s/i.test(cmd);
+  if (process.platform === "linux") {
+    try { return ours(readFileSync(`/proc/${pid}/cmdline`, "utf-8").split("\0").join(" ")); }
+    catch (err) { return err.code === "ENOENT" ? false : null; }
+  }
+  if (IS_WIN) { // only the image name is cheap to get
+    const r = spawnSync("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { encoding: "utf-8", windowsHide: true, timeout: 10_000 });
+    if (r.status !== 0 || !r.stdout) return null;
+    const name = r.stdout.match(/^"([^"]+)"/m)?.[1]?.toLowerCase();
+    return name ? /^(bore|ssh)\.exe$/.test(name) : false;
+  }
+  const r = spawnSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf-8", timeout: 10_000 });
+  if (r.error) return null;
+  return r.status === 0 ? ours(r.stdout.trim()) : false;
+}
+/** A tunnel left running by an mc-local that is gone (its window was closed, or it was killed) is closed: nobody
+ *  renews it, it would linger until it expires, and the next start opens a new one beside it. Never a process
+ *  that is not one of ours. */
+function closeLeftoverTunnel(dir) {
+  const pid = readTunnelPid(dir);
+  if (pid && isTunnelProcess(pid) === true) { try { process.kill(pid); } catch {} }
+  forgetFile(tunnelPidFile(dir));
+  forgetFile(shareFile(dir));
+}
+/** The public address, or null. The tunnel deletes the file whenever it reconnects, so it can vanish between a check
+ *  and the read. An address whose tunnel is gone (its mc-local was closed and it expired) is not shown. */
+const readShare = (dir) => {
+  let addr;
+  try { addr = readFileSync(shareFile(dir), "utf-8").trim() || null; } catch { return null; }
+  const pid = addr && readTunnelPid(dir);
+  // Only "that process is gone" hides it; whether it is really our tunnel is asked before anything is closed.
+  if (pid && !pidAlive(pid)) { forgetFile(shareFile(dir)); forgetFile(tunnelPidFile(dir)); return null; }
+  return addr;
+};
 
 /** Where scripts/pinggy-tunnel.sh appends the addresses Pinggy announced (same variable the tunnel and online-test use). */
 const tunnelLogFile = () => process.env.MC_TUNNEL_LOG ?? join(homedir(), "minecraft-pinggy-tunnel.log");
@@ -1043,6 +1082,23 @@ async function ensureBore(dir) {
   return bin;
 }
 
+/** The join address in a box that stands out from the server's log lines, so it is easy to find and pass on.
+ *  Its first line keeps the words "Friends anywhere can join:" (scripts and the README look for them). */
+function addressBox(addr, version, note) {
+  const lines = [
+    `Friends anywhere can join:  ${addr}`,
+    "Give this address to your friends.",
+    "In Minecraft: Multiplayer → Add Server → paste it.",
+    ...(version ? [`They need Minecraft ${version}.`] : []),
+    ...(note ? [note] : []),
+  ];
+  const width = Math.max(...lines.map((l) => [...l].length));
+  const bar = "═".repeat(width + 4);
+  console.log(`\n  ╔${bar}╗`);
+  for (const l of lines) console.log(`  ║  ${l}${" ".repeat(width - [...l].length)}  ║`);
+  console.log(`  ╚${bar}╝\n`);
+}
+
 /** The ssh program for the Pinggy fallback (built into Windows 10+, macOS and Linux). MC_LOCAL_SSH swaps it (tests). */
 const sshProgram = () => process.env.MC_LOCAL_SSH || "ssh";
 /** ssh arguments for a free, anonymous Pinggy TCP tunnel to localhost:<port>: no account, no key, no password prompt. */
@@ -1061,13 +1117,13 @@ const pinggyArgs = (port) => [
  * `status` and the menu.
  */
 const SHARE_RETRY_MS = Number(process.env.MC_LOCAL_SHARE_RETRY_MS) || 30_000;
-function startShare(dir, port, isRunning) {
+function startShare(dir, port, isRunning, version) {
   let child = null;
   let stopped = false;
   let tries = 0;
   let via = "bore";
   const say = (m) => console.log(`[mc-local] ${m}`);
-  try { unlinkSync(shareFile(dir)); } catch {} // an address left by a run that was killed is no longer valid
+  closeLeftoverTunnel(dir); // a tunnel (and its address) left by a run that was closed or killed
   // No internet: said once, then checked quietly; the tunnel opens by itself when it is back (no reconnect tries used).
   let offlineSaid = false;
   const waitForInternet = () => {
@@ -1106,6 +1162,8 @@ function startShare(dir, port, isRunning) {
     if (stopped || !isRunning()) return;
     const mine = via;
     child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const childPid = child.pid;
+    if (childPid) try { writeFileSync(tunnelPidFile(dir), String(childPid)); } catch {} // so a later run can close it if this one is gone
     let announced = false;
     let missing = false;
     const scan = (d) => {
@@ -1115,9 +1173,9 @@ function startShare(dir, port, isRunning) {
         announced = true;
         tries = 0;
         try { writeFileSync(shareFile(dir), m[1]); } catch {} // only status and the menu read it; the line below still shows it
-        say(mine === "bore"
-          ? `Friends anywhere can join:  ${m[1]}   (Multiplayer → Add Server; the address changes each start)`
-          : `Friends anywhere can join:  ${m[1]}   (Multiplayer → Add Server; free Pinggy tunnel: a new address every 60 minutes, the menu always shows the current one)`);
+        addressBox(m[1], version, mine === "bore"
+          ? "It changes each start; the menu shows the current one."
+          : "Free tunnel: it changes every 60 min; the menu shows the current one.");
       }
     };
     child.stdout.on("data", scan);
@@ -1129,6 +1187,7 @@ function startShare(dir, port, isRunning) {
     });
     child.on("close", async () => {
       try { unlinkSync(shareFile(dir)); } catch {}
+      if (readTunnelPid(dir) === childPid) forgetFile(tunnelPidFile(dir));
       if (missing && mine === "pinggy") return;
       if (stopped || !isRunning()) return;
       if (!(await online())) return waitForInternet();
@@ -1145,6 +1204,7 @@ function startShare(dir, port, isRunning) {
     stopped = true;
     try { child?.kill(); } catch {}
     try { unlinkSync(shareFile(dir)); } catch {}
+    forgetFile(tunnelPidFile(dir));
   };
 }
 
@@ -1569,11 +1629,11 @@ async function startServer(dir, flags, crashes = []) {
         ready = true;
         head = "";
         for (const text of early.splice(0)) proc.stdin.write(text);
-        if (cfg.share) stopShare = startShare(dir, cfg.port, () => proc.exitCode === null);
+        if (cfg.share) stopShare = startShare(dir, cfg.port, () => proc.exitCode === null, cfg.type === CUSTOM_TYPE ? null : cfg.version);
         else {
           console.log(`[mc-local] Friends on your Wi-Fi/LAN join ${lanAddress() || "<this PC's IP>"}:${cfg.port}. For friends anywhere: ${hint("[7] Settings → share", "--share on")}.`);
           publicAddress(dir, cfg.port).then((pub) => {
-            if (pub?.source === "ping") console.log(`[mc-local] Friends anywhere can join:  ${pub.addr}   (answered a live ping, ${pub.ms} ms)`);
+            if (pub?.source === "ping") addressBox(pub.addr, cfg.type === CUSTOM_TYPE ? null : cfg.version, `It answered a ping just now (${pub.ms} ms).`);
           }).catch(() => {});
         }
       }
@@ -1927,6 +1987,7 @@ async function stopServer(dir, flags = {}) {
       console.log("Cancelled the automatic restart after a crash; the server stays stopped.");
       return;
     }
+    closeLeftoverTunnel(dir); // its mc-local is gone too: nothing else would close it
     console.log("Server not running.");
     return;
   }
@@ -1957,7 +2018,7 @@ async function stopServer(dir, flags = {}) {
     throw new Error(`Can't reach the console of the server (pid ${pid}) to stop it safely. ` +
       "Type 'stop' in its window, or run 'mc-local stop --force' (changes since its last save are lost).");
   }
-  if (await waitUntilStopped(dir, limit)) console.log("Server stopped.");
+  if (await waitUntilStopped(dir, limit)) { closeLeftoverTunnel(dir); console.log("Server stopped."); }
   else throw new Error(`Server did not stop within ${limit / 1000} s (pid ${pid}).`);
 }
 
@@ -4297,6 +4358,7 @@ const MENU_TEXT = {
     serverNameAsk: (cur) => `\n  Server name players see in their server list [${cur}]: `,
     shareNote1: "  Anyone with the address can try to join. Online mode keeps out cracked accounts; for friends only,",
     shareNote2: "  start the server and type: whitelist on   then   whitelist add <name>",
+    shareNote3: "  Press [1] to start. The address to give your friends then shows in a box, and on this menu as \"Friends:\".",
     title: "MINECRAFT SERVER",
     folder: "Folder :", status: "Status :", server: "Server :", java: "Java   :", join: "Join   :", friends: "Friends:",
     running: (pid) => `● RUNNING (pid ${pid})`, stopped: "○ stopped",
@@ -4755,6 +4817,7 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
         await run("init", "--share", "on");
         console.log(dim(T().shareNote1));
         console.log(dim(T().shareNote2));
+        console.log(amber(T().shareNote3));
       }
       const name = await askLine(T().serverNameAsk(DEFAULT_MOTD)); // Enter keeps the default
       if (name.trim()) await run("init", "--motd", name);
