@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, chmodSync, utimesSync, unlinkSync, rmSync, statSync, appendFileSync, copyFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir, uptime } from "node:os";
@@ -1469,6 +1469,67 @@ test("--share on: bore.pub's own DNS is down while the internet is up — report
     assert.doesNotMatch(s.out, /No internet/, "the internet is up; only bore.pub's name failed");
   } finally { await run(["stop", dir]); killFake(dir); s.proc.kill(); }
   assert.equal(await s.exited, 0, s.out);
+});
+
+/** A stand-in bore that announces an address and then stays up (as a real tunnel does). */
+function liveBore(dir, port = 41234) {
+  mkdirSync(join(dir, "tools"), { recursive: true });
+  const bore = join(dir, "tools", "bore");
+  writeFileSync(bore, `#!/bin/sh\necho "INFO bore_cli::client: listening at bore.pub:${port}"\nsleep 300\n`); // no exec: it keeps the name a real bore has
+  chmodSync(bore, 0o755);
+  return bore;
+}
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+test("--share on: the console window is closed while the server runs — `stop` also closes the tunnel it left behind", { skip: WIN && "the stand-in tunnel program is a shell script" }, async () => {
+  const { dir } = await fakeServer();
+  liveBore(dir);
+  await run(["init", dir, "--share", "on"]);
+  const s = startBg(["start", dir]);
+  await waitFor(() => s.out, /Friends anywhere can join:\s+bore\.pub:41234/);
+  const tunnel = Number(readFileSync(join(dir, ".mc-local.tunnel"), "utf-8"));
+  assert.ok(alive(tunnel), "the tunnel's pid is recorded");
+  s.proc.kill("SIGKILL"); // the window is closed: the server and its tunnel are left running, nobody looks after them
+  await s.exited;
+  assert.ok(alive(tunnel), "(the tunnel outlived its mc-local: the bug)");
+  try {
+    assert.equal((await run(["stop", dir])).code, 0);
+    for (let i = 0; i < 30 && alive(tunnel); i++) await sleep(100);
+    assert.equal(alive(tunnel), false, "the leftover tunnel is closed with the server");
+    assert.equal(existsSync(join(dir, ".mc-local.tunnel")), false);
+    assert.equal(existsSync(join(dir, ".mc-local.share")), false, "its address is forgotten");
+  } finally { killFake(dir); try { process.kill(tunnel); } catch {} }
+});
+
+test("--share on: an address whose tunnel is gone is not shown; the next start closes a leftover tunnel, never another program", { skip: WIN && "the stand-in tunnel program is a shell script" }, async () => {
+  const { dir } = await fakeServer();
+  writeFileSync(join(dir, ".mc-local.pid"), String(serverLike().pid)); // running
+  writeFileSync(join(dir, ".mc-local.share"), "bore.pub:11111");
+  const gone = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf-8" }).stdout;
+  writeFileSync(join(dir, ".mc-local.tunnel"), gone); // its tunnel expired after its mc-local was closed
+  const st = await run(["status", dir]);
+  assert.doesNotMatch(st.out, /bore\.pub:11111/, st.out);
+  assert.equal(existsSync(join(dir, ".mc-local.share")), false, "the dead address is forgotten");
+  rmSync(join(dir, ".mc-local.pid"));
+
+  // A leftover tunnel that is still up: the next start closes it before opening its own.
+  const bore = liveBore(dir, 40404);
+  const leftover = spawn(bore, ["local", "1", "--to", "bore.pub"], { stdio: "ignore" });
+  const other = spawn("sleep", ["300"], { stdio: "ignore" }); // a stranger: never touched, even if its number is in the file
+  try {
+    writeFileSync(join(dir, ".mc-local.tunnel"), String(leftover.pid));
+    await run(["init", dir, "--share", "on"]);
+    const s = startBg(["start", dir]);
+    await waitFor(() => s.out, /Friends anywhere can join:\s+bore\.pub:40404/);
+    for (let i = 0; i < 30 && alive(leftover.pid); i++) await sleep(100);
+    assert.equal(alive(leftover.pid), false, "the leftover tunnel was closed");
+    assert.notEqual(Number(readFileSync(join(dir, ".mc-local.tunnel"), "utf-8")), leftover.pid, "the new tunnel is recorded");
+    assert.equal((await run(["stop", dir])).code, 0);
+    assert.equal(await s.exited, 0, s.out);
+    writeFileSync(join(dir, ".mc-local.tunnel"), String(other.pid));
+    await run(["stop", dir]); // "not running": closes leftovers — but this pid is not a tunnel
+    assert.ok(alive(other.pid), "a program that is not our tunnel is left alone");
+  } finally { leftover.kill(); other.kill(); killFake(dir); }
 });
 
 /** A server whose bore can't reach bore.pub, plus a stand-in ssh that plays Pinggy (prints what the real one prints). */
