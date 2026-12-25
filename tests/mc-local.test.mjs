@@ -58,6 +58,10 @@ function freePort() {
 function fakeJava(dir) {
   const js = join(dir, "fake-java.cjs");
   writeFileSync(js, `
+if (process.env.FAKE_JAVA_REJECT && process.argv.includes(process.env.FAKE_JAVA_REJECT)) { // an option this Java doesn't know
+  console.error("Unrecognized option: " + process.env.FAKE_JAVA_REJECT + "\\nError: Could not create the Java Virtual Machine.");
+  process.exit(1);
+}
 if (process.argv.includes("-version")) {
   console.error('openjdk version "' + (process.env.FAKE_JAVA_VERSION || "25.0.1") + '" 2026-10-20');
   process.exit(0);
@@ -1272,6 +1276,47 @@ test("a ready line split over two output chunks still counts as started", async 
   assert.equal(await s.exited, 0, s.out); // not "stopped before it finished starting"
 });
 
+test("Java 24+: the flags that silence its harmless start-up WARNING lines are passed — only the ones this Java accepts", async () => {
+  const QUIET = ["--enable-native-access=ALL-UNNAMED", "--sun-misc-unsafe-memory-access=allow"];
+  for (const [env, want, version] of [
+    [{}, QUIET], // Java 25 accepts both
+    [{ FAKE_JAVA_VERSION: "21.0.5" }, [], "1.21.1"], // Java 21 would refuse to start with them
+    [{ FAKE_JAVA_REJECT: QUIET[1] }, [QUIET[0]]], // a Java that dropped one: the other is still used, and it starts
+  ]) {
+    const { dir } = await fakeServer(version);
+    const s = startBg(["start", dir], env);
+    await waitFor(() => s.out, /Done \(/);
+    const argv = JSON.parse(readFileSync(join(dir, "argv.json"), "utf-8"));
+    assert.deepEqual(argv.filter((a) => a.startsWith("--")), want, `${JSON.stringify(env)}: ${argv.join(" ")}`);
+    assert.ok(argv.indexOf(want[0] ?? "-jar") <= argv.indexOf("-jar"), "JVM options go before -jar");
+    assert.equal((await run(["stop", dir])).code, 0);
+    assert.equal(await s.exited, 0, s.out);
+  }
+});
+
+test("console: Enter on its own is not sent to the server (it answered with an \"Unknown or incomplete command\" error)", async () => {
+  const { dir } = await fakeServer();
+  const s = startBg(["start", dir]);
+  await waitFor(() => s.out, /Done \(/);
+  s.proc.stdin.write("\n   \n");
+  s.proc.stdin.write("say hel");
+  s.proc.stdin.write("lo\n"); // one line typed in two pieces still arrives whole
+  await waitFor(() => s.out, /got: say hello/);
+  assert.doesNotMatch(s.out, /got: \s*$/m, "an empty line reached the server");
+  assert.equal(s.out.match(/got: /g).length, 1, s.out);
+  s.proc.stdin.write("stop\n");
+  assert.equal(await s.exited, 0, s.out);
+});
+
+test("a new server.properties is open (white-list=false): Minecraft 26.x would turn the whitelist on with nobody on it", async () => {
+  const dir = tmp();
+  await run(["init", dir]);
+  assert.match(readFileSync(join(dir, "server.properties"), "utf-8"), /^white-list=false$/m);
+  writeFileSync(join(dir, "server.properties"), "white-list=true\nserver-port=25565\n"); // the owner's own choice
+  await run(["init", dir, "--port", "25570"]);
+  assert.match(readFileSync(join(dir, "server.properties"), "utf-8"), /^white-list=true$/m, "an existing file keeps its whitelist");
+});
+
 test("a ready line in the middle of a big output chunk counts as started", async () => {
   const { dir } = await fakeServer();
   const s = startBg(["start", dir], { FAKE_JAVA_NOISY: "1" });
@@ -2166,7 +2211,7 @@ test("a new folder defaults to the newest Minecraft and asks once to set it up",
   menu.stdout.on("data", (d) => (out += d));
   menu.stderr.on("data", (d) => (out += d));
   const exited = new Promise((ok) => menu.on("exit", ok));
-  await waitFor(() => out, /Set up the newest Minecraft server \(Paper\) and its Java now\? \[Y\/n\]/);
+  await waitFor(() => out, /Set up the newest Minecraft server and its Java now\?[\s\S]*official Minecraft server \(the server\.jar from minecraft\.net\/download\/server\)[\s\S]*\[Enter\/P\/N\]/);
   menu.stdin.write("n\n");
   await waitFor(() => out, /Choose/);
   menu.stdin.write("0\n");
@@ -2185,7 +2230,7 @@ test("menu [5]: the server type can be typed by name; a wrong answer installs no
   menu.stderr.on("data", (d) => (out += d));
   const exited = new Promise((ok) => menu.on("exit", ok));
   try {
-  await waitFor(() => out, /\[Y\/n\]/);
+  await waitFor(() => out, /\[Enter\/P\/N\]/);
   menu.stdin.write("n\n");
   for (const wrong of ["x", "0", "9"]) {
     await waitFor(() => out, /Choose/);
@@ -2436,7 +2481,7 @@ test("the menu is English only: no language key, and [L] is not an entry any mor
   menu.stderr.on("data", (d) => (out += d));
   const exited = new Promise((ok) => menu.on("exit", ok));
   try {
-    await waitFor(() => out, /\[Y\/n\]/);
+    await waitFor(() => out, /\[Enter\/P\/N\]/);
     menu.stdin.write("n\n"); // no first-run setup
     await waitFor(() => out, /MINECRAFT SERVER/);
     assert.doesNotMatch(out, /\[L\]/, "no language switch is offered");
@@ -2481,7 +2526,7 @@ test("menu [6]/[7]: a wrong answer changes nothing (in [7] it used to turn shari
   menu.stderr.on("data", (d) => (out += d));
   const exited = new Promise((ok) => menu.on("exit", ok));
   try {
-    await waitFor(() => out, /\[Y\/n\]/);
+    await waitFor(() => out, /\[Enter\/P\/N\]/);
     menu.stdin.write("n\n");
     await waitFor(() => out, /Choose/);
     out = "";
@@ -2514,7 +2559,7 @@ test("menu [7]: 'restart after a crash' can be turned off and on; Enter or a wro
   const exited = new Promise((ok) => menu.on("exit", ok));
   const autoRestart = () => JSON.parse(readFileSync(join(dir, "mc-local.json"), "utf-8")).auto_restart;
   try {
-    await waitFor(() => out, /\[Y\/n\]/);
+    await waitFor(() => out, /\[Enter\/P\/N\]/);
     menu.stdin.write("n\n");
     await waitFor(() => out, /Choose/);
     out = "";
@@ -2563,7 +2608,7 @@ test("menu [7] more settings: start time limit, freeze watch and daily restart a
     await waitFor(() => out, /Press Enter/);
   };
   try {
-    await waitFor(() => out, /\[Y\/n\]/);
+    await waitFor(() => out, /\[Enter\/P\/N\]/);
     menu.stdin.write("n\n");
     await waitFor(() => out, /Choose/);
     await more(["15", "n", "4:30"]);
@@ -2610,7 +2655,7 @@ test("menu [7] -> more settings: the three self-healing settings are asked in wo
   menu.stderr.on("data", (d) => (out += d));
   const exited = new Promise((ok) => menu.on("exit", ok));
   try {
-    await waitFor(() => out, /\[Y\/n\]/);
+    await waitFor(() => out, /\[Enter\/P\/N\]/);
     menu.stdin.write("n\n");
     await waitFor(() => out, /Choose 0-9/);
     out = "";

@@ -535,11 +535,12 @@ scenarios["menu: first run, Enter → server and Java installed"] = async () => 
       "server name: " + readFileSync(join(s.dir, "server.properties"), "utf-8").match(/^motd=.*$/m));
     s.m.stdin.write("\n");
     await waitFor(() => s.out, /Choose 0-9: $/);
-    check(/Server : paper 26\.3/.test(s.out) && /✓/.test(s.out) && !/✗/.test(s.out), s.out.slice(-900));
+    check(/Server : vanilla 26\.3/.test(s.out) && /✓/.test(s.out) && !/✗/.test(s.out), s.out.slice(-900));
     s.m.stdin.write("0\n");
     check((await s.exited) === 0, "exit code");
   } finally { s.m.kill("SIGKILL"); }
-  installed(s.dir, "paper", LATEST);
+  installed(s.dir, "vanilla", LATEST); // Enter = the official server.jar
+  check(/^white-list=false$/m.test(readFileSync(join(s.dir, "server.properties"), "utf-8")), "a new server is open: Minecraft 26.x would turn the whitelist on with nobody on it");
   javaOk(s.dir, 25);
   invariants(s.dir, { code: 0, all: s.out, err: "" });
 };
@@ -550,6 +551,18 @@ scenarios["menu: first run over a dropping connection → still installed"] = as
     s.m.stdin.write("n\n\n"); // no sharing; Enter keeps the default server name
     await waitFor(() => s.out, /Press Enter to return/);
     check(/^motd=My Minecraft Server$/m.test(readFileSync(join(s.dir, "server.properties"), "utf-8")), "default server name");
+    s.m.stdin.write("\n0\n");
+    check((await s.exited) === 0, "exit code");
+  } finally { s.m.kill("SIGKILL"); }
+  installed(s.dir, "vanilla", LATEST);
+  javaOk(s.dir, 25);
+};
+scenarios["menu: first run, P → Paper instead of the official server"] = async () => {
+  const s = await menuFirstRun("", ["p"]);
+  try {
+    await waitFor(() => s.out, /Let friends anywhere join/);
+    s.m.stdin.write("n\n\n");
+    await waitFor(() => s.out, /Press Enter to return/);
     s.m.stdin.write("\n0\n");
     check((await s.exited) === 0, "exit code");
   } finally { s.m.kill("SIGKILL"); }

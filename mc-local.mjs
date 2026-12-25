@@ -120,7 +120,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.60.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.61.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -668,6 +668,26 @@ function probeJava(java) {
   return result;
 }
 
+/** Java 24+ prints eight "WARNING:" lines at every start about Minecraft's own libraries (JNA's System::load,
+ *  JOML's sun.misc.Unsafe). They are harmless but look like errors. These flags silence them, but Java 17/21 refuse
+ *  to start with an option they don't know, and a later Java may drop one, so each is used only when this Java
+ *  accepts it (`java <flag> -version` exits 0). Cached per Java. */
+const QUIET_FLAGS = ["--enable-native-access=ALL-UNNAMED", "--sun-misc-unsafe-memory-access=allow"];
+const quietCache = new Map();
+function quietFlags(java) {
+  if (process.env.MC_LOCAL_NO_QUIET_FLAGS) return [];
+  if (quietCache.has(java)) return quietCache.get(java);
+  const probe = probeJava(java);
+  const ok = probe.error || !probe.major || probe.major < 24 ? [] : QUIET_FLAGS.filter((flag) => {
+    const r = javaShell(java)
+      ? spawnSync(`"${java}"`, [flag, "-version"], { timeout: 20_000, stdio: "ignore", shell: true })
+      : spawnSync(java, [flag, "-version"], { timeout: 20_000, stdio: "ignore" });
+    return !r.error && r.status === 0;
+  });
+  quietCache.set(java, ok);
+  return ok;
+}
+
 /** Null if cfg.java can run cfg.version, else { need, message }. */
 function javaProblem(dir, cfg) {
   const need = requiredJava(cfg.version);
@@ -1154,8 +1174,12 @@ function motdLine(name) {
   const escaped = clean.replace(/\\/g, "\\\\").replace(/[^\x20-\x7e]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
   return { clean, escaped };
 }
+// white-list=false: Minecraft 26.x turns the whitelist ON by itself in a new server.properties, with nobody on it,
+// so friends given the join address were all refused ("You are not white-listed"). New servers are open, as the
+// README says; `whitelist on` + `whitelist add <name>` (or [P] Players) closes them. Existing files are never changed.
 const DEFAULT_PROPERTIES = [
   "online-mode=true",
+  "white-list=false",
   `motd=${DEFAULT_MOTD}`,
   "max-players=20",
   "difficulty=normal",
@@ -1487,7 +1511,7 @@ async function startServer(dir, flags, crashes = []) {
     console.warn(`Warning: only ${freeMb} MB of memory is free right now, less than the ${cfg.ram_mb} MB the server takes at start. ` +
       `Close other programs, or use less: ${hint("[7] Settings →", "--ram")} ${Math.max(512, Math.floor(freeMb * 0.8 / 256) * 256)}.`);
   }
-  const javaArgs = [`-Xmx${cfg.ram_mb}M`, `-Xms${cfg.ram_mb}M`, ...jvmFlags(cfg.ram_mb),
+  const javaArgs = [`-Xmx${cfg.ram_mb}M`, `-Xms${cfg.ram_mb}M`, ...jvmFlags(cfg.ram_mb), ...quietFlags(java),
     ...(MODDED.includes(cfg.type) ? [`@${argsFile(cfg)}`] : cfg.type === "quilt" ? ["-jar", QUILT_LAUNCH] : ["-jar", "server.jar"]), "nogui"];
   console.log(`Starting Minecraft server (${cfg.type} ${cfg.version}, ${cfg.ram_mb} MB, port ${cfg.port})…`);
   console.log("Type server commands here (e.g. 'op <name>'). Type 'stop' to shut it down.");
@@ -1560,7 +1584,15 @@ async function startServer(dir, flags, crashes = []) {
   const control = openControl(dir, proc, saved, { send: toServer, isReady: () => ready, op: (msg) => controlOp(msg) });
 
   // This terminal is the server console.
-  process.stdin.on("data", toServer);
+  // Typed lines go in whole; an empty line (Enter on its own) is dropped: Minecraft answers it with
+  // "Unknown or incomplete command … <--[HERE]", which looks like something broke.
+  let typed = "";
+  process.stdin.on("data", (d) => {
+    typed += d.toString();
+    const lines = typed.split("\n");
+    typed = lines.pop();
+    for (const line of lines) if (line.trim()) toServer(line + "\n");
+  });
   process.stdin.on("end", () => {}); // keep running when stdin closes (e.g. started from a script)
 
   const saveTimer = setInterval(() => {
@@ -4258,7 +4290,9 @@ const MENU_TEXT = {
     consoleHint: "\n  Server console — type 'stop' to save and return to the menu.\n",
     consoleHintNoMenu: "\n  Server console — type server commands here; 'stop' saves the world and shuts it down.\n",
     welcome: "\n  Welcome! There's no Minecraft server in this folder yet.",
-    setupAsk: "  Set up the newest Minecraft server (Paper) and its Java now? [Y/n] ",
+    setupAsk: "  Set up the newest Minecraft server and its Java now?\n" +
+      "    Enter = the official Minecraft server (the server.jar from minecraft.net/download/server)\n" +
+      "    P     = Paper (faster, runs plugins)      N = not now\n  [Enter/P/N] ",
     shareAskFirst: "\n  Let friends anywhere join over the internet (free tunnel, bore.pub — no router setup)? [Y/n] ",
     serverNameAsk: (cur) => `\n  Server name players see in their server list [${cur}]: `,
     shareNote1: "  Anyone with the address can try to join. Online mode keeps out cracked accounts; for friends only,",
@@ -4709,11 +4743,12 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
     return false;
   }
 
-  // First run: one Enter sets up the newest Paper server and the Java it needs.
+  // First run: one Enter sets up the newest official Minecraft server (Mojang's server.jar, the file
+  // minecraft.net/download/server links to, checksum-checked) and the Java it needs; P picks Paper instead.
   if (!serverInstalled(dir, loadConfigForMenu(dir).cfg) && !isRunning(dir)) {
     console.log(amber(T().welcome));
     const yes = await askLine(T().setupAsk);
-    if (!saidNo(yes) && (await run("install", "paper", "latest")) === 0) {
+    if (!saidNo(yes) && (await run("install", /^p/i.test(yes.trim()) ? "paper" : "vanilla", "latest")) === 0) {
       await offerJava(loadConfig(dir));
       const share = await askLine(T().shareAskFirst);
       if (!saidNo(share)) {
