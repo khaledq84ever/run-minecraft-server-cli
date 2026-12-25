@@ -120,7 +120,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.59.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.60.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -1017,15 +1017,29 @@ async function ensureBore(dir) {
   return bin;
 }
 
+/** The ssh program for the Pinggy fallback (built into Windows 10+, macOS and Linux). MC_LOCAL_SSH swaps it (tests). */
+const sshProgram = () => process.env.MC_LOCAL_SSH || "ssh";
+/** ssh arguments for a free, anonymous Pinggy TCP tunnel to localhost:<port>: no account, no key, no password prompt. */
+const pinggyArgs = (port) => [
+  "-o", "StrictHostKeyChecking=no", "-o", `UserKnownHostsFile=${IS_WIN ? "NUL" : "/dev/null"}`,
+  "-o", "PreferredAuthentications=none", "-o", "NumberOfPasswordPrompts=0",
+  "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3", "-o", "ExitOnForwardFailure=yes",
+  "-p", "443", "-R", `0:localhost:${port}`, "tcp@a.pinggy.io",
+];
+
 /**
- * Keeps a bore tunnel to the server's port open while the server runs; reconnects if it drops.
- * Prints the public address and keeps it in .mc-local.share for `status` and the menu.
+ * Keeps a tunnel to the server's port open while the server runs; reconnects if it drops.
+ * bore.pub first; when bore cannot open a tunnel while the internet is up (bore.pub down, no bore program for this
+ * PC), a free Pinggy tunnel over ssh instead, for the rest of this run. Pinggy's free tunnel ends after 60 minutes
+ * and a new one (new address) opens by itself. Prints the public address and keeps it in .mc-local.share for
+ * `status` and the menu.
  */
 const SHARE_RETRY_MS = Number(process.env.MC_LOCAL_SHARE_RETRY_MS) || 30_000;
 function startShare(dir, port, isRunning) {
   let child = null;
   let stopped = false;
   let tries = 0;
+  let via = "bore";
   const say = (m) => console.log(`[mc-local] ${m}`);
   try { unlinkSync(shareFile(dir)); } catch {} // an address left by a run that was killed is no longer valid
   // No internet: said once, then checked quietly; the tunnel opens by itself when it is back (no reconnect tries used).
@@ -1047,30 +1061,55 @@ function startShare(dir, port, isRunning) {
       connect();
     }, SHARE_RETRY_MS).unref();
   };
+  const usePinggy = (why) => {
+    via = "pinggy";
+    tries = 0;
+    say(`${why} Using the free Pinggy tunnel instead…`);
+    connect();
+  };
   const connect = async () => {
-    let bin;
-    try { bin = await ensureBore(dir); } catch (err) { return err.offline ? waitForInternet() : say(`Sharing is off: ${err.message}`); }
+    let bin, args;
+    if (via === "bore") {
+      try { bin = await ensureBore(dir); } catch (err) {
+        if (err.offline) return waitForInternet();
+        if (stopped || !isRunning()) return;
+        return usePinggy(`The bore tunnel program is not available (${err.message}).`);
+      }
+      args = ["local", String(port), "--to", "bore.pub"];
+    } else { bin = sshProgram(); args = pinggyArgs(port); }
     if (stopped || !isRunning()) return;
-    child = spawn(bin, ["local", String(port), "--to", "bore.pub"], { stdio: ["ignore", "pipe", "pipe"] });
+    const mine = via;
+    child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     let announced = false;
+    let missing = false;
     const scan = (d) => {
-      const m = /listening at ([\w.-]+:\d+)/.exec(String(d).replace(/\x1b\[[0-9;]*m/g, ""));
+      const text = String(d).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+      const m = mine === "bore" ? /listening at ([\w.-]+:\d+)/.exec(text) : /tcp:\/\/([A-Za-z0-9.-]+:\d+)/.exec(text);
       if (m && !announced) {
         announced = true;
         tries = 0;
         try { writeFileSync(shareFile(dir), m[1]); } catch {} // only status and the menu read it; the line below still shows it
-        say(`Friends anywhere can join:  ${m[1]}   (Multiplayer → Add Server; the address changes each start)`);
+        say(mine === "bore"
+          ? `Friends anywhere can join:  ${m[1]}   (Multiplayer → Add Server; the address changes each start)`
+          : `Friends anywhere can join:  ${m[1]}   (Multiplayer → Add Server; free Pinggy tunnel: a new address every 60 minutes, the menu always shows the current one)`);
       }
     };
     child.stdout.on("data", scan);
     child.stderr.on("data", scan);
-    child.on("error", (err) => say(`Sharing is off: ${err.message}`));
-    child.on("exit", async () => {
+    child.on("error", (err) => {
+      if (err.code !== "ENOENT") return say(`Sharing is off: ${err.message}`);
+      missing = true;
+      if (mine === "pinggy") say("Sharing is off: bore.pub is not answering and this PC has no ssh program for the Pinggy tunnel. Friends on your Wi-Fi/LAN can still join.");
+    });
+    child.on("close", async () => {
       try { unlinkSync(shareFile(dir)); } catch {}
+      if (missing && mine === "pinggy") return;
       if (stopped || !isRunning()) return;
       if (!(await online())) return waitForInternet();
       if (stopped || !isRunning()) return;
-      if (++tries > 5) return say("The tunnel keeps dropping (bore.pub unreachable?); friends outside can't join until the next start.");
+      if (mine === "bore" && !announced) return usePinggy("bore.pub is not answering.");
+      if (mine === "pinggy" && announced) { say("The free tunnel's time is up; opening a new one (the address will change)…"); return connect(); }
+      if (++tries > 5) return say(`The tunnel keeps dropping (${mine === "bore" ? "bore.pub" : "Pinggy"} unreachable?); friends outside can't join until the next start.`);
       say(`Tunnel closed; reconnecting (${tries}/5)…`);
       setTimeout(connect, 5000 * tries).unref();
     });

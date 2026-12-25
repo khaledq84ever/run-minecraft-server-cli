@@ -6,7 +6,7 @@ project up. The deep reference is `PROMPT.md`; the user-facing guide is `README.
 
 ## Where it is
 
-- **Version 1.59.0** (`package.json`, and `USER_AGENT` in `mc-local.mjs` — a test keeps them in step).
+- **Version 1.60.0** (`package.json`, and `USER_AGENT` in `mc-local.mjs` — a test keeps them in step).
 - **One file, no dependencies:** `mc-local.mjs` (~4,900 lines) + `ch-cli.mjs` for the CraftHost API.
 - **Repo:** `khaledq84ever/run-minecraft-server-cli` — **private**, default branch `main`.
 - **Pushing:** a PM2 job (`~/bin/auto-push-khaled.sh`, every 30 min) commits anything uncommitted as
