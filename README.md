@@ -273,6 +273,9 @@ hourly backups becomes **35 files** (24 + 7 + 4) instead of 744, and the rule ru
   server runs (the program is downloaded once into `<folder>/tools`, checksum-verified). Anyone who has the address
   can try to join: keep `online-mode=true`, and for friends only type `whitelist on` and `whitelist add <name>`
   in the console. The address changes each start; `status` and the menu show the current one.
+  **If bore.pub is down** (or there is no bore program for your PC), mc-local opens a free [Pinggy](https://pinggy.io)
+  tunnel instead, using the `ssh` program built into Windows 10+, macOS and Linux (no account, nothing to install).
+  A free Pinggy address lasts 60 minutes; a new one opens by itself and the menu always shows the current one.
 - **When a download host is down**, mc-local uses the same file from its official second source, checked with
   the same hash: Java from Adoptium's releases on GitHub when api.adoptium.net fails, vanilla's version files from
   launchermeta.mojang.com and its jar from launcher.mojang.com when piston-meta / piston-data fail. It says which

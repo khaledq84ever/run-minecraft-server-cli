@@ -1420,8 +1420,68 @@ test("--share on: bore.pub's own DNS is down while the internet is up — report
   const s = startBg(["start", dir], env);
   try {
     await waitFor(() => s.out, /Done \(/);
-    await waitFor(() => s.out, /Tunnel closed; reconnecting \(1\/5\)/);
+    await waitFor(() => s.out, /bore\.pub is not answering\. Using the free Pinggy tunnel instead/);
     assert.doesNotMatch(s.out, /No internet/, "the internet is up; only bore.pub's name failed");
+  } finally { await run(["stop", dir]); killFake(dir); s.proc.kill(); }
+  assert.equal(await s.exited, 0, s.out);
+});
+
+/** A server whose bore can't reach bore.pub, plus a stand-in ssh that plays Pinggy (prints what the real one prints). */
+async function boreDownServer(sshBody) {
+  const { dir } = await fakeServer();
+  mkdirSync(join(dir, "tools"));
+  const bore = join(dir, "tools", "bore");
+  writeFileSync(bore, `#!/bin/sh\necho "Error: could not connect to bore.pub:7835" >&2\nexit 1\n`);
+  chmodSync(bore, 0o755);
+  const ssh = join(dir, "fake-ssh");
+  if (sshBody !== null) { writeFileSync(ssh, `#!/bin/sh\n${sshBody}\n`); chmodSync(ssh, 0o755); }
+  await run(["init", dir, "--share", "on"]);
+  const NO_BORE_DNS = fileURLToPath(new URL("./helpers/no-bore-dns.mjs", import.meta.url));
+  const env = { ...process.env, MC_LOCAL_SSH: ssh, NODE_OPTIONS: `--import=${pathToFileURL(NO_BORE_DNS).href}` };
+  return { dir, ssh, env };
+}
+
+test("--share on: bore.pub down — a free Pinggy tunnel opens instead, and its address is in the console, status and the menu", { skip: WIN && "the stand-in tunnel programs are shell scripts" }, async () => {
+  const { dir, env } = await boreDownServer(
+    `echo "$@" > "$(dirname "$0")/ssh-args.txt"\n` +
+    `echo "Allocated port 9 for remote forward to localhost:25566" >&2\n` +
+    `printf '\\033[32mtcp://guphh-169-58-225-134.run.pinggy-free.link:40965\\033[0m\\n'\nexec sleep 300`);
+  const s = startBg(["start", dir], env);
+  try {
+    await waitFor(() => s.out, /Friends anywhere can join:\s+guphh-169-58-225-134\.run\.pinggy-free\.link:40965/);
+    const args = readFileSync(join(dir, "ssh-args.txt"), "utf-8");
+    assert.match(args, /-p 443 -R 0:localhost:\d+ tcp@a\.pinggy\.io/);
+    assert.match(args, /PreferredAuthentications=none/, "never asks for a password");
+    assert.match((await run(["status", dir], { env })).out, /Internet:\s+guphh-169-58-225-134\.run\.pinggy-free\.link:40965/);
+    assert.equal(readFileSync(join(dir, ".mc-local.share"), "utf-8"), "guphh-169-58-225-134.run.pinggy-free.link:40965", "the menu reads this file");
+  } finally { await run(["stop", dir]); killFake(dir); s.proc.kill(); }
+  assert.equal(await s.exited, 0, s.out);
+  assert.equal(existsSync(join(dir, ".mc-local.share")), false, "address forgotten when the server stops");
+});
+
+test("--share on: Pinggy's free 60 minutes end — a new tunnel opens by itself and the new address replaces the old", { skip: WIN && "the stand-in tunnel programs are shell scripts" }, async () => {
+  const { dir, env } = await boreDownServer(
+    `n=$(cat "$(dirname "$0")/n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$(dirname "$0")/n"\n` +
+    `echo "tcp://round$n.run.pinggy-free.link:4000$n"\nif [ $n = 1 ]; then sleep 1; echo "Time exceeded"; exit 0; fi\nexec sleep 300`);
+  const s = startBg(["start", dir], env);
+  try {
+    await waitFor(() => s.out, /round1\.run\.pinggy-free\.link:40001/);
+    await waitFor(() => s.out, /time is up; opening a new one/);
+    await waitFor(() => s.out, /Friends anywhere can join:\s+round2\.run\.pinggy-free\.link:40002/);
+    assert.match((await run(["status", dir], { env })).out, /Internet:\s+round2\.run\.pinggy-free\.link:40002/);
+    assert.doesNotMatch(s.out, /reconnecting \(\d\/5\)/, "an expired free tunnel is not a failure");
+  } finally { await run(["stop", dir]); killFake(dir); s.proc.kill(); }
+  assert.equal(await s.exited, 0, s.out);
+});
+
+test("--share on: bore.pub down and no ssh program — said once in words; the server keeps running", { skip: WIN && "the stand-in tunnel programs are shell scripts" }, async () => {
+  const { dir, env } = await boreDownServer(null); // MC_LOCAL_SSH points at a file that does not exist
+  const s = startBg(["start", dir], env);
+  try {
+    await waitFor(() => s.out, /no ssh program for the Pinggy tunnel/);
+    await sleep(500);
+    assert.equal(s.out.match(/no ssh program/g).length, 1, s.out);
+    assert.match((await run(["status", dir], { env })).out, /Status:.*running|running/i);
   } finally { await run(["stop", dir]); killFake(dir); s.proc.kill(); }
   assert.equal(await s.exited, 0, s.out);
 });
