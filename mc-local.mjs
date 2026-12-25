@@ -120,7 +120,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.61.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.62.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -907,6 +907,8 @@ const BORE_ASSETS = {
   "linux-arm": ["armv7-unknown-linux-musleabihf.tar.gz", "d8c93e3c3d3da043bb9aa19fee1359f2160f5e9d4a146d69995e97307ce9067e"],
 };
 const shareFile = (dir) => join(dir, ".mc-local.share");
+/** Does a process with this number exist (any owner)? */
+const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (err) { return err.code === "EPERM"; } };
 const tunnelPidFile = (dir) => join(dir, ".mc-local.tunnel");
 const readTunnelPid = (dir) => { try { return Number(readFileSync(tunnelPidFile(dir), "utf-8").trim()) || null; } catch { return null; } };
 /** Is this pid a tunnel mc-local started: `bore local <port> …` or `ssh … tcp@a.pinggy.io`? false = gone or
@@ -942,7 +944,8 @@ const readShare = (dir) => {
   let addr;
   try { addr = readFileSync(shareFile(dir), "utf-8").trim() || null; } catch { return null; }
   const pid = addr && readTunnelPid(dir);
-  if (pid && isTunnelProcess(pid) === false) { forgetFile(shareFile(dir)); forgetFile(tunnelPidFile(dir)); return null; }
+  // Only "that process is gone" hides it; whether it is really our tunnel is asked before anything is closed.
+  if (pid && !pidAlive(pid)) { forgetFile(shareFile(dir)); forgetFile(tunnelPidFile(dir)); return null; }
   return addr;
 };
 
@@ -1084,7 +1087,8 @@ async function ensureBore(dir) {
 function addressBox(addr, version, note) {
   const lines = [
     `Friends anywhere can join:  ${addr}`,
-    "Give this address to your friends. In Minecraft: Multiplayer → Add Server → paste it.",
+    "Give this address to your friends.",
+    "In Minecraft: Multiplayer → Add Server → paste it.",
     ...(version ? [`They need Minecraft ${version}.`] : []),
     ...(note ? [note] : []),
   ];
@@ -1170,8 +1174,8 @@ function startShare(dir, port, isRunning, version) {
         tries = 0;
         try { writeFileSync(shareFile(dir), m[1]); } catch {} // only status and the menu read it; the line below still shows it
         addressBox(m[1], version, mine === "bore"
-          ? "The address changes each start; the menu always shows the current one."
-          : "Free Pinggy tunnel: a new address every 60 minutes; the menu always shows the current one.");
+          ? "It changes each start; the menu shows the current one."
+          : "Free tunnel: it changes every 60 min; the menu shows the current one.");
       }
     };
     child.stdout.on("data", scan);
@@ -1629,7 +1633,7 @@ async function startServer(dir, flags, crashes = []) {
         else {
           console.log(`[mc-local] Friends on your Wi-Fi/LAN join ${lanAddress() || "<this PC's IP>"}:${cfg.port}. For friends anywhere: ${hint("[7] Settings → share", "--share on")}.`);
           publicAddress(dir, cfg.port).then((pub) => {
-            if (pub?.source === "ping") addressBox(pub.addr, cfg.type === CUSTOM_TYPE ? null : cfg.version, `It answered a live ping just now (${pub.ms} ms).`);
+            if (pub?.source === "ping") addressBox(pub.addr, cfg.type === CUSTOM_TYPE ? null : cfg.version, `It answered a ping just now (${pub.ms} ms).`);
           }).catch(() => {});
         }
       }

@@ -106,7 +106,8 @@ First run: press **Enter** and it sets up the newest **official Minecraft server
 checksum-checked (press **P** for Paper instead) — and the Java it needs (Temurin from adoptium.net,
 checksum-verified, kept inside the `server` folder — nothing installed system-wide), then asks whether friends
 anywhere may join. Then **[1]** starts it; that window is the server console — type `stop` to save and return to
-the menu. With sharing on, the console shows **`Friends anywhere can join: bore.pub:NNNNN`** — your friends add
+the menu. With sharing on, the console shows the address in a box — **`Friends anywhere can join: bore.pub:NNNNN`**,
+with the Minecraft version your friends need — and the menu shows it as **Friends:**. Your friends add
 that address in Minecraft (Multiplayer → Add Server). A new server is **open** (`white-list=false`): Minecraft 26.x
 would otherwise switch the whitelist on with nobody on it and refuse every friend. No account, no router settings; the address changes each
 start. Friends on the same Wi-Fi can always use your PC's local address (shown in the menu).
@@ -279,6 +280,8 @@ hourly backups becomes **35 files** (24 + 7 + 4) instead of 744, and the rule ru
   **If bore.pub is down** (or there is no bore program for your PC), mc-local opens a free [Pinggy](https://pinggy.io)
   tunnel instead, using the `ssh` program built into Windows 10+, macOS and Linux (no account, nothing to install).
   A free Pinggy address lasts 60 minutes; a new one opens by itself and the menu always shows the current one.
+  If the console window is closed while the server runs, its tunnel is closed by the next `stop` or start (it is
+  never left running unattended until it expires), and an address whose tunnel is gone is not shown.
 - **When a download host is down**, mc-local uses the same file from its official second source, checked with
   the same hash: Java from Adoptium's releases on GitHub when api.adoptium.net fails, vanilla's version files from
   launchermeta.mojang.com and its jar from launcher.mojang.com when piston-meta / piston-data fail. It says which

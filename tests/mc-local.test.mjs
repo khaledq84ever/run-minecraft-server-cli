@@ -1555,6 +1555,9 @@ test("--share on: bore.pub down — a free Pinggy tunnel opens instead, and its 
   const s = startBg(["start", dir], env);
   try {
     await waitFor(() => s.out, /Friends anywhere can join:\s+guphh-169-58-225-134\.run\.pinggy-free\.link:40965/);
+    assert.match(s.out, /╔═+╗\n\s+║\s+Friends anywhere can join:\s+guphh-169-58-225-134\.run\.pinggy-free\.link:40965\s+║/, "the address stands out in a box");
+    assert.match(s.out, /Give this address to your friends\.[\s\S]*In Minecraft: Multiplayer → Add Server → paste it\./);
+    assert.match(s.out, /They need Minecraft 26\.3\./, "the version friends need");
     const args = readFileSync(join(dir, "ssh-args.txt"), "utf-8");
     assert.match(args, /-p 443 -R 0:localhost:\d+ tcp@a\.pinggy\.io/);
     assert.match(args, /PreferredAuthentications=none/, "never asks for a password");
