@@ -1276,6 +1276,18 @@ test("a ready line split over two output chunks still counts as started", async 
   assert.equal(await s.exited, 0, s.out); // not "stopped before it finished starting"
 });
 
+test("stop: the pid file going away while it is being read means stopped, not an error", async () => {
+  const { dir } = await fakeServer();
+  const s = startBg(["start", dir]);
+  await waitFor(() => s.out, /Done \(/);
+  const preload = new URL("./helpers/pid-vanishes.mjs", import.meta.url).href;
+  // Reads 1-3 find the server and its console; read 4 is the first look at whether it has stopped.
+  const r = await run(["stop", dir], { env: { ...process.env, NODE_OPTIONS: `--import=${preload}`, PID_FILE: ".mc-local.pid", PID_VANISHES_AT: "4" } });
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /Server stopped/);
+  assert.equal(await s.exited, 0, s.out);
+});
+
 test("Java 24+: the flags that silence its harmless start-up WARNING lines are passed — only the ones this Java accepts", async () => {
   const QUIET = ["--enable-native-access=ALL-UNNAMED", "--sun-misc-unsafe-memory-access=allow"];
   for (const [env, want, version] of [

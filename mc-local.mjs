@@ -424,8 +424,11 @@ function restartWaiter(dir) {
 const controlFile = (dir) => join(dir, ".mc-local.ctl");
 
 function readPid(dir) {
-  if (!existsSync(pidFile(dir))) return null;
-  const pid = parseInt(readFileSync(pidFile(dir), "utf-8").trim(), 10);
+  // Read without checking first: a closing server can delete it between a check and the read, and `stop`, which
+  // watches for exactly that, then failed with ENOENT though the server had stopped.
+  let text;
+  try { text = readFileSync(pidFile(dir), "utf-8"); } catch (err) { if (err.code === "ENOENT") return null; throw err; }
+  const pid = parseInt(text.trim(), 10);
   return Number.isInteger(pid) && pid > 0 ? pid : null;
 }
 
