@@ -6,7 +6,7 @@ project up. The deep reference is `PROMPT.md`; the user-facing guide is `README.
 
 ## Where it is
 
-- **Version 1.62.0** (`package.json`, and `USER_AGENT` in `mc-local.mjs` — a test keeps them in step).
+- **Version 1.62.1** (`package.json`, and `USER_AGENT` in `mc-local.mjs` — a test keeps them in step).
 - **One file, no dependencies:** `mc-local.mjs` (~4,900 lines) + `ch-cli.mjs` for the CraftHost API.
 - **Repo:** `khaledq84ever/run-minecraft-server-cli` — **private**, default branch `main`.
 - **Pushing:** a PM2 job (`~/bin/auto-push-khaled.sh`, every 30 min) commits anything uncommitted as
@@ -19,6 +19,7 @@ project up. The deep reference is `PROMPT.md`; the user-facing guide is `README.
 |---|---|---|
 | Offline unit | `npm test` | **320 tests, 307 pass, 0 fail, 13 skipped** on ubuntu-latest; **320 tests, 297 pass, 0 fail, 23 skipped** on windows-latest (run 51627319388, v1.59.0). Skips are Unix-only (process groups, SIGTERM, `/bin/sh` stand-ins) or Windows-only (`.bat` tests). macOS offline job has not yet been acquired by a runner. |
 | Install stress | `npm run stress:install` (or `node tests/stress/install-stress.mjs 100`) | 146 scenarios × N; **14,600/14,600** at N=100 (43 min) |
+| Menu, 100 ways | `npm run stress:menu100` | 10 different ways for each key 1–9 and 0, plus 12 for the letter keys: **112/112** (stand-in Java and hosts, Linux; also in CI) |
 | Real menu walk | `node tests/stress/menu-stress.mjs real 2` | 8 paths × 2 = **16/16**, real Paper + real Java |
 | Live network/boot | `RUN_NETWORK_TESTS=1 RUN_BOOT_TEST=1 RUN_JAVA_DOWNLOAD_TEST=1 node --test tests/network.test.mjs` | **22/22, 0 skipped** |
 
