@@ -28,13 +28,19 @@ jobs:
       - run: npm test
       - run: npm run stress:menu100 # 100 ways through the menu keys; its stand-in Java is a shell script
         if: runner.os == 'Linux'
+      # macOS only: GitHub never gave a second Mac to a separate job ("not acquired by Runner"),
+      # so the real Java download is tested here, on the one Mac this workflow does get.
+      - run: node --test tests/network.test.mjs
+        if: runner.os == 'macOS'
+        env:
+          RUN_JAVA_DOWNLOAD_TEST: "1"
 
   java-download:
     name: java download (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest] # macOS: see the offline job
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15 # a stuck runner once hung macOS for 15 min
     steps:
