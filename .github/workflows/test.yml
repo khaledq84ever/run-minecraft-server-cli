@@ -26,6 +26,8 @@ jobs:
           distribution: temurin
           java-version: 21
       - run: npm test
+      - run: npm run stress:menu100 # 100 ways through the menu keys; its stand-in Java is a shell script
+        if: runner.os == 'Linux'
 
   java-download:
     name: java download (${{ matrix.os }})

@@ -90,7 +90,7 @@ test("start fetches the Java the server needs by itself when none is set up", { 
   assert.equal(await exited, 0);
 });
 
-test("menu first run: Enter installs the newest Paper and the Java it needs", { skip: !NET && "set RUN_NETWORK_TESTS=1", timeout: 900000 }, async () => {
+test("menu first run: Enter installs the newest official server and the Java it needs", { skip: !NET && "set RUN_NETWORK_TESTS=1", timeout: 900000 }, async () => {
   const dir = join(mkdtempSync(join(tmpdir(), "mcfirst-")), "server");
   const menu = spawn(process.execPath, [CLI, "menu", "--dir", dir], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, NO_COLOR: "1" } });
   let out = "";
@@ -205,7 +205,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (l) => 
     assert.doesNotMatch(out, /Sharing is off/, out.slice(-3000));
     assert.ok(existsSync(join(dir, "tools", WIN ? "bore.exe" : "bore")), "the tunnel program is in tools/");
     assert.deepEqual(readdirSync(join(dir, "tools")).filter((f) => f.startsWith(".bore-") || /\.(zip|gz|part)$/.test(f)), [], "nothing left over from the download");
-    if (/Friends anywhere can join/.test(out)) assert.match((await run(["status", dir])).out, /Internet:\s+bore\.pub:\d+/);
+    if (/Friends anywhere can join/.test(out)) assert.match((await run(["status", dir])).out, /Internet:\s+(bore\.pub:\d+|[a-z0-9-]+\.[a-z0-9.-]*pinggy[a-z0-9.-]*:\d+)/); // bore.pub, or the Pinggy fallback when bore.pub is down
   } finally {
     await run(["stop", dir]);
     if (server.exitCode === null) setTimeout(() => server.kill(), 20000).unref();
