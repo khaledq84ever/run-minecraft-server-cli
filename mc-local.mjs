@@ -120,7 +120,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.62.0 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.62.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -424,8 +424,11 @@ function restartWaiter(dir) {
 const controlFile = (dir) => join(dir, ".mc-local.ctl");
 
 function readPid(dir) {
-  if (!existsSync(pidFile(dir))) return null;
-  const pid = parseInt(readFileSync(pidFile(dir), "utf-8").trim(), 10);
+  // Read without checking first: a closing server can delete it between a check and the read, and `stop`, which
+  // watches for exactly that, then failed with ENOENT though the server had stopped.
+  let text;
+  try { text = readFileSync(pidFile(dir), "utf-8"); } catch (err) { if (err.code === "ENOENT") return null; throw err; }
+  const pid = parseInt(text.trim(), 10);
   return Number.isInteger(pid) && pid > 0 ? pid : null;
 }
 
@@ -4445,7 +4448,8 @@ const MENU_TEXT = {
     p6: "Ban a player", p7: "Pardon a player (unban)", p8: "Ban an IP address", p9: "Pardon an IP address",
     ipAsk: "  IP address (e.g. 192.168.1.20): ",
     opLevelAsk: "  Operator level 1-4 (Enter = 4, what /op gives): ",
-    opLevelLater: (n, lvl) => `  ${n} is now a level-4 operator. Level ${lvl} is saved in ops.json, which the running server owns, so it applies after: [2] stop, then mc-local ops set ${n} ${lvl} (or set it here once stopped).`,
+    opLevelLater: (n, lvl) => `  ${n} is now a level-4 operator. The running server owns ops.json, so for level ${lvl}: stop it ([2]), then run  mc-local ops set ${n} ${lvl}`,
+    opLevelBad: (n, lvl) => `  '${lvl}' is not a level from 1 to 4, so ${n} keeps level 4.`,
     ipBad: (n) => `  '${n}' is not an IP address, so nothing was sent.`,
     wlTurned: (on) => `  Whitelist turned ${on ? "on" : "off"}. It applies when the server starts.`,
     addSelf: "  Add your own name too ([1]), or you can't join either.",
@@ -4457,6 +4461,7 @@ const MENU_TEXT = {
     mX: "Plugins (turn on/off, remove)",
     modsIn: (ty, v, d, kind = "mods") => `  ${kind === "plugins" ? "Plugins" : "Mods"} in ${d} — they must be ${ty} ${kind} for Minecraft ${v}:`,
     modsNone: "  No mods yet. Put mod files (.jar) in that folder ([9] opens the server folder), then restart.",
+    pluginsNone: "  No plugins yet. Put plugin files (.jar) in that folder ([9] opens the server folder), then restart.",
     modOn: "on", modOff: "off",
     modsStopFirst: "  Stop the server first ([2]) to change mods — they are loaded when it starts.",
     modPick: "\n  Mod number, [A] to add one, [U] for updates (Enter = back): ",
@@ -4643,7 +4648,7 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
       if (pick === "0") { await gameRulesScreen(); continue; }
       if (pick.toLowerCase() === "n") {
         const file = await askLine(t.iconAsk);
-        if (file) await run("icon", file);
+        if (file) await run("icon", "--", file);
         continue;
       }
       const rule = /^\d+$/.test(pick) ? GAME_SETTINGS[Number(pick) - 1] : null;
@@ -4693,7 +4698,7 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
       if (act !== "1") { console.log(red(t.invalid)); continue; }
       // Asked now: the server may have started or stopped since the screen was drawn.
       if (!isRunning(dir)) { console.log(red(t.grStartFirst)); continue; }
-      await run("datapacks", on ? "disable" : "enable", file);
+      await run("datapacks", "--", on ? "disable" : "enable", file);
     }
   };
 
@@ -4725,22 +4730,22 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
         if (!name) continue;
         const seed = await askLine(t.wsSeedAsk);
         const type = await askLine(t.wsTypeAsk);
-        const args = ["worlds", "new", name];
-        if (seed) args.push("--seed", seed);
-        if (type) args.push("--type", type);
-        await run(...args);
+        const args = ["worlds"];
+        if (seed) args.push(`--seed=${seed}`); // "=": half of all seeds are negative numbers
+        if (type) args.push(`--type=${type}`);
+        await run(...args, "--", "new", name);
         continue;
       }
       if (pick === "2") {
         const name = await askLine(t.wsUseAsk(names));
-        if (name) await run("worlds", "use", name);
+        if (name) await run("worlds", "--", "use", name);
         continue;
       }
       if (pick === "3") {
         const from = await askLine(t.wsRenAsk(names));
         if (!from) continue;
         const to = await askLine(t.wsRenTo);
-        if (to) await run("worlds", "rename", from, to);
+        if (to) await run("worlds", "--", "rename", from, to);
         continue;
       }
       if (pick === "6") { await dataPacksScreen(); continue; }
@@ -4748,9 +4753,7 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
         const path = await askLine(t.wsImportAsk);
         if (!path) continue;
         const as = await askLine(t.wsImportName);
-        const args = ["worlds", "import", path];
-        if (as) args.push("--name", as);
-        await run(...args);
+        await run("worlds", ...(as ? [`--name=${as}`] : []), "--", "import", path);
         continue;
       }
       if (pick === "4") {
@@ -4758,7 +4761,7 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
         if (!name) continue;
         // Typed twice on purpose: the folder is kept aside, but this still has to be a decision, not a slip.
         if ((await askLine(t.wsDelConfirm(name))).trim() !== name) { console.log(red(t.wsDelNo)); continue; }
-        await run("worlds", "delete", name, "--yes");
+        await run("worlds", "--yes", "--", "delete", name);
         continue;
       }
       console.log(red(t.invalid));
@@ -4785,7 +4788,7 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
       const typed = await askLine(t.grAsk(name, rules[name].value, rules[name].kind));
       if (!typed) { console.log(dim(t.gsUnchanged)); continue; }
       if (!isRunning(dir)) { console.log(red(t.grStartFirst)); continue; } // asked now: it may have started or stopped
-      await run("gamerules", "set", name, typed);
+      await run("gamerules", "--", "set", name, typed);
     }
   };
 
@@ -4820,7 +4823,7 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
         console.log(amber(T().shareNote3));
       }
       const name = await askLine(T().serverNameAsk(DEFAULT_MOTD)); // Enter keeps the default
-      if (name.trim()) await run("init", "--motd", name);
+      if (name.trim()) await run("init", `--motd=${name}`);
       await pauseForKey();
     }
   }
@@ -4828,7 +4831,7 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
   for (;;) {
     const { cfg, broken } = loadConfigForMenu(dir);
     const t = MENU_TEXT.en;
-    const running = isRunning(dir);
+    let running = isRunning(dir);
     const hasJar = serverInstalled(dir, cfg);
     const problem = hasJar ? javaProblem(dir, cfg) : null;
     const lan = lanAddress();
@@ -4882,6 +4885,7 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
     console.log(dim(t.eula));
     const choice = (await askLine(`\n  ${t.choose} ${amber("0-9")}: `)).toLowerCase();
     console.log();
+    running = isRunning(dir); // asked again: it may have started or stopped since the menu was drawn
 
     // A setting that goes bad (the file is edited by hand, even while the menu is open) is explained here and
     // the menu stays: it used to end the menu with the error.
@@ -4922,7 +4926,7 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
         const type = !typed ? SERVER_TYPES[0] : /^\d+$/.test(typed) ? SERVER_TYPES[Number(typed) - 1] : SERVER_TYPES.find((x) => x === typed);
         if (!type) { console.log(red(t.typeBad(SERVER_TYPES.length, SERVER_TYPES.join(", ")))); break; }
         const ver = (await askLine(t.verAsk)) || "latest";
-        if ((await run("install", type, ver)) === 0) {
+        if ((await run("install", "--", type, ver)) === 0) { // "--": what was typed may start with a dash
           // Most Fabric mods need Fabric API; asking here keeps the answer in the menu's own words.
           const needsApi = type === "fabric" && !(existsSync(join(dir, "mods")) && readdirSync(join(dir, "mods")).some((f) => /fabric-api/i.test(f)));
           if (needsApi && !saidNo(await askLine(t.fabricApiAsk))) await run("modrinth", "install", "fabric-api");
@@ -4943,7 +4947,7 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
           await run("backup", "verify");
           break;
         }
-        const pick = Number(typed || 1);
+        const pick = /^\d*$/.test(typed) ? Number(typed || 1) : NaN; // digits only: Number() also reads 0x2 and 2e0
         if (pick === 1) await run("backup");
         else if (backups[pick - 2] && pick >= 2 && pick <= 9) {
           if (running) { console.log(t.stopFirst); break; }
@@ -4970,23 +4974,22 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
           const limit = await askLine(t.timeoutAsk(startTimeoutMin(cfg)));
           const watch = await askLine(t.watchAsk(cfg.watchdog === false ? "y/N" : "Y/n"));
           const daily = (await askLine(t.dailyAsk(cfg.restart_daily))).trim();
-          if (limit) args.push("--start-timeout", limit);
+          if (limit) args.push(`--start-timeout=${limit}`);
           if (saidYes(watch) || saidNo(watch)) args.push("--watchdog", saidYes(watch) ? "on" : "off");
           else if (watch) console.log(red(t.watchUnchanged));
-          if (daily) args.push("--restart-daily", saidNo(daily) ? "off" : daily);
+          if (daily) args.push(`--restart-daily=${/^(n|no|never)$/i.test(daily) ? "off" : daily}`); // whole words: "noon" is not a no
         }
-        if (ram) args.push("--ram", ram);
-        if (port) args.push("--port", port);
-        if (every) args.push("--backup-every", every);
-        if (keep) args.push("--keep", keep);
-        if (args.length > 1) await run(...args);
-        if (running && args.length > 1) console.log(amber(t.restartApply));
+        if (ram) args.push(`--ram=${ram}`); // "=": a typed -5 is a wrong number, not an option
+        if (port) args.push(`--port=${port}`);
+        if (every) args.push(`--backup-every=${every}`);
+        if (keep) args.push(`--keep=${keep}`);
+        if (args.length > 1 && (await run(...args)) === 0 && running) console.log(amber(t.restartApply));
         break;
       }
       case "8": {
         const need = requiredJava(cfg.version) || 21;
         const v = await askLine(t.javaVerAsk(need));
-        await run("java", v || String(need));
+        await run("java", "--", v || String(need));
         break;
       }
       case "u": {
@@ -5044,7 +5047,7 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
         const kind = isPlugins ? "plugin" : "mod";
         const list = contentList(dir, isPlugins ? "plugins" : "mods");
         console.log(t.modsIn(cfg.type, cfg.version, join(dir, isPlugins ? "plugins" : "mods"), isPlugins ? "plugins" : "mods"));
-        if (!list.length) console.log(dim(t.modsNone));
+        if (!list.length) console.log(dim(isPlugins ? t.pluginsNone : t.modsNone));
         list.forEach((m, i) => console.log(`  ${amber(`[${i + 1}]`)} ${m.name}  ${m.on ? green(t.modOn) : dim(t.modOff)}`));
         console.log(`  ${amber("[A]")} ${t.modsAdd}   ${amber("[U]")} ${t.modsOutdated}`);
         if (isRunning(dir)) { console.log(amber(t.modsStopFirst)); break; } // asked now: it may have started since
@@ -5126,6 +5129,7 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
         // say so now, while the player is being made an operator.
         if (action === "op") {
           const lvl = (await askLine(t.opLevelAsk)).trim();
+          if (lvl && !/^[1-4]$/.test(lvl)) { console.log(red(t.opLevelBad(name, lvl))); break; }
           if (lvl && lvl !== "4") {
             console.log(amber(t.opLevelLater(name, lvl)));
             break;
@@ -5135,8 +5139,17 @@ async function menuFor(dir, { fromRoot = false, autoStart = false } = {}) {
       }
       case "9": {
         const [cmd, ...args] = IS_WIN ? ["explorer", dir] : process.platform === "darwin" ? ["open", dir] : ["xdg-open", dir];
-        spawn(cmd, args, { detached: true, stdio: "ignore" }).on("error", () => console.log(t.folderAt(dir))).unref();
-        continue;
+// Waited for (briefly: some openers stay until the window closes), so a failure is said before the menu is
+        // drawn again, not over it. explorer.exe answers 1 even when it opened the folder.
+        const opened = await new Promise((done) => {
+          const p = spawn(cmd, args, { detached: true, stdio: "ignore" });
+          const timer = setTimeout(() => done(true), 2000);
+          const end = (ok) => { clearTimeout(timer); done(ok); };
+          p.on("error", () => end(false)).on("exit", (code) => end(IS_WIN || code === 0)).unref();
+        });
+        if (opened) continue;
+        console.log(t.folderAt(dir));
+        break;
       }
       case "0":
       case "q":

@@ -311,6 +311,10 @@ safe to loop.
 every path — start/console/stop, command + hot backup + stop, restart, settings, backup/restore, install/java, junk
 input and a closed input — with real keystrokes in and the menu's real output checked. The `every_key_screen` path opens
 [4] [7] [P] [G] [W] [U] in turn and fails if any of them changes something or does not return to the menu.
+**100 ways through the menu:** `npm run stress:menu100` presses every menu key in ten different ways (right answers, wrong
+ones, negative numbers, a server started or stopped behind the menu's back, no internet…) and checks the screen and what
+really changed. It uses a stand-in Java and stand-in download hosts, and keeps the input and output of every case.
+
 **Real stress test of the menu:** `npm run stress` sets up a real Paper server with the project's own `install` and
 `java` commands, then drives every menu path 100 times against it (hours). `npm run stress:net` installs each
 server type and Java through the menu. On real Windows: Actions → *real menu stress* → Run workflow (opens the
