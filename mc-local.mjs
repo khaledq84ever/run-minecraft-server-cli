@@ -120,7 +120,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.62.2 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.62.3 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -1120,6 +1120,7 @@ const pinggyArgs = (port) => [
  * `status` and the menu.
  */
 const SHARE_RETRY_MS = Number(process.env.MC_LOCAL_SHARE_RETRY_MS) || 30_000;
+const SHARE_MS_PER_S = Number(process.env.MC_LOCAL_SHARE_MS_PER_S) || 1000; // tests shorten the waits
 function startShare(dir, port, isRunning, version) {
   let child = null;
   let stopped = false;
@@ -1194,6 +1195,7 @@ function startShare(dir, port, isRunning, version) {
       if (mine === "pinggy") say("Sharing is off: bore.pub is not answering and this PC has no ssh program for the Pinggy tunnel. Friends on your Wi-Fi/LAN can still join.");
     });
     child.on("close", async () => {
+      const lived = (Date.now() - openedAt) / SHARE_MS_PER_S; // seconds; taken before the internet check below, which takes time
       try { unlinkSync(shareFile(dir)); } catch {}
       if (readTunnelPid(dir) === childPid) forgetFile(tunnelPidFile(dir));
       if (missing && mine === "pinggy") return;
@@ -1202,17 +1204,16 @@ function startShare(dir, port, isRunning, version) {
       if (stopped || !isRunning()) return;
       if (mine === "bore" && !announced) return usePinggy("bore.pub is not answering.");
       if (mine === "pinggy" && announced) {
-        const lived = Date.now() - openedAt;
-        if (expired || lived >= 59 * 60_000) {
+        if (expired || lived >= 59 * 60) {
           earlyDrops = 0;
           say("The free tunnel's time is up; opening a new one (the address will change)…");
           return connect();
         }
         // Dropped before its time: a pause that grows (5 s … 60 s), so a Pinggy that hangs up at once is not hammered.
-        earlyDrops = lived < 60_000 ? earlyDrops + 1 : 1;
+        earlyDrops = lived < 60 ? earlyDrops + 1 : 1;
         const wait = Math.min(5 * earlyDrops, 60);
         say(`The free tunnel dropped early; opening a new one in ${wait} s (the address will change)…`);
-        return void setTimeout(connect, wait * 1000).unref();
+        return void setTimeout(connect, wait * SHARE_MS_PER_S).unref();
       }
       if (++tries > 5) return say(`The tunnel keeps dropping (${mine === "bore" ? "bore.pub" : "Pinggy"} unreachable?); friends outside can't join until the next start.`);
       say(`Tunnel closed; reconnecting (${tries}/5)…`);

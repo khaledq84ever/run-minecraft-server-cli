@@ -26,8 +26,9 @@ function endpoint(failures = 0) {
   return new Promise((ok) => srv.listen(0, "127.0.0.1", () => ok({ port: srv.address().port, hits: () => hits, close: () => srv.close() })));
 }
 
-/** Runs one check. `fresh` = the address the restarted tunnel announces (null = it announces nothing). */
-async function check({ tunnel, fresh = null }) {
+/** Runs one check. `fresh` = the address the restarted tunnel announces (null = it announces nothing).
+ *  `watchRuns` = keep checking (--watch) at a very short interval until that many checks have ended. */
+async function check({ tunnel, fresh = null, watchRuns = 0 }) {
   const dir = mkdtempSync(join(tmpdir(), "mc-online-"));
   const local = await endpoint();
   try {
@@ -36,19 +37,22 @@ async function check({ tunnel, fresh = null }) {
     writeFileSync(log, `tcp://127.0.0.1:${tunnel.port}\n`);
     writeFileSync(pm2, `#!/bin/sh\necho "$@" >> "${calls}"\n${fresh ? `echo "tcp://127.0.0.1:${fresh.port}" >> "${log}"` : ""}\n`);
     chmodSync(pm2, 0o755);
-    const proc = spawn(process.execPath, [SCRIPT], { env: {
+    const proc = spawn(process.execPath, [SCRIPT, ...(watchRuns ? ["--watch"] : [])], { env: {
       ...process.env, MC_SERVER_DIR: dir, MC_TUNNEL_LOG: log, MC_ONLINE_LOG: "-", PM2_BIN: pm2,
-      MC_ONLINE_RECHECK_MS: "50", MC_ONLINE_NEW_TUNNEL_MS: "1500",
+      MC_ONLINE_RECHECK_MS: "50", MC_ONLINE_NEW_TUNNEL_MS: "1500", MC_ONLINE_INTERVAL_S: "0.1",
     } });
     let out = "";
-    proc.stdout.on("data", (d) => (out += d));
+    proc.stdout.on("data", (d) => {
+      out += d;
+      if (watchRuns && (out.match(/OFFLINE \|/g) ?? []).length >= watchRuns) proc.kill();
+    });
     proc.stderr.on("data", (d) => (out += d));
     const code = await new Promise((ok) => proc.on("close", ok));
     return { code, out, restarts: existsSync(calls) ? readFileSync(calls, "utf-8").trim().split("\n").length : 0 };
   } finally { local.close(); rmSync(dir, { recursive: true, force: true }); }
 }
 
-test("online-test: one lost ping does not restart the tunnel", { skip }, async () => {
+test("online-test: one lost ping does not restart the tunnel", async () => {
   const tunnel = await endpoint(1);
   try {
     const r = await check({ tunnel });
@@ -80,4 +84,13 @@ test("online-test: never says HEALED when the tunnel still does not answer", { s
       assert.equal(r.code, 1);
     }
   } finally { tunnel.close(); fresh.close(); }
+});
+
+test("online-test --watch: a check that outlasts the interval is not joined by a second one", { skip, timeout: 60_000 }, async () => {
+  const tunnel = await endpoint(Infinity);
+  try {
+    const { out } = await check({ tunnel, watchRuns: 2 }); // each check takes over 1.5 s, the interval is 0.1 s
+    const events = [...out.matchAll(/TUNNEL FAIL|OFFLINE \|/g)].map((m) => m[0]);
+    assert.deepEqual(events.slice(0, 4), ["TUNNEL FAIL", "OFFLINE |", "TUNNEL FAIL", "OFFLINE |"], out);
+  } finally { tunnel.close(); }
 });
