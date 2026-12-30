@@ -1595,6 +1595,21 @@ test("--share on: Pinggy's free 60 minutes end — a new tunnel opens by itself 
   assert.equal(await s.exited, 0, s.out);
 });
 
+test("--share on: a Pinggy tunnel that drops right after opening is retried with a pause, not in a tight loop", { skip: WIN && "the stand-in tunnel programs are shell scripts" }, async () => {
+  const { dir, env } = await boreDownServer(
+    `echo x >> "$(dirname "$0")/opened"\necho "tcp://early.run.pinggy-free.link:40001"\nexit 0`);
+  const s = startBg(["start", dir], env);
+  try {
+    await waitFor(() => s.out, /early\.run\.pinggy-free\.link:40001/);
+    await sleep(3000);
+    const opened = readFileSync(join(dir, "opened"), "utf-8").trim().split("\n").length;
+    assert.equal(opened, 1, `opened ${opened} tunnels in 3 s`);
+    assert.match(s.out, /The free tunnel dropped early; opening a new one in 5 s/);
+    assert.doesNotMatch(s.out, /time is up/, "it was not the 60 minutes");
+  } finally { await run(["stop", dir]); killFake(dir); s.proc.kill(); }
+  assert.equal(await s.exited, 0, s.out);
+});
+
 test("--share on: bore.pub down and no ssh program — said once in words; the server keeps running", { skip: WIN && "the stand-in tunnel programs are shell scripts" }, async () => {
   const { dir, env } = await boreDownServer(null); // MC_LOCAL_SSH points at a file that does not exist
   const s = startBg(["start", dir], env);
