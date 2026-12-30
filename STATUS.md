@@ -17,7 +17,7 @@ project up. The deep reference is `PROMPT.md`; the user-facing guide is `README.
 
 | Suite | Command | Last result |
 |---|---|---|
-| Offline unit | `npm test` | **320 tests, 307 pass, 0 fail, 13 skipped** on ubuntu-latest; **320 tests, 297 pass, 0 fail, 23 skipped** on windows-latest (run 51627319388, v1.59.0). Skips are Unix-only (process groups, SIGTERM, `/bin/sh` stand-ins) or Windows-only (`.bat` tests). macOS offline job has not yet been acquired by a runner. |
+| Offline unit | `npm test` | **336 tests, 323 pass, 0 fail, 13 skipped** on ubuntu-latest; **336 tests, 303 pass, 0 fail, 33 skipped** on windows-latest (run 52741574599, v1.62.3). Skips are Unix-only (process groups, SIGTERM, `/bin/sh` stand-ins) or Windows-only (`.bat` tests). macOS offline job has not yet been acquired by a runner. |
 | Install stress | `npm run stress:install` (or `node tests/stress/install-stress.mjs 100`) | 146 scenarios × N; **14,600/14,600** at N=100 (43 min) |
 | Menu, 100 ways | `npm run stress:menu100` | 10 different ways for each key 1–9 and 0, plus 12 for the letter keys: **112/112** (stand-in Java and hosts, Linux; also in CI) |
 | Real menu walk | `node tests/stress/menu-stress.mjs real 2` | 8 paths × 2 = **16/16**, real Paper + real Java |
