@@ -1610,6 +1610,20 @@ test("--share on: a Pinggy tunnel that drops right after opening is retried with
   assert.equal(await s.exited, 0, s.out);
 });
 
+test("--share on: the pause after early Pinggy drops grows to 60 s and stays there; a tunnel that held starts it again at 5 s", { skip: WIN && "the stand-in tunnel programs are shell scripts" }, async () => {
+  // Tunnels 1-13 drop at once, 14 holds 2.5 s (over a minute on the test clock: 20 ms = 1 s), 15 stays up.
+  const { dir, env } = await boreDownServer(
+    `n=$(cat "$(dirname "$0")/n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$(dirname "$0")/n"\n` +
+    `echo "tcp://round$n.run.pinggy-free.link:40001"\nif [ $n -le 13 ]; then exit 0; fi\nif [ $n = 14 ]; then sleep 2.5; exit 0; fi\nexec sleep 300`);
+  const s = startBg(["start", dir], { ...env, MC_LOCAL_SHARE_MS_PER_S: "20" });
+  try {
+    for (let i = 0; i < 600 && !/round15\./.test(s.out); i++) await sleep(100);
+    const waits = [...s.out.matchAll(/dropped early; opening a new one in (\d+) s/g)].map((m) => Number(m[1]));
+    assert.deepEqual(waits, [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 60, 5], s.out);
+  } finally { await run(["stop", dir]); killFake(dir); s.proc.kill(); }
+  assert.equal(await s.exited, 0, s.out);
+});
+
 test("--share on: bore.pub down and no ssh program — said once in words; the server keeps running", { skip: WIN && "the stand-in tunnel programs are shell scripts" }, async () => {
   const { dir, env } = await boreDownServer(null); // MC_LOCAL_SSH points at a file that does not exist
   const s = startBg(["start", dir], env);
