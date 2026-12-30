@@ -8,8 +8,11 @@
 // local server and the public tunnel address. One result line per run goes to
 // the result log (default $HOME/minecraft-online-test.log) and stdout.
 //
-// If the local server answers but the tunnel does not, and healing is enabled,
-// it restarts the PM2 process mc-tunnel and re-tests the new address.
+// If the local server answers but the tunnel does not, the tunnel is asked again
+// (3 tries, MC_ONLINE_RECHECK_MS apart): a restart gives everyone a new address
+// and drops who is connected through it, so one lost ping is not enough. If it
+// stays silent and healing is enabled, the PM2 process mc-tunnel is restarted
+// and the new address tested.
 //
 // Usage:
 //   node scripts/online-test.mjs                  # run once
@@ -32,6 +35,9 @@ const TUNNEL_LOG = process.env.MC_TUNNEL_LOG || join(homedir(), "minecraft-pingg
 const RESULT_LOG = process.env.MC_ONLINE_LOG || join(homedir(), "minecraft-online-test.log");
 const RESULT_LOG_DISABLED = process.env.MC_ONLINE_LOG === "-";
 const INTERVAL_S = Number(process.env.MC_ONLINE_INTERVAL_S) || 300;
+const TRIES = 3;
+const RECHECK_MS = Number(process.env.MC_ONLINE_RECHECK_MS) || 5000;
+const NEW_TUNNEL_MS = Number(process.env.MC_ONLINE_NEW_TUNNEL_MS) || 45000; // PM2 waits, then ssh takes up to ~15 s
 const WATCH = process.argv.includes("--watch");
 const HEAL = !process.argv.includes("--no-heal");
 const PROTOCOL = 777; // Minecraft 26.3; servers answer status for any protocol
@@ -205,14 +211,27 @@ function pm2RestartTunnel() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function waitForNewTunnel(oldRaw, timeoutMs = 20000) {
+/** The address a restarted tunnel announces, or null when none came: the old one is not an answer. */
+async function waitForNewTunnel(oldRaw, timeoutMs = NEW_TUNNEL_MS) {
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) {
     await sleep(1000);
     const a = tunnelAddress();
     if (a && a.raw !== oldRaw) return a;
   }
-  return tunnelAddress(); // last resort: whatever the log says now
+  return null;
+}
+
+/** Pings the tunnel up to `tries` times. The address is read again each time: the tunnel may have renewed itself. */
+async function pingTunnel(tries) {
+  let tunnel, result;
+  for (let i = 1; i <= tries; i++) {
+    if (i > 1) await sleep(RECHECK_MS);
+    tunnel = tunnelAddress();
+    result = tunnel ? await pingMc(tunnel.host, tunnel.port) : { ok: false, error: "no tunnel address in log" };
+    if (result.ok) break;
+  }
+  return { tunnel, result };
 }
 
 // ---- one test run ----------------------------------------------------------
@@ -221,24 +240,27 @@ async function runTest() {
   const port = serverPort();
   const local = await pingMc(HOST, port);
 
-  let tunnel = tunnelAddress();
-  let tunnelResult = tunnel ? await pingMc(tunnel.host, tunnel.port) : { ok: false, error: "no tunnel address in log" };
+  const name = (t) => (t ? `${t.host}:${t.port}` : "(none)");
+  let { tunnel, result: tunnelResult } = await pingTunnel(1);
+  if (local.ok && !tunnelResult.ok) {
+    const first = `${name(tunnel)} ${describe(tunnelResult)}`;
+    await sleep(RECHECK_MS);
+    ({ tunnel, result: tunnelResult } = await pingTunnel(TRIES - 1));
+    if (tunnelResult.ok) report(`TUNNEL BLIP ${first} — answered when asked again, left alone`);
+  }
 
   if (local.ok && !tunnelResult.ok && HEAL) {
-    const oldRaw = tunnel?.raw ?? "";
-    report(`TUNNEL FAIL ${tunnel ? `${tunnel.host}:${tunnel.port}` : "(none)"} ${describe(tunnelResult)} — restarting pm2 mc-tunnel`);
+    report(`TUNNEL FAIL ${name(tunnel)} ${describe(tunnelResult)}, ${TRIES} tries — restarting pm2 mc-tunnel`);
     const restart = pm2RestartTunnel();
-    if (restart.ok) {
-      const fresh = await waitForNewTunnel(oldRaw);
-      if (fresh) {
-        tunnel = fresh;
-        tunnelResult = await pingMc(fresh.host, fresh.port);
-        report(`TUNNEL HEALED new address ${fresh.host}:${fresh.port} ${describe(tunnelResult)}`);
-      } else {
-        report("TUNNEL HEAL failed: no address in tunnel log after restart");
-      }
-    } else {
+    if (!restart.ok) {
       report(`TUNNEL HEAL failed: could not restart mc-tunnel (${restart.out.trim().slice(0, 200)})`);
+    } else if (!(await waitForNewTunnel(tunnel?.raw ?? ""))) {
+      report("TUNNEL HEAL failed: no new address in the tunnel log after the restart");
+    } else {
+      ({ tunnel, result: tunnelResult } = await pingTunnel(TRIES)); // a new name can take a moment to resolve
+      report(tunnelResult.ok
+        ? `TUNNEL HEALED new address ${name(tunnel)} ${describe(tunnelResult)}`
+        : `TUNNEL HEAL failed: the new address ${name(tunnel)} does not answer: ${describe(tunnelResult)}`);
     }
   }
 
@@ -253,8 +275,14 @@ async function runTest() {
 if (WATCH) {
   // long-running mode for PM2: test now, then every INTERVAL_S seconds
   console.log(`[mc-online-test] starting; interval ${INTERVAL_S}s; log ${RESULT_LOG}`);
-  await runTest();
-  setInterval(() => { runTest().catch((e) => report(`ERROR ${e.message}`)); }, INTERVAL_S * 1000);
+  let busy = false; // healing can outlast a short interval: two runs at once would restart the tunnel twice
+  const tick = async () => {
+    if (busy) return;
+    busy = true;
+    try { await runTest(); } catch (e) { report(`ERROR ${e.message}`); } finally { busy = false; }
+  };
+  setInterval(tick, INTERVAL_S * 1000);
+  await tick();
 } else {
   const ok = await runTest();
   process.exit(ok ? 0 : 1);

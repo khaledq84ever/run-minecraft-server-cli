@@ -120,7 +120,7 @@ Files:
   world/                  World data directory
 `;
 
-const USER_AGENT = "run-minecraft-server-cli/1.62.1 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
+const USER_AGENT = "run-minecraft-server-cli/1.62.2 (+https://github.com/khaledq84ever/run-minecraft-server-cli)";
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === "win32";
 /** Set by the menu for the commands it runs: advice then names menu entries, not command-line flags. */
@@ -1125,6 +1125,7 @@ function startShare(dir, port, isRunning, version) {
   let stopped = false;
   let tries = 0;
   let via = "bore";
+  let earlyDrops = 0; // Pinggy tunnels in a row that opened and dropped within a minute
   const say = (m) => console.log(`[mc-local] ${m}`);
   closeLeftoverTunnel(dir); // a tunnel (and its address) left by a run that was closed or killed
   // No internet: said once, then checked quietly; the tunnel opens by itself when it is back (no reconnect tries used).
@@ -1169,11 +1170,15 @@ function startShare(dir, port, isRunning, version) {
     if (childPid) try { writeFileSync(tunnelPidFile(dir), String(childPid)); } catch {} // so a later run can close it if this one is gone
     let announced = false;
     let missing = false;
+    let openedAt = 0;
+    let expired = false; // Pinggy says "Time exceeded" when the free 60 minutes are over
     const scan = (d) => {
       const text = String(d).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+      if (/Time exceeded/i.test(text)) expired = true;
       const m = mine === "bore" ? /listening at ([\w.-]+:\d+)/.exec(text) : /tcp:\/\/([A-Za-z0-9.-]+:\d+)/.exec(text);
       if (m && !announced) {
         announced = true;
+        openedAt = Date.now();
         tries = 0;
         try { writeFileSync(shareFile(dir), m[1]); } catch {} // only status and the menu read it; the line below still shows it
         addressBox(m[1], version, mine === "bore"
@@ -1196,7 +1201,19 @@ function startShare(dir, port, isRunning, version) {
       if (!(await online())) return waitForInternet();
       if (stopped || !isRunning()) return;
       if (mine === "bore" && !announced) return usePinggy("bore.pub is not answering.");
-      if (mine === "pinggy" && announced) { say("The free tunnel's time is up; opening a new one (the address will change)…"); return connect(); }
+      if (mine === "pinggy" && announced) {
+        const lived = Date.now() - openedAt;
+        if (expired || lived >= 59 * 60_000) {
+          earlyDrops = 0;
+          say("The free tunnel's time is up; opening a new one (the address will change)…");
+          return connect();
+        }
+        // Dropped before its time: a pause that grows (5 s … 60 s), so a Pinggy that hangs up at once is not hammered.
+        earlyDrops = lived < 60_000 ? earlyDrops + 1 : 1;
+        const wait = Math.min(5 * earlyDrops, 60);
+        say(`The free tunnel dropped early; opening a new one in ${wait} s (the address will change)…`);
+        return void setTimeout(connect, wait * 1000).unref();
+      }
       if (++tries > 5) return say(`The tunnel keeps dropping (${mine === "bore" ? "bore.pub" : "Pinggy"} unreachable?); friends outside can't join until the next start.`);
       say(`Tunnel closed; reconnecting (${tries}/5)…`);
       setTimeout(connect, 5000 * tries).unref();
